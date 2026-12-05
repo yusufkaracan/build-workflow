@@ -55,6 +55,7 @@ const finishIO: FinishIO = {
   kick: () => void calls.push("kick"),
   settleDecisions: () => ({ handled: [], left: [] }),
   reconcileVision: (repo) => void calls.push(`reconcileVision ${repo}`),
+  issueView: () => null,
 };
 const reapIO: ReapIO = {
   editLabels: (repo, n, add, remove = []) => void calls.push(`labels ${repo}#${n} +${add.join(",")} -${remove.join(",")}`),

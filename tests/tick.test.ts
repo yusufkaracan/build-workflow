@@ -21,6 +21,8 @@ type Out = {
   searches: { owner: string; labels: string[] }[];
   answersFrom: (Issue[] | null)[];
   answerViews?: string[];
+  log: string[];
+  roadmapEdits?: string[];
 };
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
@@ -282,6 +284,24 @@ describe("tickOnce: contributor repos", () => {
   test("a repo in contributorRepos is searched by its slug, not its owner's whole account, and its work launches", () => {
     expect(out.contributor.searches.map((x) => x.owner)).toEqual(["o", "team/moot"]);
     expect(out.contributor.launches[0]).toContainEqual(expect.objectContaining({ mode: "implement", repo: "team/moot", issue: 5 }));
+  });
+});
+
+describe("tickOnce: the roadmap check", () => {
+  test("a rate-limited issues read logs `roadmap check failed`, edits no vision issue, and the pass goes on", () => {
+    const o = out.roadmapRateLimited;
+    expect(o.threw).toBeNull();
+    expect(o.log).toContain("roadmap check failed: roadmap issues read returned no data: no data");
+    expect(o.log.filter((l) => l.startsWith("roadmap:"))).toEqual([]);
+    expect(o.roadmapEdits).toEqual([]);
+    expect(o.launches).toHaveLength(1);
+  });
+});
+
+describe("tickOnce: a follow-up on a task PR", () => {
+  test("an issue the owner put back to agent:ready while in agent:review launches a follow-up, outside the recent-job window", () => {
+    const tasks = out.followUp.launches.flat().filter((l) => l.mode === "task");
+    expect(tasks).toEqual([expect.objectContaining({ repo: "o/a", issue: 7, reason: "follow-up on agent PR", followUp: true })]);
   });
 });
 

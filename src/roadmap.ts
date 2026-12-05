@@ -1,4 +1,4 @@
-import { graphql } from "./github";
+import { graphql, type GraphqlResult } from "./github";
 import { run, runOk } from "./sh";
 
 /**
@@ -129,35 +129,91 @@ export function parseStatuses(node: any): Map<number, WorkStatus> {
   return out;
 }
 
+/** What reconciling talks to outside this module: GitHub's GraphQL API, and one vision issue's body. Tests swap these out. */
+export type RoadmapIO = {
+  graphql: (query: string) => GraphqlResult;
+  /** The issue's live body and state, read right before an edit. Throws when it can't be read. */
+  readIssue: (slug: string, number: number) => { body: string; state: string };
+  editBody: (slug: string, number: number, body: string) => void;
+};
+const realRoadmapIO: RoadmapIO = {
+  graphql: (query) => graphql(query),
+  readIssue: (slug, number) => {
+    const r = run(["gh", "issue", "view", String(number), "--repo", slug, "--json", "body,state"]);
+    if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0]);
+    return JSON.parse(r.stdout) as { body: string; state: string };
+  },
+  editBody: (slug, number, body) => void runOk(["gh", "issue", "edit", String(number), "--repo", slug, "--body-file", "-"], { input: body }),
+};
+
+/** The data of a GraphQL read, or a throw naming its first error when there's none (a rate limit, a 5xx with a JSON body). */
+function dataOf(res: GraphqlResult, what: string): Record<string, any> {
+  if (res.data) return res.data;
+  throw new Error(`${what} returned no data: ${res.errors[0]?.message ?? "no data"}`);
+}
+
+/**
+ * The repo blocks (`r<i>`) a read's errors make unreliable, each with its first error's message; `all` when an error
+ * can't be placed in one block. An issue number that's really a PR comes back null with a NOT_FOUND error on its own
+ * node (`["r0", "i74"]`): that's an answer ("not an issue"), not a failed read, so it doesn't count. A NOT_FOUND
+ * anywhere else (the repo, or a field below an issue node, such as its labels) does.
+ */
+export function failedBlocks(errors: GraphqlResult["errors"]): { all: string | null; repos: Map<number, string> } {
+  const repos = new Map<number, string>();
+  let all: string | null = null;
+  for (const e of errors) {
+    const m = String(e.path?.[0] ?? "").match(/^r(\d+)$/);
+    if (!m) all ??= e.message;
+    else if (!(e.type === "NOT_FOUND" && e.path!.length === 2 && /^i\d+$/.test(String(e.path![1]))) && !repos.has(Number(m[1]))) repos.set(Number(m[1]), e.message);
+  }
+  return { all, repos };
+}
+
 /**
  * Bring every repo's vision Roadmap up to date: two GraphQL calls for all repos, then one edit per vision
  * issue that changed. The body is re-read right before the edit, so a plan turn or `agentctl decide` that
  * wrote it meanwhile isn't overwritten with an older copy.
+ *
+ * Statuses are only ever taken from a read that worked: a read with no data throws (the tick logs it and
+ * edits nothing), and a repo whose block came back missing or with an error keeps its Roadmap as it is. An
+ * empty status map would otherwise strip every badge and marker until the next good tick.
  */
-export function reconcileRoadmaps(slugs: string[], dryRun = false): string[] {
+export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO = realRoadmapIO): string[] {
   if (!slugs.length) return [];
-  const v = graphql(visionQuery(slugs)).data ?? {};
+  const out: string[] = [];
+  const vRes = io.graphql(visionQuery(slugs));
+  const v = dataOf(vRes, "roadmap vision read");
+  const vFailed = failedBlocks(vRes.errors);
+  if (vFailed.all) throw new Error(`roadmap vision read failed: ${vFailed.all}`);
   const visions = slugs.flatMap((slug, i) => {
+    if (vFailed.repos.has(i)) {
+      out.push(`${slug}: roadmap left as is, its vision read failed: ${vFailed.repos.get(i)}`);
+      return [];
+    }
     const node = [...(v[`r${i}`]?.issues?.nodes ?? [])].sort((a: any, b: any) => a.number - b.number)[0];
     if (!node) return [];
     const numbers = roadmapRefs(node.body ?? "").filter((n) => n !== node.number);
     return numbers.length ? [{ slug, number: node.number as number, body: (node.body ?? "") as string, numbers }] : [];
   });
-  if (!visions.length) return [];
-  const s = graphql(issuesQuery(visions)).data ?? {};
-  const out: string[] = [];
+  if (!visions.length) return out;
+  const sRes = io.graphql(issuesQuery(visions));
+  const s = dataOf(sRes, "roadmap issues read");
+  const sFailed = failedBlocks(sRes.errors);
+  if (sFailed.all) throw new Error(`roadmap issues read failed: ${sFailed.all}`);
   visions.forEach((vi, i) => {
-    const statuses = parseStatuses(s[`r${i}`]);
+    const node = s[`r${i}`];
+    if (!node || sFailed.repos.has(i)) {
+      return void out.push(`${vi.slug}#${vi.number}: roadmap left as is, its issues read failed: ${sFailed.repos.get(i) ?? "no data for the repo"}`);
+    }
+    const statuses = parseStatuses(node);
     if (annotateRoadmap(vi.body, statuses) === vi.body) return;
     try {
       if (dryRun) return void out.push(`${vi.slug}#${vi.number}: roadmap would be updated`);
-      const r = run(["gh", "issue", "view", String(vi.number), "--repo", vi.slug, "--json", "body,state"]);
-      if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0]);
-      const fresh = JSON.parse(r.stdout) as { body: string; state: string };
+      const fresh = io.readIssue(vi.slug, vi.number);
       if (fresh.state !== "OPEN") return;
       const next = annotateRoadmap(fresh.body ?? "", statuses);
       if (next === fresh.body) return;
-      runOk(["gh", "issue", "edit", String(vi.number), "--repo", vi.slug, "--body-file", "-"], { input: next });
+      io.editBody(vi.slug, vi.number, next);
       out.push(`${vi.slug}#${vi.number}: roadmap statuses updated`);
     } catch (e) {
       out.push(`${vi.slug}#${vi.number}: roadmap update failed: ${(e as Error).message.split("\n")[0]}`);

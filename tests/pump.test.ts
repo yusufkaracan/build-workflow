@@ -132,6 +132,11 @@ describe("launching through the webhook", () => {
     expect(out.resetPlan.lastPlannedAt).not.toBe(out.resetPlan.before.lastPlannedAt);
     expect(out.resetPlan.webhookError).toMatchObject({ status: null, message: "The socket connection was closed unexpectedly." });
   });
+  test("a task follow-up swaps agent:review for agent:working in one label edit; a plain task's edit is unchanged", () => {
+    expect(out.followUp.labels).toEqual(["o/a#50 +agent:working -agent:review", "o/b#51 +agent:working -"]);
+    expect(out.followUp.refusedLabels).toEqual(["o/c#52 +agent:working -agent:review", "o/c#52 + -agent:working"]);
+    expect(out.followUp.notes[0]).toContain("launched: follow-up on agent PR");
+  });
   test("a job its worker claimed during an unanswered POST is left exactly as the worker wrote it", () => {
     expect(out.claimed.job).toMatchObject({ status: "running", startedAt: "2026-12-01T00:00:00.000Z", heartbeatAt: "2026-12-01T00:00:00.000Z" });
     expect(out.claimed.job.launchFailed).toBeUndefined();

@@ -524,7 +524,8 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
 
   let res: Response;
   try {
-    if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"]);
+    // A follow-up clears agent:review in the same edit, so the digest stops listing the issue as waiting for the owner.
+    if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"], l.followUp ? ["agent:review"] : []);
   } catch (e) {
     return fail(scrubUrls((e as Error).message, webhook), false);
   }

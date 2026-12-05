@@ -161,6 +161,31 @@ describe("selectLaunches", () => {
     }));
     expect(launches.filter((l) => l.mode !== "plan")).toEqual([]);
   });
+  test("agent:ready with agent:review is the owner asking for a follow-up on the agent's PR", () => {
+    const { launches } = selectLaunches(base({ ready: [issue("o/a", 1, ["agent:ready", "agent:review"]), issue("o/b", 2, ["agent:ready"])] }));
+    expect(launches).toEqual([
+      { mode: "task", repo: "o/a", issue: 1, title: "issue 1", reason: "follow-up on agent PR", followUp: true },
+      { mode: "task", repo: "o/b", issue: 2, title: "issue 2", reason: "owner-approved issue" },
+    ]);
+  });
+  test("a follow-up still waits for agent:working, agent:needs-human and the recent-job window", () => {
+    const fin = (m: number) => new Date(NOW - m * 60_000).toISOString();
+    const { launches } = selectLaunches(base({
+      slots: 3,
+      jobs: [job("o/c", { mode: "task", status: "done", issue: 3, finishedAt: fin(19) })],
+      ready: [
+        issue("o/a", 1, ["agent:ready", "agent:review", "agent:working"]),
+        issue("o/b", 2, ["agent:ready", "agent:review", "agent:needs-human"]),
+        issue("o/c", 3, ["agent:ready", "agent:review"]), // its task finished 19 min ago
+      ],
+    }));
+    expect(launches.filter((l) => l.mode !== "plan")).toEqual([]);
+    const later = selectLaunches(base({
+      jobs: [job("o/c", { mode: "task", status: "done", issue: 3, finishedAt: fin(21) })],
+      ready: [issue("o/c", 3, ["agent:ready", "agent:review"])],
+    }));
+    expect(later.launches.filter((l) => l.mode !== "plan").map((l) => l.reason)).toEqual(["follow-up on agent PR"]);
+  });
   test("plans only when the pipeline is empty, never-planned repos first, then CI and activity", () => {
     const { launches, pipelineEmpty } = selectLaunches(base({
       repos: [repo("o/a"), repo("o/b", { hasWorkflows: true }), repo("o/c", { pushedAt: "2026-10-19" })],

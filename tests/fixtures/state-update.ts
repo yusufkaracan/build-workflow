@@ -98,7 +98,7 @@ const leftovers = () => readdirSync(PATHS.state.replace(/\/state\.json$/, "")).f
   saveState(seeded);
   const cfg = { ...readConfig(undefined, null, null), planCooldownHours: 6 };
   saveJob({ id: "plan-mid-tick", mode: "plan", repo: "o/p", defaultBranch: "main", status: "running", attempt: 1, quotaState: "normal", teamAllowed: false, codexReview: true, createdAt: "2026-12-01T00:00:00.000Z", notes: [] });
-  const io: FinishIO = { editLabels: () => {}, comment: () => {}, removeWorkspace: () => {}, kick: () => {}, settleDecisions: () => ({ handled: [], left: [] }), reconcileVision: () => {} };
+  const io: FinishIO = { editLabels: () => {}, comment: () => {}, removeWorkspace: () => {}, kick: () => {}, settleDecisions: () => ({ handled: [], left: [] }), reconcileVision: () => {}, issueView: () => null };
 
   // The tick loads the state and starts its pass.
   const state = loadState();
