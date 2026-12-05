@@ -24,12 +24,14 @@ const pendingReview = () => view({ reviewRequests: [{ login: "copilot-pull-reque
 const fail = (stderr = "GraphQL: Could not resolve to a PullRequest with the number of 73. (repository.pullRequest)") => ({ code: 1, stdout: "", stderr });
 
 type Answer = ReturnType<typeof fail> | any;
-/** `views` answers each `gh pr view` in turn (the last one repeats): a view object, or a failed run. */
-function harness(views: Answer[], opts: { beats?: boolean[]; notStarted?: string[] | null } = {}) {
+/** `views` answers each `gh pr view` in turn (the last one repeats): a view object, or a failed run. `inlines` answers each
+ *  inline-comments `gh api` call the same way: an array of comments, raw stdout (a string), or a failed run. Default: none. */
+function harness(views: Answer[], opts: { beats?: boolean[]; notStarted?: string[] | null; inlines?: Answer[] } = {}) {
   let clock = T0;
   const calls: string[] = [];
   const printed: any[] = [];
   let v = 0;
+  let n = 0;
   let b = 0;
   let ciLookups = 0;
   let ciRecords = 0;
@@ -41,7 +43,10 @@ function harness(views: Answer[], opts: { beats?: boolean[]; notStarted?: string
         return ans && typeof ans.code === "number" ? ans : { code: 0, stdout: JSON.stringify(ans), stderr: "" };
       }
       calls.push("api");
-      return { code: 0, stdout: "", stderr: "" };
+      if (!opts.inlines) return { code: 0, stdout: "", stderr: "" };
+      const ans = opts.inlines[Math.min(n++, opts.inlines.length - 1)];
+      if (typeof ans === "string") return { code: 0, stdout: ans, stderr: "" };
+      return Array.isArray(ans) ? { code: 0, stdout: ans.map((c) => JSON.stringify(c)).join("\n"), stderr: "" } : ans;
     },
     sleep: async (ms) => {
       calls.push("sleep");
@@ -199,5 +204,100 @@ describe("prWait: existing outcomes", () => {
     );
     expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(4);
     expect(h.printed[0]).toMatchObject({ result: "complete-ci-blocked", notStarted: ["test"], notStartedRuns: [11] });
+  });
+});
+
+describe("prWait: gh read the PR but not its inline comments", () => {
+  const rateLimited = () => fail("gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)");
+  const finding = (id = 1) => ({ id, user: { login: "coderabbitai[bot]" }, path: "src/a.ts", line: 3, body: "⚠️ Potential issue: this drops the error", created_at: iso(T0 - 3_000_000), updated_at: iso(T0 - 3_000_000) });
+
+  test("an inline read that always fails never reports complete: exit 5 after 5 polls, with comments-read advice", async () => {
+    const h = harness([view()], { inlines: [rateLimited()] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(5);
+    expect(h.count("view")).toBe(PR_VIEW_MAX_FAILURES);
+    expect(h.count("api")).toBe(PR_VIEW_MAX_FAILURES);
+    expect(h.printed).toHaveLength(1);
+    const out = h.printed[0];
+    expect(out).toMatchObject({ result: "error", pr: 7, repo: "o/r", attempts: 5 });
+    expect(out.detail).toBe("gh api repos/o/r/pulls/7/comments: gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)");
+    expect(out.next).toContain("not its inline review comments");
+    expect(out.next).toContain("rate limit");
+    expect(out.next).toContain("gh auth status");
+  });
+
+  test("a failing inline read stops at the deadline, before 5 attempts, still as an error", async () => {
+    // A view that never settles, so only the deadline can end it; without a complete read there's nothing to report from.
+    const h = harness([pendingReview()], { inlines: [rateLimited()] });
+    expect(await prWait(undefined, "o/r", 7, cfg(1), h.io)).toBe(5);
+    expect(h.count("view")).toBe(3);
+    expect(h.printed[0].result).toBe("error");
+  });
+
+  test("a failed inline read without stderr still says what failed", async () => {
+    const h = harness([view()], { inlines: [{ code: 1, stdout: "", stderr: "" }] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(5);
+    expect(h.printed[0].detail).toBe("gh api repos/o/r/pulls/7/comments: exited 1");
+  });
+
+  test("one failed inline read then a good one settles normally, with the good read's comments", async () => {
+    const h = harness([view()], { inlines: [rateLimited(), [finding(1), finding(2)]] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(0);
+    expect(h.count("view")).toBe(2);
+    const out = h.printed[0];
+    expect(out.result).toBe("complete");
+    expect(out.inlineComments).toHaveLength(2);
+    expect(out.inlineComments[0]).toMatchObject({ author: "coderabbitai[bot]", path: "src/a.ts", line: 3 });
+    expect(out.reviewers).toContain("coderabbitai[bot]");
+    expect(out.inlineReadError).toBeUndefined();
+  });
+
+  test("failed inline reads and failed views count together toward the cap", async () => {
+    // view fails, inline fails, view fails, inline fails, view fails: 5 failed reads in a row.
+    const h = harness([fail(), view(), fail(), view(), fail()], { inlines: [rateLimited()] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(5);
+    expect(h.count("view")).toBe(5);
+    expect(h.printed[0].detail).toContain("Could not resolve");
+    expect(h.printed[0].next).toContain("gh pr list --repo o/r --head");
+  });
+
+  test("an inline read failing at the deadline after a complete poll reports a stale timeout from that poll", async () => {
+    const h = harness([pendingReview(), view()], { inlines: [[finding()], rateLimited()] });
+    expect(await prWait(undefined, "o/r", 7, cfg(1), h.io)).toBe(2);
+    const out = h.printed[0];
+    expect(out).toMatchObject({ result: "timeout", stale: true, lastViewAt: iso(T0), lastReadError: expect.stringContaining("pulls/7/comments: gh: You have exceeded") });
+    expect(out.pending[0]).toContain("copilot-pull-request-reviewer");
+    expect(out.inlineComments).toHaveLength(1);
+    expect(h.ci()).toEqual({ lookups: 0, records: 0 });
+  });
+
+  test("a line that isn't JSON is a failed read, never thrown", async () => {
+    const h = harness([view()], { inlines: [`${JSON.stringify(finding())}\n{"id": 2, "body": "cut off`] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(5);
+    expect(h.printed[0]).toMatchObject({ result: "error", detail: "gh api repos/o/r/pulls/7/comments printed a line that isn't JSON" });
+  });
+
+  test("a bad line then a good read settles with the good read's comments", async () => {
+    const h = harness([view()], { inlines: ["not json", [finding()]] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(0);
+    expect(h.printed[0].inlineComments).toHaveLength(1);
+  });
+
+  test("a merged PR still reports at once, saying its inline comments couldn't be read", async () => {
+    const h = harness([view({ state: "MERGED" })], { inlines: [rateLimited()] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(3);
+    expect(h.count("view")).toBe(1);
+    const out = h.printed[0];
+    expect(out.result).toBe("pr-merged");
+    expect(out.inlineComments).toBeNull();
+    expect(out.inlineReadError).toContain("pulls/7/comments: gh: You have exceeded");
+    expect(out.next).toContain("inline review comments couldn't be read");
+  });
+
+  test("a merged PR whose inline read worked reports its comments as before", async () => {
+    const h = harness([view({ state: "CLOSED" })], { inlines: [[finding()]] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(3);
+    expect(h.printed[0]).toMatchObject({ result: "pr-closed", next: "The PR is no longer open." });
+    expect(h.printed[0].inlineComments).toHaveLength(1);
+    expect(h.printed[0].inlineReadError).toBeUndefined();
   });
 });
