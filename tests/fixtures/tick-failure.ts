@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { PATHS, readConfig, type Config } from "../../src/config";
 import { tick, tickOnce, type TickIO, type TickPass } from "../../src/pump";
 import type { SelfUpdateIO } from "../../src/selfupdate";
-import { ensureDirs, loadState, type RepoInfo } from "../../src/store";
+import { ensureDirs, loadState, saveJob, type Job, type RepoInfo } from "../../src/store";
 
 const home = process.env.AGENT_HOME ? resolve(process.env.AGENT_HOME) : "";
 if (!home.startsWith(join(tmpdir(), "/")) || (existsSync(home) && readdirSync(home).length)) {
@@ -51,6 +51,15 @@ const io: TickIO = {
 };
 const rateLimited: TickPass = (dryRun) => tickOnce(dryRun, io);
 const fine: TickPass = async () => false;
+/** The real tickOnce, with the config or some outside calls changed from those above. */
+const passWith = (over: Partial<TickIO>, cfgOver: Partial<Config> = {}): TickPass => (dryRun) =>
+  tickOnce(dryRun, { ...io, loadConfig: () => ({ ...cfg, ...cfgOver }), ...over });
+const searchOk: Partial<TickIO> = { searchOpenIssuesByLabels: (_scope, labels) => new Map(labels.map((l) => [l, []])) };
+const busyJob: Job = {
+  id: "20261203-0000-implement-a-99-busy", mode: "implement", repo: "o/a", issue: 99, defaultBranch: "main", status: "running", attempt: 1,
+  quotaState: "normal", teamAllowed: false, codexReview: true, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(),
+  heartbeatAt: new Date().toISOString(), notes: [],
+};
 
 const logLines = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").filter(Boolean) : []);
 /** One tick; what it threw, and what it left behind. */
@@ -83,9 +92,27 @@ await Bun.sleep(5);
 out.third = await step(async () => {
   throw "not an Error";
 });
-// A pass that ends early (paused) completes, so it clears the failure.
+// A pass whose search failed and that then ends early still completes (status and state saved), but it records the
+// failure: it doesn't clear it. Each early end in turn, the run going on.
 writeFileSync(PATHS.paused, "now");
 out.pausedPass = await step(rateLimited);
+rmSync(PATHS.paused);
+await Bun.sleep(5);
+saveJob(busyJob);
+out.slotsBusyPass = await step(passWith({}, { maxWorkers: 1 }));
+rmSync(join(PATHS.jobs, `${busyJob.id}.json`));
+await Bun.sleep(5);
+out.quotaExhaustedPass = await step(passWith({ fetchQuota: async () => ({ state: "exhausted", maxWorkers: 0, teamAllowed: false, codexReview: true, detail: "weekly budget used up" }) }));
+await Bun.sleep(5);
+out.maxWorkersZeroPass = await step(passWith({}, { maxWorkers: 0 }));
+await Bun.sleep(5);
+out.holdPass = await step(passWith({ selfUpdateTick: async () => ({ action: "hold", decision: "holding launches to update to bbbbbbb" }) }));
+await Bun.sleep(5);
+out.lowMemoryPass = await step(passWith({ memAvailableMb: () => 1000 }));
+out.statusAfterLowMemory = JSON.parse(readFileSync(PATHS.status, "utf8"));
+// A pass whose search succeeds ends the run, though it too ends early (paused).
+writeFileSync(PATHS.paused, "now");
+out.pausedSearchOk = await step(passWith(searchOk));
 rmSync(PATHS.paused);
 // A pass that completes normally clears it too, and a dry run doesn't.
 await step(rateLimited);

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { PATHS, searchScopes, type Config } from "./config";
-import { localHolds, ownerAttention, type Attention, type UmbrellaInfo } from "./attention";
+import { localHolds, ownerAttention, queuedFollowUp, type Attention, type UmbrellaInfo } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
 import { graphql, type IssueRef } from "./github";
@@ -148,6 +148,7 @@ export function issueState(labels: string[]): IssueState {
   if (has("agent:decision")) return "decision";
   if (has("agent:needs-human")) return "blocked";
   if (has("agent:working")) return "working";
+  if (queuedFollowUp(labels)) return "queued";
   if (has("agent:review")) return "review";
   if (has("agent:stacked")) return "stacked";
   if (has("agent:ready") || has("agent:improvement")) return "queued";

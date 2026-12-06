@@ -3,7 +3,7 @@ import { hostname, totalmem } from "node:os";
 import { join } from "node:path";
 import { PATHS, type Config } from "./config";
 import { describePending, reconcileVision, settleDecisions } from "./decisions";
-import { comment, editLabels } from "./github";
+import { comment, editLabels, issueView } from "./github";
 import { log, run } from "./sh";
 import { ACTIVE, failedAttempts, listJobs, loadJob, repoState, updateJob, updateState, type Job, type JobStatus } from "./store";
 import { currentT3Worktree } from "./t3worktrees";
@@ -117,8 +117,9 @@ export type FinishIO = {
   kick: typeof kick;
   settleDecisions: typeof settleDecisions;
   reconcileVision: typeof reconcileVision;
+  issueView: typeof issueView;
 };
-const realFinishIO: FinishIO = { editLabels, comment, removeWorkspace, kick, settleDecisions, reconcileVision };
+const realFinishIO: FinishIO = { editLabels, comment, removeWorkspace, kick, settleDecisions, reconcileVision, issueView };
 
 export function finish(id: string, status: JobStatus, summary: string, cfg: Config, filed: number[] = [], handled: number[] = [], io: FinishIO = realFinishIO): string {
   // Decide on the fresh record under the job's lock: a beat, the reaper or another finish may have written it meanwhile.
@@ -157,6 +158,21 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
           io.editLabels(job.repo, job.issue, ["agent:needs-human"], ["agent:working"]);
           io.comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` failed: ${summary}\n\nThat was attempt ${fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying. Remove \`agent:needs-human\` to let it try again.`);
         } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
+      } else if (status === "done" && job.mode === "task") {
+        // A task hands off with agent:review only, so the owner asks for a follow-up by adding agent:ready again.
+        // The playbook's hand-off already dropped agent:ready, so with agent:review on the issue an agent:ready is the
+        // owner's new request and stays. Without agent:review the hand-off was skipped, so agent:ready is the old
+        // approval: clear it, so the finished task doesn't relaunch. If the issue can't be read, keep agent:ready: a
+        // relaunch finds the open PR (playbook step 1), while an erased request would be lost without a trace.
+        // blocked keeps agent:ready: the owner retries it by removing agent:needs-human.
+        let labels: string[] | undefined;
+        try {
+          labels = io.issueView(job.repo, job.issue)?.labels;
+        } catch (e) {
+          log(`finish ${id}: couldn't read ${job.repo}#${job.issue}: ${(e as Error).message}`);
+        }
+        const staleReady = !!labels && !labels.includes("agent:review");
+        io.editLabels(job.repo, job.issue, [], staleReady ? ["agent:working", "agent:ready"] : ["agent:working"]);
       } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
     } catch (e) {
       log(`finish ${id}: label cleanup failed: ${(e as Error).message}`);

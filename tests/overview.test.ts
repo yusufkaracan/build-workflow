@@ -79,6 +79,13 @@ describe("issue states and jobs", () => {
     expect(issueState(["agent:ready"])).toBe("queued");
     expect(issueState(["bug"])).toBe("other");
   });
+  test("agent:ready + agent:review is a follow-up queued for the pump, not a PR to review (#85, #100)", () => {
+    expect(issueState(["agent:ready", "agent:review"])).toBe("queued");
+    expect(issueState(["agent:review"])).toBe("review");
+    expect(issueState(["agent:ready", "agent:review", "agent:working"])).toBe("working");
+    expect(issueState(["agent:ready", "agent:review", "agent:needs-human"])).toBe("blocked");
+    expect(issueState(["agent:ready", "agent:review", "agent:decision"])).toBe("decision");
+  });
   test("jobs past the pump's deadlines are stale; finished ones never are", () => {
     const job = (status: Job["status"], over: Partial<Job> = {}): Job => ({ id: "j-test-1", mode: "implement", repo: "o/a", defaultBranch: "main", status, attempt: 1, quotaState: "normal", teamAllowed: false, codexReview: true, createdAt: iso(2), notes: ["PRIVATE"], ...over });
     expect(jobView(job("launched", { createdAt: iso(0.5) }), cfg, NOW).stale).toBe(true);
@@ -145,6 +152,21 @@ describe("buildOverview", () => {
     expect(o.outOfScope.attention).toBe(0); // o/gone is excluded, so the digest leaves out its needs-human, umbrella and decision too
     expect(JSON.stringify(o)).not.toContain("o/gone");
     expect(o.github).toEqual({ available: true, errors: ["Could not resolve to a Repository with the name 'o/b'."], truncated: [] });
+  });
+
+  test("a queued follow-up (agent:ready + agent:review) is queued, not review attention; a plain agent:review issue is unchanged", () => {
+    const r0 = { ...gh.r0, openIssues: { totalCount: 10, nodes: [...gh.r0.openIssues.nodes, issue(15, "agent:ready", "agent:review"), issue(16, "agent:review")] } };
+    const o = buildOverview(input({ gh: { ...gh, r0, review0: search(hit("o/a", 15, "agent:ready", "agent:review"), hit("o/a", 16, "agent:review")) } }));
+    expect(o.attention.filter((a) => a.kind === "review").map((a) => a.number)).toEqual([16]);
+    const a = o.repos[0];
+    expect(a.attention.filter((x) => x.kind === "review").map((x) => x.number)).toEqual([16]);
+    expect(a.issues.review.map((i) => i.number)).toEqual([16]);
+    expect(a.issues.queued.find((i) => i.number === 15)).toMatchObject({ state: "queued", queue: "task" });
+    // Only the state of such issues changes: the JSON keeps its shape.
+    const plain = buildOverview(input());
+    expect(Object.keys(o).sort()).toEqual(Object.keys(plain).sort());
+    expect(Object.keys(a).sort()).toEqual(Object.keys(plain.repos[0]).sort());
+    expect(Object.keys(a.issues).sort()).toEqual(Object.keys(plain.repos[0].issues).sort());
   });
 
   test("per repo: umbrella first, what's stacked since the last merged umbrella, the queue, and links between issues, jobs and PRs", () => {

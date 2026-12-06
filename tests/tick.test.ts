@@ -21,16 +21,19 @@ type Out = {
   searches: { owner: string; labels: string[] }[];
   answersFrom: (Issue[] | null)[];
   answerViews?: string[];
+  log: string[];
+  roadmapEdits?: string[];
 };
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
 let days: { oldDay: string; recentDay: string };
+let oldUnknown: string;
 beforeAll(() => {
   const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -38,6 +41,8 @@ const ALL_LABELS = ["agent:decision", "agent:ready", "agent:improvement", "agent
 const LAUNCH_LABELS = ALL_LABELS.slice(1);
 const ref = (i: Issue) => `${i.repo}#${i.number}`;
 const called = (o: Out, ...names: string[]) => names.filter((n) => o.calls.includes(n));
+/** The given calls in the order the pass made them (called() keeps the order they're named in). */
+const order = (o: Out, ...names: string[]) => o.calls.filter((c) => names.includes(c));
 
 describe("tickOnce: early returns, in order", () => {
   test("a self-update that just updated the checkout ends the tick before anything else, even while paused", () => {
@@ -51,16 +56,18 @@ describe("tickOnce: early returns, in order", () => {
     const o = out.hold;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toBe("holding launches to update to bbbbbbb");
-    expect(called(o, "syncAnswers", "sweepWorktrees", "reap", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "reap", "fetchQuota"]);
+    // A pass that can launch reads the quota once, after reaping and the umbrella and roadmap checks.
+    expect(order(o, "syncAnswers", "sweepWorktrees", "reap", "reconcileUmbrellas", "reconcileRoadmaps", "fetchQuota"))
+      .toEqual(["syncAnswers", "sweepWorktrees", "reap", "reconcileUmbrellas", "reconcileRoadmaps", "fetchQuota"]);
     expect(called(o, ...LAUNCHING)).toEqual([]);
   });
 
-  test("paused: after the answer sync and sweep, before the webhook check, reaping and launching", () => {
+  test("paused: after the answer sync, sweep and quota reading, before the webhook check, reaping and launching", () => {
     const o = out.paused;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
-    expect(called(o, "syncAnswers", "sweepWorktrees")).toEqual(["syncAnswers", "sweepWorktrees"]);
-    expect(called(o, "readWebhook", "reap", "fetchQuota", ...LAUNCHING)).toEqual([]);
+    expect(order(o, "syncAnswers", "sweepWorktrees", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "fetchQuota"]);
+    expect(called(o, "readWebhook", "reap", "memAvailableMb", ...LAUNCHING)).toEqual([]);
   });
 
   test("paused: the pass's one search feeds the answer sync, and nothing more is searched", () => {
@@ -78,7 +85,8 @@ describe("tickOnce: early returns, in order", () => {
     const o = out.noWebhook;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toStartWith("not configured: no webhook URL");
-    expect(called(o, "reap", "fetchQuota", ...LAUNCHING)).toEqual([]);
+    expect(called(o, "reap", "memAvailableMb", ...LAUNCHING)).toEqual([]);
+    expect(order(o, "readWebhook", "fetchQuota")).toEqual(["readWebhook", "fetchQuota"]);
   });
 
   test("no free slots: all busy, quota exhausted, or maxWorkers 0, each before the memory check", () => {
@@ -109,6 +117,31 @@ describe("tickOnce: quota-unknown bookkeeping", () => {
   });
   test("a known reading leaves nothing behind", () => {
     expect("quotaUnknownSince" in out.slotsBusy.state!).toBe(false);
+  });
+  test("paused: a feed that came back clears an old quota-unknown record, so the fault doesn't outlive the outage", () => {
+    const o = out.pausedQuotaKnown;
+    expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect("quotaUnknownSince" in o.state!).toBe(false);
+    expect(o.status!.quota).toMatchObject({ state: "normal" });
+  });
+  test("paused: a feed still unknown keeps the original start, or records one", () => {
+    expect(out.pausedQuotaUnknown.state!.quotaUnknownSince).toBe(oldUnknown);
+    expect(out.pausedQuotaUnknown.status!.quota).toMatchObject({ state: "unknown", detail: "dashboard unreachable" });
+    expect(out.pausedQuotaUnknownNew.state!.quotaUnknownSince).toBe(out.pausedQuotaUnknownNew.status!.at);
+  });
+  test("paused: a quota read that throws is logged, leaves the record as it is, and the pass still ends paused", () => {
+    const o = out.pausedQuotaThrows;
+    expect(o).toMatchObject({ ret: false, threw: null });
+    expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(o.state!.quotaUnknownSince).toBe(oldUnknown);
+    expect(o.log).toEqual(["quota read failed: review.proxyUrl.trim is not a function", "tick: paused (agentctl resume to restart)"]);
+  });
+  test("paused: the quota reading still launches and reaps nothing", () => {
+    for (const o of [out.pausedQuotaKnown, out.pausedQuotaUnknown, out.pausedQuotaUnknownNew]) {
+      expect(o.ret).toBe(false);
+      expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+      expect(called(o, "readWebhook", "reap", ...LAUNCHING)).toEqual([]);
+    }
   });
 });
 
@@ -262,6 +295,27 @@ describe("tickOnce: a failed search", () => {
   });
 });
 
+describe("tickOnce: a failed search, then an early end", () => {
+  test("paused: completes the pass (status, stuck worktree), then throws the search's error", () => {
+    const o = out.searchFailedPaused;
+    expect(o.threw).toBe("HTTP 403: secondary rate limit");
+    expect(o.ret).toBeNull();
+    expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(o.state!.stuckWorktrees).toEqual([{ path: "/w/stuck", jobId: "20261201-0000-implement-a-1-stuk", error: "EACCES", since: o.status!.at }]);
+    expect(called(o, "syncAnswers", "reap", ...LAUNCHING)).toEqual([]);
+    expect(o.log.slice(-2)).toEqual(["decision sync failed: HTTP 403: secondary rate limit", "tick: paused (agentctl resume to restart)"]);
+  });
+
+  test("all slots busy: completes the pass (status, the reaper's cooldown), then throws the search's error", () => {
+    const o = out.searchFailedSlotsBusy;
+    expect(o.threw).toBe("HTTP 403: secondary rate limit");
+    expect(o.status!.decision).toBe("all worker slots busy");
+    expect(o.state!.repos["o/a"].cooldownUntil).toBe("2026-12-31T00:00:00.000Z");
+    expect(o.state!.stuckWorktrees).toHaveLength(1);
+    expect(called(o, "syncAnswers", ...LAUNCHING)).toEqual([]);
+  });
+});
+
 describe("tickOnce: dry run", () => {
   test("writes neither status.json nor state.json and changes nothing outside, but checks local sync", () => {
     const o = out.dryRun;
@@ -282,6 +336,24 @@ describe("tickOnce: contributor repos", () => {
   test("a repo in contributorRepos is searched by its slug, not its owner's whole account, and its work launches", () => {
     expect(out.contributor.searches.map((x) => x.owner)).toEqual(["o", "team/moot"]);
     expect(out.contributor.launches[0]).toContainEqual(expect.objectContaining({ mode: "implement", repo: "team/moot", issue: 5 }));
+  });
+});
+
+describe("tickOnce: the roadmap check", () => {
+  test("a rate-limited issues read logs `roadmap check failed`, edits no vision issue, and the pass goes on", () => {
+    const o = out.roadmapRateLimited;
+    expect(o.threw).toBeNull();
+    expect(o.log).toContain("roadmap check failed: roadmap issues read returned no data: no data");
+    expect(o.log.filter((l) => l.startsWith("roadmap:"))).toEqual([]);
+    expect(o.roadmapEdits).toEqual([]);
+    expect(o.launches).toHaveLength(1);
+  });
+});
+
+describe("tickOnce: a follow-up on a task PR", () => {
+  test("an issue the owner put back to agent:ready while in agent:review launches a follow-up, outside the recent-job window", () => {
+    const tasks = out.followUp.launches.flat().filter((l) => l.mode === "task");
+    expect(tasks).toEqual([expect.objectContaining({ repo: "o/a", issue: 7, reason: "follow-up on agent PR", followUp: true })]);
   });
 });
 
@@ -345,7 +417,7 @@ describe("tickOnce: a pass that throws after the reaper", () => {
 // tick() around a pass that throws: tests/fixtures/tick-failure.ts, in its own process on a scratch state folder.
 describe("tick: a pass that throws", () => {
   type Step = { threw: string | null; tickFailure: { since: string; lastAt: string; count: number; error: string } | null; hasKey: boolean; log: string[]; lockLeft: boolean };
-  let f: Record<string, Step> & { recordedText: string; kickedPasses: number };
+  let f: Record<string, Step> & { recordedText: string; kickedPasses: number; statusAfterLowMemory: Record<string, any> };
   beforeAll(() => {
     const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-failure.ts")], {
       env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-failure-test-")) }, stdout: "pipe", stderr: "pipe",
@@ -376,10 +448,32 @@ describe("tick: a pass that throws", () => {
     expect(f.dryRun).toEqual({ threw: expect.stringContaining("secondary rate limit"), tickFailure: null, hasKey: false, log: [], lockLeft: false });
   });
 
-  test("the next completed pass clears it: an early end (paused), or a normal one; a dry run leaves it", () => {
-    expect(f.pausedPass).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
-    // The pass's one search failed: a paused pass still completes, and says the answer sync didn't run.
-    expect(f.pausedPass.log).toEqual([`decision sync failed: ${CLEANED}`, "tick: paused (agentctl resume to restart)"]);
+  // Before #94 an early end cleared the failure, so a logged-out gh or a lasting rate limit hid while every slot was busy.
+  const EARLY_ENDS: [string, string][] = [
+    ["pausedPass", "paused (agentctl resume to restart)"],
+    ["slotsBusyPass", "all worker slots busy"],
+    ["quotaExhaustedPass", "quota exhausted, waiting: weekly budget used up"],
+    ["maxWorkersZeroPass", "maxWorkers is 0, so nothing launches"],
+    ["holdPass", "holding launches to update to bbbbbbb"],
+    ["lowMemoryPass", "low memory: 1000 MB free (< 1500)"],
+  ];
+  test("a pass whose search failed and that then ends early records the failure (each early end), not clears it", () => {
+    EARLY_ENDS.forEach(([key, decision], i) => {
+      const s = f[key];
+      expect(s.threw).toStartWith("gh search issues --owner o");
+      expect(s.tickFailure).toMatchObject({ since: f.first.tickFailure!.since, count: 4 + i, error: CLEANED });
+      expect(s.lockLeft).toBe(false);
+      // The pass still completes and says the answer sync didn't run; then tick() logs the failure as for a thrown pass.
+      expect(s.log).toEqual([`decision sync failed: ${CLEANED}`, `tick: ${decision}`, `tick failed: ${CLEANED}`]);
+    });
+    for (const [a, b] of EARLY_ENDS.slice(1).map(([k], i) => [f[EARLY_ENDS[i][0]], f[k]])) expect(b.tickFailure!.lastAt > a.tickFailure!.lastAt).toBe(true);
+    // ...and writes its status.
+    expect(f.statusAfterLowMemory.decision).toBe("low memory: 1000 MB free (< 1500)");
+  });
+
+  test("the next pass whose search succeeds clears it: an early end (paused), or a normal one; a dry run leaves it", () => {
+    expect(f.pausedSearchOk).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
+    expect(f.pausedSearchOk.log).toEqual(["tick: paused (agentctl resume to restart)"]);
     expect(f.dryRunAfter.tickFailure).toMatchObject({ count: 1 });
     expect(f.completed).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
   });

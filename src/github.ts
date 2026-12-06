@@ -163,7 +163,7 @@ export function prView(repo: string, n: number): PrInfo & { mergeable: string } 
   );
 }
 
-export type GraphqlResult = { data: Record<string, any> | null; errors: { message: string; path?: (string | number)[] }[] };
+export type GraphqlResult = { data: Record<string, any> | null; errors: { message: string; path?: (string | number)[]; type?: string }[] };
 
 /** One `gh api graphql` call. Partial results come back with their errors; a failed call throws. */
 export function graphql(query: string, timeoutMs = 60_000): GraphqlResult {

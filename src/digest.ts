@@ -21,7 +21,7 @@ export function webhookBanner(e: WebhookError | null): string[] {
 
 /** The digest's "Needs you" lines for pipeline faults (src/faults.ts), listed before the repo items. */
 export function faultLines(faults: PipelineFault[]): string[] {
-  return faults.map((f) => `- 🛠 **Pipeline: ${f.title}.** ${f.detail}. ${f.action}.`);
+  return faults.map((f) => `- ${f.severity === "warn" ? "⚠️" : "🛠"} **Pipeline: ${f.title}.** ${f.detail}. ${f.action}.`);
 }
 
 /** The digest's "Needs you" lines for stuck stacks: umbrella attention items with `stuck` set (ownerAttention). */

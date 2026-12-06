@@ -3,7 +3,8 @@ import type { IssueRef } from "./github";
 import { selfOutOfScope } from "./repos";
 import { ACTIVE, dayKey, type Job, type JobMode, type RepoInfo, type State } from "./store";
 
-export type Launch = { mode: JobMode; repo: string; issue?: number; title?: string; reason: string };
+/** followUp: a task whose issue still has agent:review, i.e. the owner re-added agent:ready to ask for changes to its PR. */
+export type Launch = { mode: JobMode; repo: string; issue?: number; title?: string; reason: string; followUp?: boolean };
 
 export type SelectInput = {
   cfg: Config;
@@ -32,7 +33,8 @@ const has = (labels: string[], ...names: string[]) => names.some((n) => labels.i
 
 /**
  * Decide what to launch this tick. Priority:
- *   1. task      - owner-approved issues (agent:ready)
+ *   1. task      - owner-approved issues (agent:ready). With agent:review too, the owner asked for a follow-up on the
+ *                  agent's PR: a task job hands off with agent:review only, so re-adding agent:ready is that request.
  *   2. implement - filed improvements not yet stacked (agent:improvement)
  *   3. plan      - acting on owner decisions: for repos with answered decisions not yet acted on.
  *                  Not limited by the daily plan cap, and doesn't wait for 1 and 2 to be empty.
@@ -61,7 +63,7 @@ export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipeline
     !recent.has(key(i.repo, i.number));
 
   const byAge = (a: IssueRef, b: IssueRef) => a.createdAt.localeCompare(b.createdAt);
-  const tasks = inp.ready.filter((i) => actionable(i, ["agent:working", "agent:needs-human", "agent:review"])).sort(byAge);
+  const tasks = inp.ready.filter((i) => actionable(i, ["agent:working", "agent:needs-human"])).sort(byAge);
   const impls = inp.improvements
     .filter((i) => !inp.pausedRepos.has(i.repo.toLowerCase()))
     .filter((i) => actionable(i, ["agent:working", "agent:stacked", "agent:needs-human"]))
@@ -69,7 +71,10 @@ export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipeline
 
   const launches: Launch[] = [];
   const queue: Launch[] = [
-    ...tasks.map((i) => ({ mode: "task" as const, repo: eligible.get(i.repo.toLowerCase())!.slug, issue: i.number, title: i.title, reason: "owner-approved issue" })),
+    ...tasks.map((i): Launch => {
+      const followUp = i.labels.includes("agent:review");
+      return { mode: "task", repo: eligible.get(i.repo.toLowerCase())!.slug, issue: i.number, title: i.title, reason: followUp ? "follow-up on agent PR" : "owner-approved issue", ...(followUp ? { followUp } : {}) };
+    }),
     ...impls.map((i) => ({ mode: "implement" as const, repo: eligible.get(i.repo.toLowerCase())!.slug, issue: i.number, title: i.title, reason: "filed improvement" })),
   ];
   for (const l of queue) {

@@ -12,6 +12,7 @@ import { liveCheckoutTick } from "../../src/livecheckout";
 import type { LocalSync } from "../../src/localsync";
 import { launchAll, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
 import type { QuotaView } from "../../src/quota";
+import { reconcileRoadmaps } from "../../src/roadmap";
 import type { Launch } from "../../src/select";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
 import { dayKey, ensureDirs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
@@ -43,6 +44,9 @@ const runningJob = (id: string, repoSlug: string): Job => ({
   codexReview: true, createdAt: new Date(NOW).toISOString(), startedAt: new Date(NOW).toISOString(), heartbeatAt: new Date(NOW).toISOString(), notes: [],
 });
 
+const LOG = join(PATHS.logs, "pump.log");
+const logLines = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").filter(Boolean) : []);
+
 type Scenario = {
   cfg?: Partial<Config>;
   io?: Partial<TickIO>;
@@ -61,6 +65,7 @@ async function run(s: Scenario) {
   if (s.paused) writeFileSync(PATHS.paused, "now");
   for (const j of s.jobs ?? []) saveJob(j);
   const stateBefore = existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null;
+  const logBefore = logLines().length;
   const cfg = { ...baseCfg(), ...s.cfg };
   const calls: string[] = [];
   const launchCalls: Launch[][] = [];
@@ -126,6 +131,7 @@ async function run(s: Scenario) {
     status: read(PATHS.status),
     state: read(PATHS.state),
     stateUnchanged: (existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null) === stateBefore,
+    log: logLines().slice(logBefore).map((l) => l.replace(/^\S+ /, "")),
     printed: printed.length ? JSON.parse(printed.join("\n")) : null,
     calls,
     launches: launchCalls,
@@ -154,6 +160,14 @@ out.paused = await run({
   paused: true,
   io: { readWebhook: () => null, sweepWorktrees: () => ({ removed: [], failed: [{ path: "/w/stuck", jobId: "20261201-0000-implement-a-1-stuk", error: "EACCES" }] }) },
 });
+// Paused with a quota-unknown fault recorded two hours ago: the feed has since come back, or is still down (#100).
+const OLD_UNKNOWN = new Date(NOW - 2 * HOUR).toISOString();
+const pausedUnknown = { paused: true, state: { repos: {}, plansByDay: {}, quotaUnknownSince: OLD_UNKNOWN } as State };
+out.pausedQuotaKnown = await run({ ...pausedUnknown });
+out.pausedQuotaUnknown = await run({ ...pausedUnknown, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
+out.pausedQuotaUnknownNew = await run({ paused: true, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
+out.pausedQuotaThrows = await run({ ...pausedUnknown, io: { fetchQuota: async () => { throw new Error("review.proxyUrl.trim is not a function"); } } });
+out.oldUnknown = OLD_UNKNOWN as unknown;
 out.noWebhook = await run({ ...busy, io: { readWebhook: () => null } });
 out.slotsBusy = await run({ ...busy, io: { ...lowMem.io } });
 out.quotaExhausted = await run({ io: { ...lowMem.io, fetchQuota: async () => quota({ state: "exhausted", maxWorkers: 0, detail: "weekly budget used up" }) } });
@@ -278,6 +292,18 @@ out.searchFailed = await run({
     reap: (_c, state) => void (repoState(state, "o/a").cooldownUntil = "2026-12-31T00:00:00.000Z"),
   },
 });
+
+// The pass's one search fails and the pass then ends early: it still writes its status and saves its state (the
+// sweep's stuck worktree, the reaper's cooldown), then throws the search's error so tick() records it.
+const searchDown: Partial<TickIO> = {
+  searchOpenIssuesByLabels: () => {
+    throw new Error("HTTP 403: secondary rate limit");
+  },
+  sweepWorktrees: () => ({ removed: [], failed: [{ path: "/w/stuck", jobId: "20261201-0000-implement-a-1-stuk", error: "EACCES" }] }),
+  reap: (_c, state) => void (repoState(state, "o/a").cooldownUntil = "2026-12-31T00:00:00.000Z"),
+};
+out.searchFailedPaused = await run({ paused: true, io: searchDown });
+out.searchFailedSlotsBusy = await run({ ...busy, io: { ...lowMem.io, ...searchDown } });
 
 // A pass that throws after the reaper, from each place that can: it still saves what it did so far. The reaper put
 // a plan cooldown on o/r (saved only in memory, as reap() does), and the error still reaches the caller unchanged.
@@ -415,6 +441,36 @@ out.contributor = await run({
   io: { allRepos: () => [...REPOS, repo("team/moot", "2026-12-03T00:00:00Z")] },
   issues: { "agent:improvement": [issue("team/moot", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
 });
+
+// The owner re-added agent:ready to two handed-off tasks (agent:review): the one whose job finished 30 minutes ago gets a
+// follow-up launch; the one whose job finished 10 minutes ago waits for the recent-job window.
+const doneTask = (id: string, repoSlug: string, n: number, minsAgo: number): Job => ({
+  ...runningJob(id, repoSlug), mode: "task", issue: n, status: "done", finishedAt: new Date(NOW - minsAgo * 60_000).toISOString(),
+});
+out.followUp = await run({
+  jobs: [doneTask("20261203-0000-task-a-7-done", "o/a", 7, 30), doneTask("20261203-0000-task-b-8-done", "o/b", 8, 10)],
+  issues: { "agent:ready": [issue("o/a", 7, ["agent:ready", "agent:review"], "2026-11-01T00:00:00Z"), issue("o/b", 8, ["agent:ready", "agent:review"], "2026-11-01T00:00:00Z")] },
+});
+
+// The real roadmap check, with GitHub's issues read rate-limited (no data): the pass logs the failure, edits no vision
+// issue and goes on to launch as usual.
+const roadmapEdits: string[] = [];
+out.roadmapRateLimited = { ...(await run({
+  issues: twoImpls,
+  io: {
+    reconcileRoadmaps: (slugs, dryRun) =>
+      reconcileRoadmaps(slugs, dryRun, {
+        graphql: (q) =>
+          q.includes("agent:vision")
+            ? { data: { r0: { issues: { nodes: [{ number: 1, body: "## Roadmap\n\n1. **A.** #12 (📦 stacked)\n" }] } } }, errors: [] }
+            : { data: null, errors: [] },
+        readIssue: () => {
+          throw new Error("no fresh read expected");
+        },
+        editBody: (slug, n) => void roadmapEdits.push(`${slug}#${n}`),
+      }),
+  },
+})), roadmapEdits };
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };

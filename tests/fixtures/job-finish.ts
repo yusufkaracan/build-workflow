@@ -24,6 +24,11 @@ const job = (id: string, status: Job["status"], over: Partial<Job> = {}): Job =>
   return j;
 };
 
+const TASK_LABELS: Record<string, string[]> = {
+  "o/t#1": ["agent:working", "agent:ready"], // the hand-off was skipped: agent:ready is the old approval
+  "o/t#4": ["agent:working", "agent:review"], // handed off, nothing since
+  "o/t#5": ["agent:working", "agent:review", "agent:ready"], // the owner asked for a follow-up before finish ran
+};
 type Call = { job: string; call: string };
 const calls: Call[] = [];
 let current = "";
@@ -41,6 +46,13 @@ const io: FinishIO = {
     return { handled, left: [9] };
   },
   reconcileVision: (repo) => void calls.push({ job: current, call: `reconcileVision ${repo}` }),
+  // The labels on each o/t task issue when its job finishes; any other issue can't be read.
+  issueView: (repo, n) => {
+    calls.push({ job: current, call: `view ${repo}#${n}` });
+    if (n === 7) throw new Error("Unexpected token < in JSON");
+    const labels = TASK_LABELS[`${repo}#${n}`];
+    return labels ? { state: "OPEN", labels, title: "t", url: "" } : null;
+  },
 };
 
 const out: Record<string, unknown> = {};
@@ -89,6 +101,18 @@ run("impl-blocked", "blocked", "needs the owner");
 // A task job.
 job("task-done", "running", { mode: "task", repo: "o/t", issue: 1 });
 run("task-done", "done", "did the task");
+job("task-handed-off", "running", { mode: "task", repo: "o/t", issue: 4 });
+run("task-handed-off", "done", "PR #9");
+job("task-follow-up-asked", "running", { mode: "task", repo: "o/t", issue: 5 });
+run("task-follow-up-asked", "done", "PR #10");
+job("task-unreadable", "running", { mode: "task", repo: "o/t", issue: 6 });
+run("task-unreadable", "done", "PR #11");
+job("task-view-throws", "running", { mode: "task", repo: "o/t", issue: 7 });
+run("task-view-throws", "done", "PR #12");
+job("task-blocked", "running", { mode: "task", repo: "o/t", issue: 2 });
+run("task-blocked", "blocked", "needs the owner");
+job("task-failed", "running", { mode: "task", repo: "o/t", issue: 3 });
+run("task-failed", "failed", "broke");
 // Its worktree can't be deleted (root-owned files): the rest of finishing still happens.
 job("rm-fails", "running", { issue: 16 });
 run("rm-fails", "done", "stacked anyway");

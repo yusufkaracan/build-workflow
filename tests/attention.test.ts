@@ -16,6 +16,14 @@ const umbrella = (stacked: number, p: UmbrellaInfo | undefined, over: Partial<At
   ownerAttention({ needs: [], review: [], stacked: stackedIn("o/r", stacked), decisions: [], repoStates: {}, umbrellaFor: () => p, stackCap: 8, now: NOW, ...over })
     .find((a) => a.kind === "umbrella")!;
 
+describe("review attention", () => {
+  const ref = (number: number, labels: string[]): IssueRef => ({ repo: "o/r", number, title: `r${number}`, labels, createdAt: ago(H), url: `https://github.com/o/r/issues/${number}` });
+  test("a follow-up the owner sent back (agent:ready + agent:review) is left out; a plain agent:review issue stays", () => {
+    const a = ownerAttention({ needs: [], review: [ref(1, ["agent:ready", "agent:review"]), ref(2, ["agent:review"])], stacked: [], decisions: [], repoStates: {}, umbrellaFor: () => undefined });
+    expect(a.map((x) => `${x.kind} #${x.number}`)).toEqual(["review #2"]);
+  });
+});
+
 describe("stuck stack (umbrella attention)", () => {
   test("each reason on its own", () => {
     expect(umbrella(8, pr()).stuck).toEqual(["at-cap"]);

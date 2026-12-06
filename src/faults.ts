@@ -2,7 +2,7 @@ import type { QuotaState } from "./quota";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveCheckoutState } from "./livecheckout";
-import { short, type SelfUpdateState } from "./selfupdate";
+import { pendingRetry, retryNote, short, type SelfUpdateState } from "./selfupdate";
 import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./store";
 
 /**
@@ -15,7 +15,8 @@ import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, Ti
  *  - repeated-stalls:  the reaper stalled 2+ jobs in the window, which usually means a broken worker setup
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
  *  - self-update:      the live checkout's self-update failed and holds launches, was skipped (uncommitted changes,
- *                      diverged history), or has held launches for SELF_UPDATE_HOLD_MINUTES waiting for jobs to finish
+ *                      diverged history), or has held launches for SELF_UPDATE_HOLD_MINUTES waiting for jobs to finish;
+ *                      a warning (severity "warn") while one that failed for an outside reason waits for its retry
  *  - decision-unrecorded: an owner answer on a decision issue failed to record DECISION_FAILURES_THRESHOLD times, or for
  *                      DECISION_FAILURE_MINUTES; one per decision issue
  *  - codex-review-failing: CODEX_REVIEW_FAILURES_THRESHOLD workers' Codex reviews in a row failed (CLIProxyAPI down, a
@@ -34,6 +35,8 @@ export type PipelineFault = {
   action: string;
   /** ISO time the fault started, when known. */
   since?: string;
+  /** "warn" for a fault that doesn't stop the pipeline and may clear on its own; absent for the rest. */
+  severity?: "warn";
 };
 
 /** agent-pump.timer's OnUnitActiveSec (systemd/agent-pump.timer). */
@@ -179,7 +182,7 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
   }
 
   const su = inp.selfUpdate;
-  if (su?.failed && su.target === su.failed.target) {
+  if (su?.failed && su.target === su.failed.target && !pendingRetry(su.failed)) {
     const f = su.failed;
     out.push({
       kind: "self-update",
@@ -189,6 +192,17 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
         ? "Put the checkout the pipeline runs from back on a working commit by hand, then run `agentctl self-update --clear`"
         : "Fix it on the default branch (a newer commit is tried automatically), or run `agentctl self-update --clear` to launch on the current code",
       since: su.since ?? f.at,
+    });
+  } else if (!su?.target && pendingRetry(su?.failed) && su?.skipped?.reason !== "dirty") {
+    // A due retry that met uncommitted changes falls through to the dirty-checkout fault below, with its fix.
+    const f = su!.failed!;
+    out.push({
+      kind: "self-update",
+      title: "A self-update of the live checkout failed for an outside reason and will be retried; launches continue",
+      detail: `${retryNote(f)}${f.detail ? `. ${clean(f.detail, 200)}` : ""}`,
+      action: "Nothing yet if it was a passing outage; if it keeps failing, fix the cause shown, or run `agentctl self-update --clear` to stop retrying this commit",
+      since: f.at,
+      severity: "warn",
     });
   } else if (su?.target && su.since && Number.isFinite(Date.parse(su.since)) && now - Date.parse(su.since) >= SELF_UPDATE_HOLD_MINUTES * MIN) {
     out.push({

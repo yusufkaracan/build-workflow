@@ -10,6 +10,7 @@ import type { CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
 import { fetchQuota, type QuotaView } from "./quota";
 import { describeLiveCheckout } from "./livecheckout";
+import { OUTSIDE_CHECKS } from "./outsidechecks";
 import { describeSelfUpdate } from "./selfupdate";
 import { run } from "./sh";
 import { faultItems, holdItems, localSignals } from "./status";
@@ -89,7 +90,7 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
     const found = io.which(bin);
     add(found, REQUIRED_BINS.has(bin) ? "fail" : "warn", `${bin} on PATH`, bin === "codex" && !found ? "the review falls back to a reviewer subagent" : "");
   }
-  add(io.ghAuthed(), "fail", "gh is authenticated");
+  add(io.ghAuthed(), "fail", OUTSIDE_CHECKS.gh);
   let cfg: Config | undefined;
   try {
     cfg = io.loadConfig();
@@ -104,7 +105,7 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   // From the pump's record of failed launches only: a test POST would open a real T3 thread.
   const state = io.loadState();
   const hookErr = activeWebhookError(state, hook);
-  add(!hookErr, "fail", "webhook accepting launches", hookErr ? `${describeWebhookError(hookErr)}; recreate the Agent job webhook (t3/recreate-agent-job.md)` : "no refused launch recorded for this URL");
+  add(!hookErr, "fail", OUTSIDE_CHECKS.webhook, hookErr ? `${describeWebhookError(hookErr)}; recreate the Agent job webhook (t3/recreate-agent-job.md)` : "no refused launch recorded for this URL");
   if (cfg) {
     // Every CLIProxyAPI problem is a warning: like proxyRoute(), the review then uses the Codex CLI's own login,
     // and if the proxy is down the worker falls back to a reviewer subagent.
@@ -120,9 +121,9 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
       }
     }
     const q = await io.fetchQuota(cfg);
-    add(q.state !== "unknown", "fail", "quota dashboard reachable", `${q.state}: ${q.detail}`);
+    add(q.state !== "unknown", "fail", OUTSIDE_CHECKS.quota, `${q.state}: ${q.detail}`);
   }
-  add(io.timerActive(), "fail", "agent-pump.timer active");
+  add(io.timerActive(), "fail", OUTSIDE_CHECKS.timer);
   add(io.which("agentctl"), "warn", "agentctl wrapper on PATH");
   const paused = io.paused();
   add(!paused, "warn", "not paused", paused ? "no new jobs launch; `agentctl resume` to restart" : "");

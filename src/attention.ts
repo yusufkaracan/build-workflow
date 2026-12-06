@@ -122,6 +122,9 @@ function stuckText(repo: string, reasons: StuckReason[], stacked: number, pr: Um
   return { detail: why.join("; "), action: action[0].toUpperCase() + action.slice(1) };
 }
 
+/** An issue carrying both agent:ready and agent:review: a follow-up the owner asked for, waiting for the pump to launch it. */
+export const queuedFollowUp = (labels: string[]) => labels.includes("agent:ready") && labels.includes("agent:review");
+
 const refs = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
 
 export function ownerAttention(inp: AttentionInput): Attention[] {
@@ -176,7 +179,8 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
     out.push(stuck.length ? { ...item, stuck, ...stuckText(repo, stuck, n, pr, inp.stackCap, now) } : item);
   }
   for (const i of inp.review) {
-    if (skip(i.repo)) continue;
+    // agent:ready + agent:review is a follow-up the owner sent back for changes, queued for the pump (#85): not a PR to review.
+    if (skip(i.repo) || queuedFollowUp(i.labels)) continue;
     out.push({ kind: "review", repo: i.repo, number: i.number, url: i.url, title: i.title, action: "Review and merge the agent's PR for this issue" });
   }
   return out;

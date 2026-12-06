@@ -297,7 +297,8 @@ export type PrWaitResult = "complete" | "complete-ci-blocked" | "complete-with-f
 
 /** Exit 0 = everything finished and checks pass, 1 = finished with failing checks, 2 = timed out, 3 = PR not open,
  *  4 = finished and nothing failed, but GitHub refused to start some checks (billing), so they never ran.
- *  prWait itself also exits 5 = gh can't read the PR (wrong number or repo, expired login) and 6 = the job was stopped. */
+ *  prWait itself also exits 5 = gh can't read the PR or its inline review comments (wrong number or repo, expired login,
+ *  rate limit) and 6 = the job was stopped. */
 export function prWaitOutcome(prState: string, settled: boolean, a: Pick<PrAnalysis, "failedChecks" | "notStarted">): { result: PrWaitResult; code: number } {
   if (prState !== "OPEN") return { result: `pr-${prState.toLowerCase()}`, code: 3 };
   if (!settled) return { result: "timeout", code: 2 };
@@ -324,7 +325,7 @@ export function notStartedAdvice(a: Pick<PrAnalysis, "notStarted" | "notStartedR
 
 /** How long pr-wait sleeps between looks at the PR. */
 export const PR_WAIT_POLL_MS = 45_000;
-/** Failed `gh pr view` calls in a row after which pr-wait gives up with exit 5. */
+/** Failed reads of the PR in a row (`gh pr view`, or the inline comments after it) after which pr-wait gives up with exit 5. */
 export const PR_VIEW_MAX_FAILURES = 5;
 export const PR_WAIT_ERROR = 5;
 export const PR_WAIT_STOPPED = 6;
@@ -354,25 +355,59 @@ export function viewErrorAdvice(repo: string, pr: number): string {
   return `gh couldn't read ${repo}#${pr}. Check the PR number and repo: \`gh pr list --repo ${repo} --head <your branch>\` shows your branch's PR (an issue number isn't a PR number). Then check \`gh auth status\`: an expired login fails every call. Fix what's wrong and run pr-wait again. If it still fails, take the needs-human path.`;
 }
 
+/** What to tell the agent when gh read the PR but not its inline review comments. */
+export function inlineErrorAdvice(repo: string, pr: number): string {
+  return `gh read ${repo}#${pr} but not its inline review comments, where CodeRabbit, Greptile and Copilot put most findings, so the reviews can't be judged finished. A rate limit (HTTP 403 or 429, "rate limit") clears by itself: wait a few minutes and run pr-wait again. Otherwise check \`gh auth status\`: an expired login fails every call. Don't stack or merge on this result. If it still fails, take the needs-human path.`;
+}
+
+/**
+ * Read the PR's inline review comments (one JSON object per line from `gh api --jq '.[]'`). A failed call or a line
+ * that isn't JSON is an error, never an empty list: a missing comment would hide a reviewer's finding.
+ */
+export function readInline(io: Pick<PrWaitIO, "run">, repo: string, pr: number): { inline: any[] } | { error: string } {
+  const path = `repos/${repo}/pulls/${pr}/comments`;
+  const r = io.run(["gh", "api", "--paginate", path, "--jq", ".[]"]);
+  if (r.code !== 0) return { error: `gh api ${path}: ${firstErrorLine(r.stderr) || `exited ${r.code}`}` };
+  const inline: any[] = [];
+  for (const line of r.stdout.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      inline.push(JSON.parse(line));
+    } catch {
+      return { error: `gh api ${path} printed a line that isn't JSON` };
+    }
+  }
+  return { inline };
+}
+
 export async function prWait(jobId: string | undefined, repo: string, pr: number, cfg: Config, io: PrWaitIO = realPrWaitIO): Promise<number> {
   const owner = cfg.owners[0];
   const P = cfg.prWait;
   const start = io.now();
   const deadline = start + P.timeoutMinutes * 60_000;
   let failures = 0;
-  /** The last PR snapshot gh returned, so a deadline that falls in a run of failed views still reports a timeout. */
+  /** Whether the latest failure was the inline-comments read (not `gh pr view`), for the advice on giving up. */
+  let inlineFailed = false;
+  /** The last complete snapshot (view and inline comments), so a deadline that falls in a run of failed reads still reports a timeout. */
   let last: { view: any; inline: any[]; a: PrAnalysis; at: number } | null = null;
 
-  /** `stale` is set when gh failed at the deadline and this reports the last view gh did return. */
-  const report = (view: any, inline: any[], analysis: PrAnalysis, settled: boolean, now: number, stale?: { at: number; error: string }): number => {
+  /** Look up the checks GitHub refused to start on a fresh, open view and fold them into the ci-blocked record. The
+   *  inline comments play no part in it, so a view whose comments couldn't be read still counts. */
+  const noteCi = (view: any, inline: any[], a: PrAnalysis): PrAnalysis => {
+    const r = withNotStarted({ view, inline }, owner, a, () => io.fetchNotStarted(repo, pr, view.headRefOid));
+    if (r.known) io.recordCiBlocked(repo, pr, r.a);
+    return r.a;
+  };
+  /** The head whose CI state a poll with unreadable comments already recorded, so each head costs one lookup at most. */
+  let notedHead = "";
+
+  /** `stale` is set when gh failed at the deadline and this reports the last complete read. `inlineError` is set when a
+   *  closed PR is reported although its inline comments couldn't be read. */
+  const report = (view: any, inline: any[], analysis: PrAnalysis, settled: boolean, now: number, stale?: { at: number; error: string }, inlineError?: string): number => {
     let a = analysis;
     const waited = (now - start) / 60_000;
     // A stale view's checks may be out of date: they mustn't touch the shared ci-blocked record (the owner's billing alert).
-    if (view.state === "OPEN" && !stale) {
-      const r = withNotStarted({ view, inline }, owner, a, () => io.fetchNotStarted(repo, pr, view.headRefOid));
-      a = r.a;
-      if (r.known) io.recordCiBlocked(repo, pr, a);
-    }
+    if (view.state === "OPEN" && !stale) a = noteCi(view, inline, a);
     const { result, code } = prWaitOutcome(view.state, settled, a);
     const blocked = a.notStarted.length ? ` ${notStartedAdvice(a, repo, io.now())}` : "";
     const next =
@@ -382,7 +417,7 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
           ? `All reviews and every check that ran have finished. Read every finding below (and the full threads with gh if needed), address all substantive ones in ONE round, push once, then run pr-wait again. Merge only after a pr-wait that comes back complete, or complete-ci-blocked with your local runs of the blocked suites passing, with nothing left to fix.${blocked}`
           : result === "timeout"
             ? `Still pending after ${P.timeoutMinutes} min: ${a.pending.join("; ")}. Run pr-wait once more. If the same reviewers are still pending after that, say so in a PR comment and continue without them.${blocked}`
-            : "The PR is no longer open.";
+            : `The PR is no longer open.${inlineError ? " Its inline review comments couldn't be read, so inlineComments is null, not empty: read them with gh if you need them." : ""}`;
     // An old view can't confirm that reviewers are still pending, so it mustn't count toward continuing without them.
     const staleNote = stale
       ? `gh couldn't read the PR at the deadline (${stale.error}), so this result is from its last view, at ${new Date(stale.at).toISOString().slice(0, 16).replace("T", " ")} UTC. It doesn't count as a timeout for continuing without reviewers: run pr-wait again, and if gh still can't read the PR, follow what that run says. `
@@ -391,7 +426,9 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
       result, pr: view.url, head: a.head.slice(0, 7), waitedMinutes: Math.round(waited),
       ...(stale ? { stale: true, lastViewAt: new Date(stale.at).toISOString(), lastReadError: stale.error } : {}),
       pending: a.pending, failedChecks: a.failedChecks, notStarted: a.notStarted, notStartedRuns: a.notStartedRuns, checks: a.checks, reviewers: a.reviewers,
-      reviews: a.reviews, comments: a.comments, inlineComments: a.inline, next: staleNote + next,
+      reviews: a.reviews, comments: a.comments, inlineComments: inlineError ? null : a.inline,
+      ...(inlineError ? { inlineReadError: inlineError } : {}),
+      next: staleNote + next,
     }, null, 2));
     return code;
   };
@@ -417,10 +454,27 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
       }
     } else error = firstErrorLine(vr.stderr) || `gh pr view exited ${vr.code}`;
     const now = io.now();
+    let inline: any[] | null = null;
     if (view) {
+      const ir = readInline(io, repo, pr);
+      if ("inline" in ir) inline = ir.inline;
+      else {
+        // A closed PR needs no more waiting: report it now, saying its inline comments are missing. An open one treats a
+        // failed comments read like a failed view: without them CodeRabbit's findings would vanish from a "complete".
+        if (view.state !== "OPEN") return report(view, [], analyzePr({ view, inline: [] }, owner), false, now, undefined, ir.error);
+        error = ir.error;
+        // The comments gate the reviews, not CI: once CI has finished on this head, record it in this same poll (the
+        // annotations match this head) for the owner's billing alert, as a settling poll did before, whatever ends the run.
+        const ci = analyzePr({ view, inline: [] }, owner);
+        if (!ci.pending.length && ci.head !== notedHead) {
+          noteCi(view, [], ci);
+          notedHead = ci.head;
+        }
+      }
+    }
+    inlineFailed = !!view && !inline;
+    if (view && inline) {
       failures = 0;
-      const ir = io.run(["gh", "api", "--paginate", `repos/${repo}/pulls/${pr}/comments`, "--jq", ".[]"]);
-      const inline = ir.code === 0 ? ir.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
       const a = analyzePr({ view, inline }, owner);
       const waited = (now - start) / 60_000;
       const quiet = a.lastActivity ? (now - a.lastActivity) / 60_000 : Infinity;
@@ -433,7 +487,7 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
       // view has succeeded, the deadline reports a timeout from it (marked stale) before the failure cap applies.
       if (now > deadline && last) return report(last.view, last.inline, last.a, false, now, { at: last.at, error });
       if (failures >= PR_VIEW_MAX_FAILURES || now > deadline) {
-        io.print(JSON.stringify({ result: "error" satisfies PrWaitResult, pr, repo, attempts: failures, detail: error, next: viewErrorAdvice(repo, pr) }, null, 2));
+        io.print(JSON.stringify({ result: "error" satisfies PrWaitResult, pr, repo, attempts: failures, detail: error, next: inlineFailed ? inlineErrorAdvice(repo, pr) : viewErrorAdvice(repo, pr) }, null, 2));
         return PR_WAIT_ERROR;
       }
     }

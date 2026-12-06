@@ -167,6 +167,17 @@ const out: Record<string, unknown> = {};
   }, NO_T3_PRUNE);
   out.kickAfterRefusal = { passes, posts: t.posts, okPasses, lockLeft: existsSync(PATHS.tickLock) };
 }
+// 12. A task follow-up (the issue still has agent:review) adds agent:working and removes agent:review in one edit; a
+// plain task makes the same edit as any launch. A follow-up whose webhook is refused only loses agent:working again.
+{
+  const task = (repo: string, issue: number, followUp?: boolean): Launch =>
+    ({ mode: "task", repo, issue, title: `t${issue}`, reason: followUp ? "follow-up on agent PR" : "owner-approved issue", ...(followUp ? { followUp } : {}) });
+  const t = io([200, 200]);
+  await launchAll(cfg, state, [task("o/a", 50, true), task("o/b", 51)], quota, URL_B, repos, t.fake);
+  const t2 = io([404]);
+  await launchAll(cfg, state, [task("o/c", 52, true)], quota, URL_B, repos, t2.fake);
+  out.followUp = { labels: t.labels, refusedLabels: t2.labels, notes: listJobs().filter((j) => j.issue === 50).map((j) => j.notes[0]) };
+}
 out.jobs = listJobs().map((j) => ({ issue: j.issue, mode: j.mode, status: j.status, attempt: j.attempt, launchFailed: j.launchFailed ?? false, summary: j.summary ?? "" }));
 out.stored = [
   ...listJobs().map((j) => JSON.stringify(j)),

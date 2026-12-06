@@ -7,7 +7,7 @@ import { doctorExitCode, readCiBlockedStrict, renderChecks, runDoctor, type Chec
 import { ownerAttention } from "../src/attention";
 import { faultsFrom, type PipelineFaultKind } from "../src/faults";
 import { recentCiBlocked } from "../src/prwait";
-import { describeSelfUpdate } from "../src/selfupdate";
+import { describeSelfUpdate, transientReason } from "../src/selfupdate";
 import { webhookHash, type Job } from "../src/store";
 import type { T3Inventory, T3Worktree } from "../src/t3worktrees";
 
@@ -453,5 +453,27 @@ describe("doctor: pipeline faults and repos on hold", () => {
     const io = fakeIO({ readStatus: () => ({ at: minsAgo(45) }), readCiBlocked: () => ({ "octo/app": { lastSeen: minsAgo(60) } }) });
     await runDoctor(io);
     expect(io.fetched).toEqual([`${PROXY}/models`]);
+  });
+});
+
+describe("doctor's output, as a self-update reads it", () => {
+  const asStep = async (io: Fake) => {
+    const checks = await runDoctor(io);
+    expect(doctorExitCode(checks)).toBe(1);
+    return transientReason("doctor", { code: 1, stdout: renderChecks(checks), stderr: "" });
+  };
+
+  test("a ✗ from a check the update can't cause is an outside reason, retried", async () => {
+    expect(await asStep(fakeIO({ ghAuthed: () => false }))).toBe("gh is authenticated");
+    expect(await asStep(fakeIO({ fetchQuota: async () => ({ state: "unknown", detail: "fetch failed" }) }))).toBe("quota dashboard reachable");
+    expect(await asStep(fakeIO({ timerActive: () => false }))).toBe("agent-pump.timer active");
+    const webhookError = { urlHash: webhookHash(HOOK), status: 404, message: "hook_not_found", since: minsAgo(30), lastAt: minsAgo(5), count: 3 };
+    expect(await asStep(fakeIO({ loadState: () => ({ webhookError }) }))).toBe("webhook accepting launches");
+  });
+
+  test("a ✗ the update could cause is a real failure", async () => {
+    expect(await asStep(fakeIO({ loadConfig: () => { throw new Error("bad JSON"); } }))).toBeNull();
+    expect(await asStep(fakeIO({ exists: () => false }))).toBeNull();
+    expect(await asStep(fakeIO({ ghAuthed: () => false, which: (b) => b !== "flock" }))).toBeNull();
   });
 });

@@ -67,7 +67,9 @@ export function kickedAt(path: string = PATHS.kick): number {
 
 /**
  * One pass of a tick. Resolves to true when no further pass may run this tick: the webhook refused or didn't answer
- * a launch, or the live checkout was just self-updated (the old code is still loaded). Tests swap it out.
+ * a launch, or the live checkout was just self-updated (the old code is still loaded). Rejects when the pass failed,
+ * including a pass whose GitHub search failed but that still ended early and saved its status and state. Tests swap
+ * it out.
  */
 export type TickPass = (dryRun: boolean) => Promise<boolean>;
 
@@ -87,7 +89,8 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
         const started = Date.now();
         const stop = await pass(!!opts.dryRun);
         // A completed pass, early returns (paused, slots busy, a refused webhook) included, ends a run of failures;
-        // so a kicked pass that throws after it starts a new one.
+        // so a kicked pass that throws after it starts a new one. A pass whose search failed never gets here: it
+        // throws even when it ends early (tickOnce), so the failure is recorded below rather than cleared.
         if (!opts.dryRun && loadState().tickFailure) updateState((s) => void delete s.tickFailure);
         // Another pass would only POST to the failing webhook again; the next tick retries it.
         if (stop) break;
@@ -227,6 +230,11 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       pass.saved = true;
     }
     log(`tick${dryRun ? " (dry run)" : ""}: ${decision}`);
+    // The pass completed (status and state saved, the decision logged), but its search failed: throw that now, so
+    // tick() records it for the tick-failing fault instead of taking the early end as a clean pass and clearing it.
+    // Otherwise a logged-out gh or a lasting rate limit would stay hidden while paused, every slot is busy, quota is
+    // exhausted or launches are held, and the owner's answers would go unrecorded without a word.
+    if (searchFailed) throw searchFailed.error;
     return false;
   };
 
@@ -295,9 +303,27 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       log(`worktree sweep failed: ${(e as Error).message}`);
     }
   }
-  if (existsSync(PATHS.paused) && !dryRun) return done("paused (agentctl resume to restart)");
+  const readQuota = async () => {
+    const q = await io.fetchQuota(cfg, now);
+    trackQuotaUnknown(state, q.state, now);
+    return q;
+  };
+  // Paused or not configured, nothing launches, but the quota is still read so quotaUnknownSince follows the feed: a
+  // feed that came back clears the quota-unknown fault, a still-dead one keeps it (#100). A pass that can launch reads
+  // it later, after reaping and the umbrella and roadmap checks, so its launches use a fresh reading.
+  // A reading that throws (a malformed config the quota read trips over) leaves the record as it is and still ends
+  // the pass paused or not configured, as before the read moved here.
+  const idle = async (decision: string) => {
+    try {
+      status.quota = await readQuota();
+    } catch (e) {
+      log(`quota read failed: ${(e as Error).message}`);
+    }
+    return done(decision);
+  };
+  if (existsSync(PATHS.paused) && !dryRun) return idle("paused (agentctl resume to restart)");
   const webhook = io.readWebhook();
-  if (!webhook && !dryRun) return done("not configured: no webhook URL in ~/.agent-workflow/secrets/webhook-url");
+  if (!webhook && !dryRun) return idle("not configured: no webhook URL in ~/.agent-workflow/secrets/webhook-url");
   if (!dryRun) io.reap(cfg, state, now);
   try {
     // Before the slot checks, so it runs while every worker is busy too.
@@ -323,8 +349,7 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
 
   const jobs = listJobs();
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
-  const quota = await io.fetchQuota(cfg, now);
-  trackQuotaUnknown(state, quota.state, now);
+  const quota = await readQuota();
   const projection = projectWeek(quota, now);
   const mem = io.memAvailableMb();
   const limit = Math.min(cfg.maxWorkers, quota.maxWorkers);
@@ -524,7 +549,8 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
 
   let res: Response;
   try {
-    if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"]);
+    // A follow-up clears agent:review in the same edit, so the digest stops listing the issue as waiting for the owner.
+    if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"], l.followUp ? ["agent:review"] : []);
   } catch (e) {
     return fail(scrubUrls((e as Error).message, webhook), false);
   }

@@ -264,6 +264,19 @@ describe("digest: Ready for your review", () => {
   });
 });
 
+describe("digest: Ready for your review leaves out queued follow-ups", () => {
+  test("an agent:ready + agent:review issue (sent back for changes) isn't an agent PR waiting for you; a plain agent:review one is", async () => {
+    const { lines } = await run({
+      issues: { "p agent:review": [{ ...issue("p/r", 41, "agent:review"), labels: ["agent:ready", "agent:review"] }, issue("p/r", 40, "agent:review")] },
+    });
+    expect(section(lines, "👀 Ready for your review")).toEqual([
+      "## 👀 Ready for your review",
+      "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — agent PR waiting for you",
+      "",
+    ]);
+  });
+});
+
 describe("digest: Last Nh", () => {
   const jobs = [
     job("j1", { status: "done", issue: 31, finishedAt: iso(NOW - HOUR), summary: "stacked: thing" }),
