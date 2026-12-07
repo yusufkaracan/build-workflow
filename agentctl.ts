@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // agentctl: the build-workflow agent pipeline. See README.md.
 import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { AGENT_HOME, configValue, ignoredOwnerSettings, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "./src/config";
+import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "./src/config";
 import { digest } from "./src/digest";
 import { doctorExitCode, readCiBlockedStrict, realDoctorIO, renderChecks, runDoctor } from "./src/doctor";
 import { decide, isExcluded, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
@@ -277,8 +277,7 @@ async function main() {
       const value = parseOwnerSetting(name as keyof typeof OWNER_SETTINGS, rest[0]);
       if (typeof value === "string") die(value);
       // The rewrite keeps only valid entries: name each other one it drops (on stderr, so stdout stays JSON).
-      const dropped = ignoredOwnerSettings().filter((e) => !e.startsWith(`${name} = `));
-      writeOwnerSetting(name as keyof typeof OWNER_SETTINGS, value as number);
+      const { dropped } = writeOwnerSetting(name as keyof typeof OWNER_SETTINGS, value as number);
       for (const e of dropped) console.error(`dropped from ${PATHS.settings}: ${e}`);
       return json(settingsView());
     }

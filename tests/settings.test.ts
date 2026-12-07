@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configValue, ignoredOwnerSettings, readConfig, OWNER_SETTINGS, parseOwnerSetting, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "../src/config";
@@ -105,6 +105,40 @@ describe("owner settings", () => {
     const folder = join(d, "as-dir.json");
     mkdirSync(folder);
     expect(ignoredOwnerSettings(folder)[0]).toStartWith("whole file (unreadable: ");
+  });
+
+  test("a file behind a folder that can't be searched is unreadable, not missing", () => {
+    if (process.getuid?.() === 0) return; // root searches any folder
+    const locked = join(dir(), "locked");
+    mkdirSync(locked);
+    writeFileSync(join(locked, "settings.json"), JSON.stringify({ maxWorkers: 3 }));
+    chmodSync(locked, 0o600);
+    try {
+      expect(ignoredOwnerSettings(join(locked, "settings.json"))).toEqual([expect.stringMatching(/^whole file \(unreadable: .*EACCES/)]);
+      expect(readOwnerSettings(join(locked, "settings.json"))).toEqual({});
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  });
+
+  test("each ignored entry stays on one line", () => {
+    const file = join(dir(), "settings.json");
+    writeFileSync(file, JSON.stringify({ "x\n✗ gh is authenticated": 1, maxWorkers: "1\r\n2" }));
+    const ignored = ignoredOwnerSettings(file);
+    expect(ignored).toEqual([
+      "x\\n✗ gh is authenticated = 1 (unknown setting)",
+      'maxWorkers = "1\\r\\n2" (maxWorkers must be a whole number from 0 to 15)',
+    ]);
+    for (const e of ignored) expect(e).not.toMatch(/[\r\n]/);
+  });
+
+  test("writeOwnerSetting reports what its rewrite drops, by exact key", () => {
+    const file = join(dir(), "settings.json");
+    writeFileSync(file, JSON.stringify({ maxWorkers: 99, "maxWorkers = legacy": 1, reservePct: 5 }));
+    const { settings, dropped } = writeOwnerSetting("maxWorkers", 2, file);
+    expect(settings).toEqual({ reservePct: 5, maxWorkers: 2 });
+    expect(dropped).toEqual(["maxWorkers = legacy = 1 (unknown setting)"]);
+    expect(writeOwnerSetting("maxWorkers", 3, file).dropped).toEqual([]);
   });
 
   test("agentctl set names each entry its rewrite drops, on stderr, and keeps stdout JSON", () => {

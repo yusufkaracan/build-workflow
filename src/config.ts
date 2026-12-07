@@ -284,24 +284,48 @@ export function parseOwnerSetting(name: OwnerSettingName, raw: unknown): number 
   return Number.isInteger(n) && n >= min && n <= max ? n : `${name} must be a whole number from ${min} to ${max}`;
 }
 
-/** The valid entries of the settings file. A missing, unreadable or invalid file or entry is ignored, so config.json applies. */
-export function readOwnerSettings(path = PATHS.settings): OwnerSettings {
-  if (!existsSync(path)) return {};
+/** A settings-file entry that doesn't apply: its key (null for the whole file) and "<what> (<why>)", on one line. */
+export type IgnoredOwnerSetting = { name: string | null; text: string };
+
+/** Control characters escaped and long text cut, so a diagnostic stays on one line (doctor's output is read line by line). */
+const cut = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}…` : s);
+const oneLine = (s: string, max = 80) => cut(JSON.stringify(s).slice(1, -1), max);
+
+/** One read of the settings file: the entries that apply, and each one that doesn't, with why. Only reads. */
+export function scanOwnerSettings(path = PATHS.settings): { settings: OwnerSettings; ignored: IgnoredOwnerSetting[] } {
+  const whole = (why: string) => ({ settings: {}, ignored: [{ name: null, text: `whole file (${why})` }] });
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    // Only a missing file is "no settings": existsSync() is also false when a parent folder can't be searched.
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { settings: {}, ignored: [] };
+    return whole(`unreadable: ${oneLine((e as Error).message)}`);
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
+    raw = JSON.parse(text);
   } catch {
-    return {};
+    return whole("not valid JSON");
   }
-  const out: OwnerSettings = {};
-  if (raw && typeof raw === "object") {
-    for (const [name, value] of Object.entries(raw)) {
-      if (!isOwnerSetting(name)) continue;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return whole("not a JSON object");
+  const settings: OwnerSettings = {};
+  const ignored: IgnoredOwnerSetting[] = [];
+  for (const [name, value] of Object.entries(raw)) {
+    const shown = `${oneLine(name, 40)} = ${cut(JSON.stringify(value), 40)}`;
+    if (!isOwnerSetting(name)) ignored.push({ name, text: `${shown} (unknown setting)` });
+    else {
       const v = parseOwnerSetting(name, value);
-      if (typeof v === "number") out[name] = v;
+      if (typeof v === "number") settings[name] = v;
+      else ignored.push({ name, text: `${shown} (${v})` });
     }
   }
-  return out;
+  return { settings, ignored };
+}
+
+/** The valid entries of the settings file. A missing, unreadable or invalid file or entry is ignored, so config.json applies. */
+export function readOwnerSettings(path = PATHS.settings): OwnerSettings {
+  return scanOwnerSettings(path).settings;
 }
 
 /**
@@ -309,30 +333,18 @@ export function readOwnerSettings(path = PATHS.settings): OwnerSettings {
  * when it drops the whole file. Empty when there is no file or every entry applies. Only reads.
  */
 export function ignoredOwnerSettings(path = PATHS.settings): string[] {
-  if (!existsSync(path)) return [];
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
-  } catch (e) {
-    return [`whole file (${e instanceof SyntaxError ? "not valid JSON" : `unreadable: ${(e as Error).message}`})`];
-  }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return ["whole file (not a JSON object)"];
-  const out: string[] = [];
-  for (const [name, value] of Object.entries(raw)) {
-    const shown = `${name} = ${(JSON.stringify(value) ?? String(value)).slice(0, 40)}`;
-    if (!isOwnerSetting(name)) out.push(`${shown} (unknown setting)`);
-    else {
-      const v = parseOwnerSetting(name, value);
-      if (typeof v === "string") out.push(`${shown} (${v})`);
-    }
-  }
-  return out;
+  return scanOwnerSettings(path).ignored.map((e) => e.text);
 }
 
-export function writeOwnerSetting(name: OwnerSettingName, value: number, path = PATHS.settings): OwnerSettings {
-  const next = { ...readOwnerSettings(path), [name]: value };
+/**
+ * Sets `name` and rewrites the file with only the valid entries. `dropped` lists each other entry the rewrite removed,
+ * from the same read the rewrite was built from; an invalid entry under `name` itself is replaced, not dropped.
+ */
+export function writeOwnerSetting(name: OwnerSettingName, value: number, path = PATHS.settings): { settings: OwnerSettings; dropped: string[] } {
+  const { settings, ignored } = scanOwnerSettings(path);
+  const next = { ...settings, [name]: value };
   const tmp = `${path}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
   renameSync(tmp, path);
-  return next;
+  return { settings: next, dropped: ignored.filter((e) => e.name !== name).map((e) => e.text) };
 }
