@@ -135,7 +135,7 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   try {
     ignored = io.ignoredOwnerSettings();
   } catch (e) {
-    ignored = [`not checked (${String((e as Error).message).replace(/[\r\n]+/g, " ")})`];
+    ignored = [`not checked (${(e instanceof Error ? e.message : String(e)).replace(/[\r\n]+/g, " ")})`];
   }
   add(!ignored.length, "warn", "owner settings", ignored.length ? `ignored in ${PATHS.settings}: ${ignored.join("; ")}` : "every entry applies");
   if (cfg) {

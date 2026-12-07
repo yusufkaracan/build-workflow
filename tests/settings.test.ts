@@ -132,6 +132,19 @@ describe("owner settings", () => {
     for (const e of ignored) expect(e).not.toMatch(/[\r\n]/);
   });
 
+  test("an entry whose value can't be serialized, or is huge, is still only ignored", () => {
+    const file = join(dir(), "settings.json");
+    // Nested deeper than JSON.stringify can go, though JSON.parse reads it.
+    writeFileSync(file, `{"maxWorkers": 3, "deep": ${"[".repeat(50_000)}${"]".repeat(50_000)}, "long": "${"x".repeat(100_000)}", "obj": {"a": 1}}`);
+    expect(readOwnerSettings(file)).toEqual({ maxWorkers: 3 });
+    expect(ignoredOwnerSettings(file)).toEqual([
+      "deep = […] (unknown setting)",
+      `long = "${"x".repeat(40)}…" (unknown setting)`,
+      "obj = {…} (unknown setting)",
+    ]);
+    expect(readConfig(undefined, file, null).maxWorkers).toBe(3);
+  });
+
   test("writeOwnerSetting reports what its rewrite drops, by exact key", () => {
     const file = join(dir(), "settings.json");
     writeFileSync(file, JSON.stringify({ maxWorkers: 99, "maxWorkers = legacy": 1, reservePct: 5 }));

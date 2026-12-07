@@ -220,6 +220,10 @@ describe("doctor: owner settings", () => {
     const threw = await runDoctor(fakeIO({ ignoredOwnerSettings: () => { throw new Error("EACCES"); } }));
     expect(statuses(threw)).toEqual(["warn owner settings"]);
     expect(line(threw, "owner settings")?.detail).toContain("EACCES");
+    for (const thrown of [null, undefined, "boom\nline"]) {
+      const odd = await runDoctor(fakeIO({ ignoredOwnerSettings: () => { throw thrown; } }));
+      expect(line(odd, "owner settings")).toEqual({ status: "warn", label: "owner settings", detail: expect.stringContaining(`not checked (${String(thrown).replace("\n", " ")})`) });
+    }
     // An entry's key can't add a line to doctor's output, which a self-update reads line by line.
     const sneaky = await runDoctor(settingsIO(JSON.stringify({ "x\n✗ gh is authenticated": 1 })));
     expect(renderChecks(sneaky).split("\n")).toHaveLength(sneaky.length);

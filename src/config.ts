@@ -289,7 +289,10 @@ export type IgnoredOwnerSetting = { name: string | null; text: string };
 
 /** Control characters escaped and long text cut, so a diagnostic stays on one line (doctor's output is read line by line). */
 const cut = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}…` : s);
-const oneLine = (s: string, max = 80) => cut(JSON.stringify(s).slice(1, -1), max);
+const oneLine = (s: string, max = 80) => cut(JSON.stringify(s.slice(0, max + 1)).slice(1, -1), max);
+/** A short preview of a JSON value that never serializes a whole array or object, so it can't throw or blow up. */
+const preview = (v: unknown) =>
+  Array.isArray(v) ? "[…]" : v && typeof v === "object" ? "{…}" : typeof v === "string" ? `"${oneLine(v, 40)}"` : String(v);
 
 /** One read of the settings file: the entries that apply, and each one that doesn't, with why. Only reads. */
 export function scanOwnerSettings(path = PATHS.settings): { settings: OwnerSettings; ignored: IgnoredOwnerSetting[] } {
@@ -312,7 +315,7 @@ export function scanOwnerSettings(path = PATHS.settings): { settings: OwnerSetti
   const settings: OwnerSettings = {};
   const ignored: IgnoredOwnerSetting[] = [];
   for (const [name, value] of Object.entries(raw)) {
-    const shown = `${oneLine(name, 40)} = ${cut(JSON.stringify(value), 40)}`;
+    const shown = `${oneLine(name, 40)} = ${preview(value)}`;
     if (!isOwnerSetting(name)) ignored.push({ name, text: `${shown} (unknown setting)` });
     else {
       const v = parseOwnerSetting(name, value);
