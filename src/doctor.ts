@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { proxyUrlProblem, readProxyKey } from "./cliproxy";
-import { loadConfig, PATHS, type Config } from "./config";
+import { ignoredOwnerSettings, loadConfig, PATHS, type Config } from "./config";
 import { isExcluded } from "./decisions";
 import type { CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
@@ -40,6 +40,8 @@ export type DoctorIO = {
   listJobs(): Job[];
   /** ci-blocked.json, as pr-wait last wrote it: {} when there is none; throws when it can't be read. */
   readCiBlocked(): CiBlocked;
+  /** settings.json entries the pump ignores, with why (see ignoredOwnerSettings). */
+  ignoredOwnerSettings(): string[];
   now(): number;
 };
 
@@ -59,6 +61,7 @@ export const realDoctorIO: DoctorIO = {
   readStatus: () => readJson<Record<string, any>>(PATHS.status, {}),
   listJobs,
   readCiBlocked: () => readCiBlockedStrict(),
+  ignoredOwnerSettings: () => ignoredOwnerSettings(),
   now: Date.now,
 };
 
@@ -127,6 +130,14 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   add(io.which("agentctl"), "warn", "agentctl wrapper on PATH");
   const paused = io.paused();
   add(!paused, "warn", "not paused", paused ? "no new jobs launch; `agentctl resume` to restart" : "");
+  // At most a warning: an ignored entry only means config.json's value applies, so it can't roll back a self-update.
+  let ignored: string[];
+  try {
+    ignored = io.ignoredOwnerSettings();
+  } catch (e) {
+    ignored = [`not checked (${(e as Error).message})`];
+  }
+  add(!ignored.length, "warn", "owner settings", ignored.length ? `ignored in ${PATHS.settings}: ${ignored.join("; ")}` : "every entry applies");
   if (cfg) {
     // From the pump's record only: doctor runs as one of the update's own checks, so it must not start one.
     const su = describeSelfUpdate(cfg, state.selfUpdate);

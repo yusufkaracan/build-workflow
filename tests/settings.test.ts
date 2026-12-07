@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { configValue, readConfig, OWNER_SETTINGS, parseOwnerSetting, readOwnerSettings, writeOwnerSetting } from "../src/config";
+import { configValue, ignoredOwnerSettings, readConfig, OWNER_SETTINGS, parseOwnerSetting, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "../src/config";
 
 const dir = () => mkdtempSync(join(tmpdir(), "settings-test-"));
 
@@ -67,5 +67,69 @@ describe("owner settings", () => {
     expect(readConfig(undefined, file, null).maxWorkers).toBe(readConfig(undefined, null, null).maxWorkers);
     writeFileSync(file, "{not json");
     expect(readOwnerSettings(file)).toEqual({});
+  });
+
+  test("maxWorkers takes 0 to 15", () => {
+    expect(OWNER_SETTINGS.maxWorkers.max).toBe(15);
+    expect(parseOwnerSetting("maxWorkers", 15)).toBe(15);
+    expect(parseOwnerSetting("maxWorkers", "0")).toBe(0);
+    expect(parseOwnerSetting("maxWorkers", 16)).toBe("maxWorkers must be a whole number from 0 to 15");
+    expect(typeof parseOwnerSetting("maxWorkers", -1)).toBe("string");
+    const file = join(dir(), "settings.json");
+    writeFileSync(file, JSON.stringify({ maxWorkers: 15 }));
+    expect(readConfig(undefined, file, null).maxWorkers).toBe(15);
+  });
+
+  test("ignoredOwnerSettings names each entry readOwnerSettings drops, and why", () => {
+    const d = dir();
+    const file = join(d, "settings.json");
+    expect(ignoredOwnerSettings(file)).toEqual([]); // no file
+    writeOwnerSetting("maxWorkers", 12, file);
+    writeOwnerSetting("reservePct", -250, file);
+    expect(ignoredOwnerSettings(file)).toEqual([]);
+    writeFileSync(file, JSON.stringify({ maxWorkers: 99, bogus: 1, maxPlansPerDay: 3, reservePct: "15%" }));
+    expect(ignoredOwnerSettings(file)).toEqual([
+      "maxWorkers = 99 (maxWorkers must be a whole number from 0 to 15)",
+      "bogus = 1 (unknown setting)",
+      'reservePct = "15%" (reservePct must be a whole number from -1000 to 100)',
+    ]);
+    // Consistent with what readOwnerSettings keeps.
+    expect(readOwnerSettings(file)).toEqual({ maxPlansPerDay: 3 });
+    writeFileSync(file, "{not json");
+    expect(ignoredOwnerSettings(file)).toEqual(["whole file (not valid JSON)"]);
+    for (const body of ["[1]", "null", "7"]) {
+      writeFileSync(file, body);
+      expect(ignoredOwnerSettings(file)).toEqual(["whole file (not a JSON object)"]);
+      expect(readOwnerSettings(file)).toEqual({});
+    }
+    const folder = join(d, "as-dir.json");
+    mkdirSync(folder);
+    expect(ignoredOwnerSettings(folder)[0]).toStartWith("whole file (unreadable: ");
+  });
+
+  test("agentctl set names each entry its rewrite drops, on stderr, and keeps stdout JSON", () => {
+    const home = dir();
+    writeFileSync(join(home, "config.json"), JSON.stringify({ grindDir: dir(), owners: ["o"] }));
+    const file = join(home, "settings.json");
+    const set = (...args: string[]) => Bun.spawnSync([process.execPath, join(REPO_ROOT, "agentctl.ts"), "set", ...args], {
+      env: { ...process.env, AGENT_HOME: home }, stdout: "pipe", stderr: "pipe",
+    });
+    writeFileSync(file, JSON.stringify({ maxWorkers: 99 }));
+    let p = set("maxPlansPerDay", "4");
+    expect(p.exitCode).toBe(0);
+    expect(p.stderr.toString()).toBe(`dropped from ${file}: maxWorkers = 99 (maxWorkers must be a whole number from 0 to 15)\n`);
+    expect(JSON.parse(p.stdout.toString()).settings.maxWorkers.max).toBe(15);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ maxPlansPerDay: 4 });
+    // Nothing dropped: nothing printed. An invalid entry for the setting being set is replaced, not dropped.
+    p = set("maxWorkers", "15");
+    expect(p.exitCode).toBe(0);
+    expect(p.stderr.toString()).toBe("");
+    writeFileSync(file, JSON.stringify({ maxWorkers: 99 }));
+    expect(set("maxWorkers", "2").stderr.toString()).toBe("");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ maxWorkers: 2 });
+    p = set("maxWorkers", "16");
+    expect(p.exitCode).not.toBe(0);
+    expect(p.stderr.toString()).toContain("maxWorkers must be a whole number from 0 to 15");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ maxWorkers: 2 });
   });
 });

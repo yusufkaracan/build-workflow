@@ -253,7 +253,7 @@ export function initMachineConfig(folder?: string, path = PATHS.machineConfig, l
 export const OWNER_SETTINGS = {
   maxPlansPerDay: { min: 0, max: 100, describe: "plan launches per UTC day (0 = no new plans)" },
   reservePct: { min: -1000, max: 100, quota: true, describe: "% of the weekly Claude limit kept for the owner (the pump stops at 100 minus this; below 0 it plans for more than the week and stops only at the limit)" },
-  maxWorkers: { min: 0, max: 10, describe: "agents running at once when quota is normal (0 = launch nothing)" },
+  maxWorkers: { min: 0, max: 15, describe: "agents running at once when quota is normal (0 = launch nothing)" },
   maxConcurrentPlans: { min: 0, max: 10, describe: "planners running at once, within maxWorkers (0 = no planning at all, including turns that act on answered decisions)" },
   fiveHourTightPct: { min: 0, max: 100, quota: true, describe: "Claude 5-hour use at which only 1 agent runs (0 = always, while there is a 5-hour window)" },
   aheadOfPacePct: { min: 0, max: 100, quota: true, describe: "points ahead of the weekly pace at which only 1 agent runs" },
@@ -299,6 +299,31 @@ export function readOwnerSettings(path = PATHS.settings): OwnerSettings {
       if (!isOwnerSetting(name)) continue;
       const v = parseOwnerSetting(name, value);
       if (typeof v === "number") out[name] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * Each settings-file entry readOwnerSettings() drops, and why, as "<name> = <value> (<reason>)", or "whole file (<reason>)"
+ * when it drops the whole file. Empty when there is no file or every entry applies. Only reads.
+ */
+export function ignoredOwnerSettings(path = PATHS.settings): string[] {
+  if (!existsSync(path)) return [];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    return [`whole file (${e instanceof SyntaxError ? "not valid JSON" : `unreadable: ${(e as Error).message}`})`];
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return ["whole file (not a JSON object)"];
+  const out: string[] = [];
+  for (const [name, value] of Object.entries(raw)) {
+    const shown = `${name} = ${(JSON.stringify(value) ?? String(value)).slice(0, 40)}`;
+    if (!isOwnerSetting(name)) out.push(`${shown} (unknown setting)`);
+    else {
+      const v = parseOwnerSetting(name, value);
+      if (typeof v === "string") out.push(`${shown} (${v})`);
     }
   }
   return out;
