@@ -276,7 +276,9 @@ async function main() {
       if (!isOwnerSetting(name)) die(`unknown setting: ${name} (settings: ${Object.keys(OWNER_SETTINGS).join(", ")})`);
       const value = parseOwnerSetting(name as keyof typeof OWNER_SETTINGS, rest[0]);
       if (typeof value === "string") die(value);
-      writeOwnerSetting(name as keyof typeof OWNER_SETTINGS, value as number);
+      // The rewrite keeps only valid entries: name each other one it drops (on stderr, so stdout stays JSON).
+      const { dropped } = writeOwnerSetting(name as keyof typeof OWNER_SETTINGS, value as number);
+      for (const e of dropped) console.error(`dropped from ${PATHS.settings}: ${e}`);
       return json(settingsView());
     }
     case "council-check": {
