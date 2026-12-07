@@ -137,7 +137,9 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   } catch (e) {
     ignored = [`not checked (${(e instanceof Error ? e.message : String(e)).replace(/[\r\n]+/g, " ")})`];
   }
-  add(!ignored.length, "warn", "owner settings", ignored.length ? `ignored in ${PATHS.settings}: ${ignored.join("; ")}` : "every entry applies");
+  // The first 5, so a file full of junk can't swell the output a self-update reads.
+  const shown = ignored.slice(0, 5).join("; ") + (ignored.length > 5 ? `; and ${ignored.length - 5} more` : "");
+  add(!ignored.length, "warn", "owner settings", ignored.length ? `ignored in ${PATHS.settings}: ${shown}` : "every entry applies");
   if (cfg) {
     // From the pump's record only: doctor runs as one of the update's own checks, so it must not start one.
     const su = describeSelfUpdate(cfg, state.selfUpdate);

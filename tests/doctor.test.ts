@@ -220,6 +220,9 @@ describe("doctor: owner settings", () => {
     const threw = await runDoctor(fakeIO({ ignoredOwnerSettings: () => { throw new Error("EACCES"); } }));
     expect(statuses(threw)).toEqual(["warn owner settings"]);
     expect(line(threw, "owner settings")?.detail).toContain("EACCES");
+    const many = await runDoctor(settingsIO(JSON.stringify(Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`junk${i}`, i])))));
+    const detail = line(many, "owner settings")!.detail!;
+    expect(detail).toEndWith("junk0 = 0 (unknown setting); junk1 = 1 (unknown setting); junk2 = 2 (unknown setting); junk3 = 3 (unknown setting); junk4 = 4 (unknown setting); and 495 more");
     for (const thrown of [null, undefined, "boom\nline"]) {
       const odd = await runDoctor(fakeIO({ ignoredOwnerSettings: () => { throw thrown; } }));
       expect(line(odd, "owner settings")).toEqual({ status: "warn", label: "owner settings", detail: expect.stringContaining(`not checked (${String(thrown).replace("\n", " ")})`) });
