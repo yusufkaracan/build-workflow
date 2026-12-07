@@ -253,7 +253,7 @@ export function initMachineConfig(folder?: string, path = PATHS.machineConfig, l
 export const OWNER_SETTINGS = {
   maxPlansPerDay: { min: 0, max: 100, describe: "plan launches per UTC day (0 = no new plans)" },
   reservePct: { min: -1000, max: 100, quota: true, describe: "% of the weekly Claude limit kept for the owner (the pump stops at 100 minus this; below 0 it plans for more than the week and stops only at the limit)" },
-  maxWorkers: { min: 0, max: 10, describe: "agents running at once when quota is normal (0 = launch nothing)" },
+  maxWorkers: { min: 0, max: 15, describe: "agents running at once when quota is normal (0 = launch nothing)" },
   maxConcurrentPlans: { min: 0, max: 10, describe: "planners running at once, within maxWorkers (0 = no planning at all, including turns that act on answered decisions)" },
   fiveHourTightPct: { min: 0, max: 100, quota: true, describe: "Claude 5-hour use at which only 1 agent runs (0 = always, while there is a 5-hour window)" },
   aheadOfPacePct: { min: 0, max: 100, quota: true, describe: "points ahead of the weekly pace at which only 1 agent runs" },
@@ -284,30 +284,70 @@ export function parseOwnerSetting(name: OwnerSettingName, raw: unknown): number 
   return Number.isInteger(n) && n >= min && n <= max ? n : `${name} must be a whole number from ${min} to ${max}`;
 }
 
-/** The valid entries of the settings file. A missing, unreadable or invalid file or entry is ignored, so config.json applies. */
-export function readOwnerSettings(path = PATHS.settings): OwnerSettings {
-  if (!existsSync(path)) return {};
+/** A settings-file entry that doesn't apply: its key (null for the whole file) and "<what> (<why>)", on one line. */
+export type IgnoredOwnerSetting = { name: string | null; text: string };
+
+/** Control characters escaped and long text cut, so a diagnostic stays on one line (doctor's output is read line by line). */
+const cut = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}…` : s);
+const oneLine = (s: string, max = 80) => cut(JSON.stringify(s.slice(0, max + 1)).slice(1, -1), max);
+/** A short preview of a JSON value that never serializes a whole array or object, so it can't throw or blow up. */
+const preview = (v: unknown) =>
+  Array.isArray(v) ? "[…]" : v && typeof v === "object" ? "{…}" : typeof v === "string" ? `"${oneLine(v, 40)}"` : String(v);
+
+/** One read of the settings file: the entries that apply, and each one that doesn't, with why. Only reads. */
+export function scanOwnerSettings(path = PATHS.settings): { settings: OwnerSettings; ignored: IgnoredOwnerSetting[] } {
+  const whole = (why: string) => ({ settings: {}, ignored: [{ name: null, text: `whole file (${why})` }] });
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    // Only a missing file is "no settings": existsSync() is also false when a parent folder can't be searched.
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { settings: {}, ignored: [] };
+    return whole(`unreadable: ${oneLine((e as Error).message)}`);
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
+    raw = JSON.parse(text);
   } catch {
-    return {};
+    return whole("not valid JSON");
   }
-  const out: OwnerSettings = {};
-  if (raw && typeof raw === "object") {
-    for (const [name, value] of Object.entries(raw)) {
-      if (!isOwnerSetting(name)) continue;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return whole("not a JSON object");
+  const settings: OwnerSettings = {};
+  const ignored: IgnoredOwnerSetting[] = [];
+  for (const [name, value] of Object.entries(raw)) {
+    const shown = `${oneLine(name, 40)} = ${preview(value)}`;
+    if (!isOwnerSetting(name)) ignored.push({ name, text: `${shown} (unknown setting)` });
+    else {
       const v = parseOwnerSetting(name, value);
-      if (typeof v === "number") out[name] = v;
+      if (typeof v === "number") settings[name] = v;
+      else ignored.push({ name, text: `${shown} (${v})` });
     }
   }
-  return out;
+  return { settings, ignored };
 }
 
-export function writeOwnerSetting(name: OwnerSettingName, value: number, path = PATHS.settings): OwnerSettings {
-  const next = { ...readOwnerSettings(path), [name]: value };
+/** The valid entries of the settings file. A missing, unreadable or invalid file or entry is ignored, so config.json applies. */
+export function readOwnerSettings(path = PATHS.settings): OwnerSettings {
+  return scanOwnerSettings(path).settings;
+}
+
+/**
+ * Each settings-file entry readOwnerSettings() drops, and why, as "<name> = <value> (<reason>)", or "whole file (<reason>)"
+ * when it drops the whole file. Empty when there is no file or every entry applies. Only reads.
+ */
+export function ignoredOwnerSettings(path = PATHS.settings): string[] {
+  return scanOwnerSettings(path).ignored.map((e) => e.text);
+}
+
+/**
+ * Sets `name` and rewrites the file with only the valid entries. `dropped` lists each other entry the rewrite removed,
+ * from the same read the rewrite was built from; an invalid entry under `name` itself is replaced, not dropped.
+ */
+export function writeOwnerSetting(name: OwnerSettingName, value: number, path = PATHS.settings): { settings: OwnerSettings; dropped: string[] } {
+  const { settings, ignored } = scanOwnerSettings(path);
+  const next = { ...settings, [name]: value };
   const tmp = `${path}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
   renameSync(tmp, path);
-  return next;
+  return { settings: next, dropped: ignored.filter((e) => e.name !== name).map((e) => e.text) };
 }

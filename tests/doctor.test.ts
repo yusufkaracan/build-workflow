@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type Config } from "../src/config";
+import { ignoredOwnerSettings, type Config } from "../src/config";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +43,7 @@ function fakeIO(over: Partial<DoctorIO> & { proxyUrl?: string } = {}): Fake {
     readStatus: () => ({ at: minsAgo(5), decision: "idle" }),
     listJobs: () => [],
     readCiBlocked: () => ({}),
+    ignoredOwnerSettings: () => [],
     now: () => NOW,
     ...io,
   };
@@ -73,7 +74,7 @@ describe("doctor", () => {
       "gh is authenticated", "this machine's config", "repos folder exists", "council skill installed",
       "webhook URL configured", "webhook accepting launches",
       "CLIProxyAPI URL safe for its key", "CLIProxyAPI key for the Codex review", "CLIProxyAPI answering",
-      "quota dashboard reachable", "agent-pump.timer active", "agentctl wrapper on PATH", "not paused",
+      "quota dashboard reachable", "agent-pump.timer active", "agentctl wrapper on PATH", "not paused", "owner settings",
       "live checkout self-update", "T3 worktrees", "pipeline faults", "repos on hold",
     ]);
     expect(statuses(checks)).toEqual([]);
@@ -183,6 +184,54 @@ describe("doctor", () => {
     expect(doctorExitCode([])).toBe(0);
     expect(doctorExitCode([{ status: "ok", label: "a" }, { status: "warn", label: "b" }])).toBe(0);
     expect(doctorExitCode([{ status: "warn", label: "b" }, { status: "fail", label: "c" }])).toBe(1);
+  });
+});
+
+describe("doctor: owner settings", () => {
+  const settingsIO = (body: string | null) => {
+    const file = join(mkdtempSync(join(tmpdir(), "doctor-settings-")), "settings.json");
+    if (body !== null) writeFileSync(file, body);
+    return fakeIO({ ignoredOwnerSettings: () => ignoredOwnerSettings(file) });
+  };
+
+  test("✓ with no file or when every entry applies", async () => {
+    for (const body of [null, "{}", JSON.stringify({ maxWorkers: 15, reservePct: -250 })]) {
+      const checks = await runDoctor(settingsIO(body));
+      expect(line(checks, "owner settings")).toEqual({ status: "ok", label: "owner settings", detail: "every entry applies" });
+      expect(statuses(checks)).toEqual([]);
+    }
+  });
+
+  test("⚠ naming each ignored entry and why, and the exit code doesn't change", async () => {
+    const checks = await runDoctor(settingsIO(JSON.stringify({ maxWorkers: 99, bogus: 1 })));
+    const c = line(checks, "owner settings")!;
+    expect(c.status).toBe("warn");
+    expect(c.detail).toContain("maxWorkers = 99 (maxWorkers must be a whole number from 0 to 15)");
+    expect(c.detail).toContain("bogus = 1 (unknown setting)");
+    expect(statuses(checks)).toEqual(["warn owner settings"]);
+    expect(doctorExitCode(checks)).toBe(0);
+  });
+
+  test("⚠, never ✗, for a file that isn't JSON or a check that throws", async () => {
+    const notJson = await runDoctor(settingsIO("{not json"));
+    expect(line(notJson, "owner settings")?.detail).toContain("whole file (not valid JSON)");
+    expect(statuses(notJson)).toEqual(["warn owner settings"]);
+    expect(doctorExitCode(notJson)).toBe(0);
+    const threw = await runDoctor(fakeIO({ ignoredOwnerSettings: () => { throw new Error("EACCES"); } }));
+    expect(statuses(threw)).toEqual(["warn owner settings"]);
+    expect(line(threw, "owner settings")?.detail).toContain("EACCES");
+    const many = await runDoctor(settingsIO(JSON.stringify(Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`junk${i}`, i])))));
+    const detail = line(many, "owner settings")!.detail!;
+    expect(detail).toEndWith("junk0 = 0 (unknown setting); junk1 = 1 (unknown setting); junk2 = 2 (unknown setting); junk3 = 3 (unknown setting); junk4 = 4 (unknown setting); and 495 more");
+    for (const thrown of [null, undefined, "boom\nline"]) {
+      const odd = await runDoctor(fakeIO({ ignoredOwnerSettings: () => { throw thrown; } }));
+      expect(line(odd, "owner settings")).toEqual({ status: "warn", label: "owner settings", detail: expect.stringContaining(`not checked (${String(thrown).replace("\n", " ")})`) });
+    }
+    // An entry's key can't add a line to doctor's output, which a self-update reads line by line.
+    const sneaky = await runDoctor(settingsIO(JSON.stringify({ "x\n✗ gh is authenticated": 1 })));
+    expect(renderChecks(sneaky).split("\n")).toHaveLength(sneaky.length);
+    expect(renderChecks(sneaky)).not.toContain("\n✗");
+    expect(doctorExitCode(threw)).toBe(0);
   });
 });
 
