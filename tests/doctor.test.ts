@@ -282,6 +282,22 @@ describe("doctor: the live checkout's self-update", () => {
     }
     const failed = await runDoctor(withSelfUpdate(true, { selfUpdate: cases[4][0] }));
     expect(line(failed, "live checkout self-update")?.detail).toStartWith("self-update to bbbbbbb failed at bun test; rolled back to aaaaaaa");
+  });  test("off, with an interrupted update or a failed rollback kept: ⚠ naming the commit, never ✗", async () => {
+    const at = "2026-12-03T10:00:00.000Z";
+    for (const su of [
+      { updating: { from: "a".repeat(40), to: SHA, at } },
+      { failed: { target: SHA, from: "a".repeat(40), step: "bun test", at, rollbackError: "HEAD is at bbbbbbb and wasn't reset" } },
+    ]) {
+      const checks = await runDoctor(withSelfUpdate(false, { selfUpdate: su }));
+      const l = line(checks, "live checkout self-update");
+      expect(l?.status).toBe("warn");
+      expect(l?.detail).toStartWith("off, but ");
+      expect(l?.detail).toContain("bbbbbbb");
+      expect(l?.detail).toContain("agentctl self-update --clear");
+      // Its fault isn't listed again under the pipeline faults: the line above is the self-update's own.
+      expect(line(checks, "pipeline faults")?.detail).not.toContain("turned off");
+      expect(doctorExitCode(checks)).toBe(0);
+    }
   });
 });
 

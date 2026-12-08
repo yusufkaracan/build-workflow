@@ -16,7 +16,8 @@ import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, Ti
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
  *  - self-update:      the live checkout's self-update failed and holds launches, was skipped (uncommitted changes,
  *                      diverged history), or has held launches for SELF_UPDATE_HOLD_MINUTES waiting for jobs to finish;
- *                      a warning (severity "warn") while one that failed for an outside reason waits for its retry
+ *                      a warning (severity "warn") while one that failed for an outside reason waits for its retry;
+ *                      with self-update off, while a record of an interrupted update or a failed rollback is kept
  *  - decision-unrecorded: an owner answer on a decision issue failed to record DECISION_FAILURES_THRESHOLD times, or for
  *                      DECISION_FAILURE_MINUTES; one per decision issue
  *  - codex-review-failing: CODEX_REVIEW_FAILURES_THRESHOLD workers' Codex reviews in a row failed (CLIProxyAPI down, a
@@ -80,7 +81,10 @@ export type FaultInput = {
   stuckWorktrees?: StuckWorktree[];
   /** The home folder shown as `~` in the fix command. Default os.homedir(). */
   home?: string;
-  /** state.json's `selfUpdate` (src/selfupdate.ts). The pump drops it while `selfUpdate` is off. */
+  /**
+   * state.json's `selfUpdate` (src/selfupdate.ts). While `selfUpdate` is off the pump drops it, but for an interrupted
+   * update or a failed rollback (unrecovered), kept without its hold until the owner clears it.
+   */
   selfUpdate?: SelfUpdateState;
   /** state.json's `tickFailure` (trackTickFailure). */
   tickFailure?: TickFailure;
@@ -195,6 +199,21 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
           : "Fix it on the default branch (a newer commit is tried automatically), or run `agentctl self-update --clear` to launch on the current code",
       since: su.since ?? f.at,
     });
+  } else if (!su?.target && (su?.updating || su?.failed?.rollbackError)) {
+    // Kept while `selfUpdate` is off (unrecovered): nothing is held, but the checkout may not be what it seems. With it
+    // on, a record like this always has its hold (`target`), so it's covered above or below.
+    const f = su.failed;
+    out.push({
+      kind: "self-update",
+      title: su.updating
+        ? "A self-update of the live checkout was interrupted before self-update was turned off"
+        : "A self-update's rollback didn't complete before self-update was turned off",
+      detail: su.updating
+        ? `The update to ${short(su.updating.to)} from ${short(su.updating.from)} started at ${utc(su.updating.at)} and never finished, so the checkout the pipeline runs from may be half-updated; launches go on, since selfUpdate is off`
+        : `self-update to ${short(f!.target)} failed at ${f!.step}; rollback to ${short(f!.from)} FAILED (${clean(f!.rollbackError!, 120)}); launches go on, since selfUpdate is off`,
+      action: "Check the checkout the pipeline runs from (its commit, `git status`, and `bun install` if bun.lock changed), then run `agentctl self-update --clear`",
+      since: su.updating?.at ?? f!.at,
+    });
   } else if (!su?.target && pendingRetry(su?.failed) && su?.skipped?.reason !== "dirty") {
     // A due retry that met uncommitted changes falls through to the dirty-checkout fault below, with its fix.
     const f = su!.failed!;
@@ -251,7 +270,8 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
     });
   }
 
-  // Not alongside a self-update record: that exists only while `selfUpdate` is on, which covers the checkout itself.
+  // Not alongside a self-update record: that exists while `selfUpdate` is on, which covers the checkout itself, or, while
+  // it's off, as a kept interrupted update or failed rollback, whose own fault already says to check the checkout.
   const lc = inp.liveCheckout;
   if (!su && lc && liveCheckoutStale(lc, now)) {
     const dir = shellPath(lc.path, inp.home);

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
@@ -17,7 +17,7 @@ import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
-  ACTIVE, activeWebhookError, commitState, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
+  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
   saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
@@ -28,20 +28,6 @@ export function readWebhook(): string | null {
     return url.startsWith("https://") ? url : null;
   } catch {
     return null;
-  }
-}
-
-function acquireLock(): boolean {
-  try {
-    mkdirSync(PATHS.tickLock);
-    return true;
-  } catch {
-    // A crashed tick can leave the lock behind; ticks never take 15 minutes.
-    if (Date.now() - statSync(PATHS.tickLock).mtimeMs > 15 * 60_000) {
-      rmdirSync(PATHS.tickLock);
-      return acquireLock();
-    }
-    return false;
   }
 }
 
@@ -79,7 +65,7 @@ export type T3Prune = (tickDeadline: number) => unknown;
 
 export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tickOnce, t3Prune: T3Prune = (d) => t3PruneTick(undefined, d)) {
   ensureDirs();
-  if (!acquireLock()) return log("tick: another tick is running; skipping");
+  if (!tryTickLock()) return log("tick: another tick is running; skipping");
   const tickStarted = Date.now();
   try {
     // Prune old job records and rotate pump.log, under the lock and before any pass, so also while paused. Never throws.
@@ -113,7 +99,7 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
       } catch (e) {
         log(`t3-prune failed: ${tickErrorText(e)}`);
       }
-    rmdirSync(PATHS.tickLock);
+    releaseTickLock();
   }
 }
 
