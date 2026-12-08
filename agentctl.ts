@@ -15,12 +15,12 @@ import { activeJobs, beat, brief, describe, finish, kick } from "./src/jobs";
 import { readWebhook, tick } from "./src/pump";
 import { describeProjection, fetchQuota, projectWeek } from "./src/quota";
 import { allRepos, findRepo } from "./src/repos";
-import { clearHold, describeSelfUpdate, detect, realSelfUpdateIO, short } from "./src/selfupdate";
+import { clearSelfUpdate, describeSelfUpdate, detect, realSelfUpdateIO, short } from "./src/selfupdate";
 import { run } from "./src/sh";
 import { localSignals, signalLines, tickLine } from "./src/status";
 import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
 import { inventoryT3Worktrees, pruneT3Worktrees, realT3WorktreeIO, renderT3Inventory } from "./src/t3worktrees";
-import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, editState, loadState, readJson, updateState, type JobStatus } from "./src/store";
+import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, editState, loadState, readJson, type JobStatus } from "./src/store";
 
 const HELP = `agentctl — always-on agent pipeline for the repos in your repos folder (grindDir)
 
@@ -39,6 +39,7 @@ Pipeline (run by the agent-pump systemd timer):
   self-update [--check|--clear]   the live checkout's opt-in self-update ("selfUpdate" in this machine's config):
                               its state; --check fetches and shows where it stands against origin (changes
                               nothing else); --clear releases a held update so launches go on with the current code
+                              (waits up to 30 s for a running tick; exits 1 if it's still running)
   repos [--refresh]           which repos are eligible and why
   local-sync <repo|--all> [--check]   push/fast-forward your checkouts in grindDir to match origin
   labels <owner/repo|--all>   create the agent:* labels in repos
@@ -129,7 +130,8 @@ async function main() {
       const hookText = !hook ? "MISSING" : hookErr ? `REFUSING LAUNCHES (${describeWebhookError(hookErr)}; recreate it: t3/recreate-agent-job.md)` : "configured";
       console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${hookText} · quota: ${q.state} — ${q.detail}`);
       const su = describeSelfUpdate(cfg, state.selfUpdate);
-      if (cfg.selfUpdate) console.log(`self-update: ${su.status === "ok" ? "" : su.status === "fail" ? "FAILED, " : "⚠ "}${su.detail}`);
+      // While it's off, only a kept record that needs the owner (an interrupted update, a failed rollback) is shown.
+      if (cfg.selfUpdate || su.status !== "ok") console.log(`self-update: ${su.status === "ok" ? "" : su.status === "fail" ? "FAILED, " : "⚠ "}${su.detail}`);
       console.log(`weekly projection: ${describeProjection(projectWeek(q, Date.now()), q.week?.budget)}`);
       // Local files only, like doctor: the digest's faults (but self-update, shown above) and local holds.
       const jobs = listJobs();
@@ -146,11 +148,10 @@ async function main() {
     }
     case "self-update": {
       if (bool("--clear")) {
-        let msg = "";
-        updateState((s) => {
-          msg = clearHold(s.selfUpdate);
-        });
-        return console.log(msg);
+        // Under the tick lock, so a running tick can't undo the release from its older copy of the state.
+        const r = await clearSelfUpdate(cfg);
+        if (!r.ok) die(r.message);
+        return console.log(r.message);
       }
       if (bool("--check")) {
         // Read-only but for `git fetch`: no hold, no merge, nothing saved.

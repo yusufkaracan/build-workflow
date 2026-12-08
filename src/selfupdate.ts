@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { PATHS, REPO_ROOT, type Config } from "./config";
 import { OUTSIDE_CHECKS, outsideChecksIn, type OutsideCheck } from "./outsidechecks";
 import { killTree, log, memAvailableMb, type Result } from "./sh";
-import { ACTIVE, listJobs } from "./store";
+import { ACTIVE, listJobs, loadState, updateState, withTickLock } from "./store";
 
 export type SelfUpdateSkip = "dirty" | "diverged" | "branch";
 
@@ -75,6 +75,11 @@ export type SelfUpdateIO = {
    * it can't tell: then a due retry goes ahead and an exhausted hold stays, as before this existed.
    */
   outsideFailing(labels: OutsideCheck[]): Promise<OutsideCheck[]>;
+  /**
+   * state.json's `selfUpdate.released` as it is on disk now, not in the tick's copy. Read just before an update starts,
+   * so a release written after the tick loaded the state (by a `--clear` that didn't wait for the tick lock) still wins.
+   */
+  releasedOnDisk(): string | undefined;
 };
 
 /**
@@ -259,8 +264,11 @@ const failedDecision = (f: FailedUpdate) => {
  */
 export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMemMb">, state: { selfUpdate?: SelfUpdateState }, io: SelfUpdateIO): Promise<SelfUpdateOutcome> {
   if (!cfg.selfUpdate) {
-    // Off means off: no git at all, and nothing recorded earlier holds launches.
-    delete state.selfUpdate;
+    // Off means off: no git at all, and nothing recorded earlier holds launches. Only a record that still needs the
+    // owner stays (an interrupted update, a rollback that didn't complete), without its hold, until they clear it.
+    const kept = unrecovered(state.selfUpdate);
+    if (kept) state.selfUpdate = kept;
+    else delete state.selfUpdate;
     return { action: "off" };
   }
   // The owner's pause wins: no fetch, no merge, and the recorded state stays as it is.
@@ -370,6 +378,14 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
     if (active > 0) return { action: "hold", decision: `holding launches to update to ${short(d.target)} (waiting for ${active} active job(s) to finish)` };
     const mem = io.freeMemMb();
     if (mem < cfg.minFreeMemMb) return { action: "hold", decision: `holding launches to update to ${short(d.target)} (waiting for free memory: ${mem} MB < ${cfg.minFreeMemMb})` };
+    // The owner may have released this sha after this tick loaded the state (a `--clear` from code that doesn't take
+    // the tick lock, or one that took it over as stale): theirs wins, and the tick's save keeps it.
+    if (io.releasedOnDisk() === d.target) {
+      su.released = d.target;
+      releaseHold();
+      io.log(`self-update: ${short(d.target)} was released by the owner while this tick ran; not updating`);
+      return { action: "none", note: `update to ${short(d.target)} released by the owner; running the current code` };
+    }
     return await update(su, d.head, d.target, io, at);
   } catch (e) {
     const msg = clean((e as Error).message, 200);
@@ -509,6 +525,24 @@ async function recoverInterrupted(su: SelfUpdateState, io: SelfUpdateIO, at: () 
   return { action: "hold", decision: failedDecision(su.failed) };
 }
 
+/**
+ * Of a self-update record, the part that still needs the owner once `selfUpdate` is off: an update that was interrupted
+ * (the checkout may be half-updated, or hold node_modules from the other bun.lock), or a failure whose rollback didn't
+ * complete. Never its hold (`target`, `since`). Undefined when there's nothing of the kind.
+ */
+export function unrecovered(su: SelfUpdateState | undefined): SelfUpdateState | undefined {
+  if (!su?.updating && !su?.failed?.rollbackError) return undefined;
+  return { ...(su.updating ? { updating: su.updating } : {}), ...(su.failed?.rollbackError ? { failed: su.failed } : {}) };
+}
+
+/** What an unrecovered record (see unrecovered) says while `selfUpdate` is off, ending in what the owner should do. */
+export function unrecoveredNote(su: SelfUpdateState, checkout = REPO_ROOT): string {
+  const what = su.updating
+    ? `an update to ${short(su.updating.to)} was interrupted (started ${utc(su.updating.at)}), so the checkout may be half-updated`
+    : `the self-update to ${short(su.failed!.target)} failed at ${su.failed!.step}, and its rollback to ${short(su.failed!.from)} didn't complete: ${clean(su.failed!.rollbackError!, 160)}`;
+  return `off, but ${what}; check ${checkout} and run \`agentctl self-update --clear\``;
+}
+
 /** While a recorded hold stands: the tick decision a dry run or `agentctl status` shows. Reads state only. */
 export function recordedHold(cfg: Pick<Config, "selfUpdate">, su: SelfUpdateState | undefined): string | null {
   if (!cfg.selfUpdate || !su?.target) return null;
@@ -517,8 +551,13 @@ export function recordedHold(cfg: Pick<Config, "selfUpdate">, su: SelfUpdateStat
 }
 
 /** One line for `agentctl doctor` and `agentctl status`: ok when off or up to date, warn while held or skipped, fail after a failed update that still holds. */
-export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpdateState | undefined): { status: "ok" | "warn" | "fail"; detail: string } {
-  if (!cfg.selfUpdate) return { status: "ok", detail: "off (set \"selfUpdate\": true in ~/.agent-workflow/config.json to turn it on)" };
+export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpdateState | undefined, checkout = REPO_ROOT): { status: "ok" | "warn" | "fail"; detail: string } {
+  if (!cfg.selfUpdate) {
+    // Never fail: nothing is held while it's off, and doctor runs as a self-update's own check.
+    const left = unrecovered(su);
+    if (left) return { status: "warn", detail: unrecoveredNote(left, checkout) };
+    return { status: "ok", detail: "off (set \"selfUpdate\": true in ~/.agent-workflow/config.json to turn it on)" };
+  }
   const when = utc;
   if (su?.updating) return { status: "warn", detail: `updating to ${short(su.updating.to)} since ${when(su.updating.at)}; launches held` };
   if (su?.failed && su.target === su.failed.target && !pendingRetry(su.failed))
@@ -536,8 +575,19 @@ export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpda
   return { status: "ok", detail: su?.checkedAt ? `on; up to date as of ${when(su.checkedAt)}${last}` : "on; not checked yet (the next tick does)" };
 }
 
-/** `agentctl self-update --clear`: release the hold so launches go on with the current code. Returns what it did. */
-export function clearHold(su: SelfUpdateState | undefined): string {
+/**
+ * `agentctl self-update --clear`: release the hold so launches go on with the current code. Returns what it did. With
+ * `selfUpdate` off (`on` false) nothing holds launches: it empties the record, which then holds at most what still
+ * needed the owner (unrecovered); the caller drops the empty record.
+ */
+export function clearHold(su: SelfUpdateState | undefined, on = true): string {
+  if (!on) {
+    const left = unrecovered(su);
+    for (const k of Object.keys(su ?? {}) as (keyof SelfUpdateState)[]) delete su![k];
+    if (!left) return "nothing to clear: selfUpdate is off, so no self-update holds launches";
+    const what = left.updating ? `the interrupted update to ${short(left.updating.to)}` : `the failed rollback of the update to ${short(left.failed!.target)}`;
+    return `removed the record of ${what}; selfUpdate is off, so nothing is held or retried. Check that checkout before relying on it`;
+  }
   // A retry pending, or an exhausted hold whose recheck passed but whose update a dirty checkout skipped: launches
   // already go on, and the record would still be tried later.
   if (!su?.target && su?.failed && (pendingRetry(su.failed) || recheckable(su.failed))) {
@@ -558,6 +608,25 @@ export function clearHold(su: SelfUpdateState | undefined): string {
   // A failure retried later is dropped too: the owner doesn't want its sha tried again.
   if (unresolved || pendingRetry(su.failed)) delete su.failed;
   return `released: launches continue on the code the checkout holds now; ${short(t)} won't be installed, a newer commit on origin will${unresolved ? ". The rollback had failed, so check that checkout before relying on it" : ""}`;
+}
+
+/** How long `agentctl self-update --clear` waits for a running tick to let go of the tick lock. */
+export const CLEAR_WAIT_MS = 30_000;
+
+/**
+ * `agentctl self-update --clear`, under the tick lock: a tick that loaded the state before the release would otherwise
+ * decide (and update, and save) from its stale copy. When a tick still holds the lock after `waitMs`, changes nothing.
+ */
+export async function clearSelfUpdate(cfg: Pick<Config, "selfUpdate">, waitMs = CLEAR_WAIT_MS): Promise<{ ok: boolean; message: string }> {
+  const r = await withTickLock(() => {
+    let msg = "";
+    updateState((s) => {
+      msg = clearHold(s.selfUpdate, !!cfg.selfUpdate);
+      if (s.selfUpdate && !Object.keys(s.selfUpdate).length) delete s.selfUpdate;
+    });
+    return msg;
+  }, waitMs);
+  return r.ran ? { ok: true, message: r.value } : { ok: false, message: "a tick is running right now; try again in a minute (nothing was changed)" };
 }
 
 /**
@@ -600,5 +669,6 @@ export function realSelfUpdateIO(
     now: () => Date.now(),
     bun: process.execPath,
     outsideFailing,
+    releasedOnDisk: () => loadState().selfUpdate?.released,
   };
 }

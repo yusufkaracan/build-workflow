@@ -270,6 +270,54 @@ export function saveState(s: State) {
   writeJson(PATHS.state, s);
 }
 
+/** A tick lock older than this was left by a crashed tick: ticks never take this long (agent-pump.service stops one at 15 min). */
+export const TICK_LOCK_STALE_MS = 15 * 60_000;
+
+/**
+ * Take the tick lock (PATHS.tickLock) without waiting: true when taken. A lock left by a crashed tick is taken over.
+ * The pump's tick holds it for its whole run; `agentctl self-update --clear` takes it too (withTickLock), so its
+ * release can't be undone by a tick that loaded the state before it.
+ */
+export function tryTickLock(): boolean {
+  try {
+    mkdirSync(PATHS.tickLock);
+    return true;
+  } catch {
+    let age: number;
+    try {
+      age = Date.now() - statSync(PATHS.tickLock).mtimeMs;
+    } catch {
+      return false; // released between the two calls: the caller tries again later
+    }
+    if (age > TICK_LOCK_STALE_MS) {
+      rmdirSync(PATHS.tickLock);
+      return tryTickLock();
+    }
+    return false;
+  }
+}
+
+export function releaseTickLock() {
+  rmdirSync(PATHS.tickLock);
+}
+
+/**
+ * Run `fn` holding the tick lock, waiting up to `waitMs` for a running tick to finish. Resolves to `{ ran: false }`,
+ * without running `fn`, when the lock stayed taken.
+ */
+export async function withTickLock<T>(fn: () => T | Promise<T>, waitMs = 30_000, pollMs = 500): Promise<{ ran: true; value: T } | { ran: false }> {
+  const deadline = Date.now() + waitMs;
+  while (!tryTickLock()) {
+    if (Date.now() >= deadline) return { ran: false };
+    await Bun.sleep(Math.max(1, Math.min(pollMs, deadline - Date.now())));
+  }
+  try {
+    return { ran: true, value: await fn() };
+  } finally {
+    releaseTickLock();
+  }
+}
+
 /**
  * A lock left this long belongs to a process that died holding it: holders only read and write one small JSON file
  * (state.json, decisions.json, a job record). Waiters take it over then, so the wait is bounded too.
