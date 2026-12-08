@@ -53,6 +53,8 @@ type Scenario = {
   state?: State;
   paused?: boolean;
   jobs?: Job[];
+  /** Job record files written as they are, e.g. one that isn't valid JSON. */
+  rawJobFiles?: Record<string, string>;
   issues?: Record<string, IssueRef[]>;
   dryRun?: boolean;
 };
@@ -64,6 +66,7 @@ async function run(s: Scenario) {
   if (s.state) writeFileSync(PATHS.state, JSON.stringify(s.state));
   if (s.paused) writeFileSync(PATHS.paused, "now");
   for (const j of s.jobs ?? []) saveJob(j);
+  for (const [f, text] of Object.entries(s.rawJobFiles ?? {})) writeFileSync(join(PATHS.jobs, f), text);
   const stateBefore = existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null;
   const logBefore = logLines().length;
   const cfg = { ...baseCfg(), ...s.cfg };
@@ -543,6 +546,16 @@ out.healTaskRevoked = await run({
 out.healTaskUnreadable = await run({
   cfg: healCfg, jobs: healJobs(), issues: healIssues(),
   io: { ...healIO, issueView: () => null, comment: () => { throw new Error("comment on o/a#6 failed: HTTP 403: Resource not accessible"); } },
+});
+// A job record that can't be read could be the running job of any issue: nothing is cleared this tick.
+out.healUnreadableJob = await run({ cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO, rawJobFiles: { "20261208-0000-implement-a-9-torn.json": '{"id": "20261208-0000-impl' } });
+// Per-label searches (a combined one came back full) saw o/a#1 differently: its decision result lacks the
+// agent:needs-human its improvement result has. Each result keeps its own labels after the heal, so it isn't launched.
+const seenLater = (labels: string[]) => issue("o/a", 1, ["agent:decision", "agent:improvement", "agent:working", ...labels], "2026-11-01T00:00:00Z");
+out.healSnapshots = await run({
+  cfg: healCfg, jobs: healJobs().slice(0, 1), io: healIO,
+  state: { repos: {}, plansByDay: {}, decisionSeen: { "o/a#1": "2026-11-01T00:00:00Z" } },
+  issues: { "agent:decision": [seenLater([])], "agent:improvement": [seenLater(["agent:needs-human"])] },
 });
 // A dry run changes nothing.
 out.healDryRun = await run({ dryRun: true, cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });

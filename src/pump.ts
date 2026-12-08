@@ -17,7 +17,7 @@ import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
-  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
+  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, listJobsStrict, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
   saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
@@ -359,7 +359,7 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const jobs = listJobs();
   // After the reaper, and before the slot checks, so it also runs while every worker is busy. Only with this pass's own
   // search: a dry run has none yet, and a failed one is thrown below.
-  if (!dryRun && labeled) healWorking(io, cfg, state, labeled, jobs, now);
+  if (!dryRun && labeled) healWorking(io, cfg, state, labeled, now);
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
   const quota = await readQuota();
   const projection = projectWeek(quota, now);
@@ -509,8 +509,17 @@ export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], n
  * edit, so selection sees the issue as GitHub now does. A failed edit is logged and tried again next tick; nothing here
  * fails the pass.
  */
-function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "issueView">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, jobs: Job[], now: number) {
+function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "issueView">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, now: number) {
   try {
+    // Every job record, read strictly: listJobs() leaves out one it can't read, and a running job left out would look
+    // like no job at all. Then nothing is cleared this tick.
+    let jobs: Job[];
+    try {
+      jobs = listJobsStrict();
+    } catch (e) {
+      log(`stale agent:working check skipped: ${tickErrorText(e)}`);
+      return;
+    }
     const repos = io.allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug);
     for (const h of staleWorking([...labeled.values()].flat(), jobs, repos, now, cfg.maxAttempts)) {
       const { repo, number } = h.issue;
@@ -534,14 +543,15 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
         log(`couldn't clear stale agent:working on ${ref}: ${tickErrorText(e)}`);
         continue;
       }
-      // The issue's labels now, from the fresh read when there was one, else the search. It leaves the bucket of every
-      // label it no longer has (an old agent:ready the edit removed, or one the owner removed since the search), since
-      // selection launches from the buckets.
+      // The edit, made on the pass's results too: on the fresh read when there was one, else on each result's own labels
+      // (per-label searches can see an issue differently). The issue leaves the bucket of every label it no longer has
+      // (an old agent:ready the edit removed, or one the owner removed since the search), since selection launches from
+      // the buckets.
       const same = (x: IssueRef) => x.repo.toLowerCase() === repo.toLowerCase() && x.number === number;
-      const labelsNow = [...(fresh ?? h.issue.labels).filter((l) => !h.remove.includes(l)), ...h.add];
+      const edited = (labels: string[]) => [...labels.filter((l) => !h.remove.includes(l)), ...h.add];
       for (const [label, found] of labeled) {
-        if (!labelsNow.includes(label)) labeled.set(label, found.filter((x) => !same(x)));
-        for (const x of found) if (same(x)) x.labels = labelsNow;
+        if (!edited(fresh ?? [label]).includes(label)) labeled.set(label, found.filter((x) => !same(x)));
+        for (const x of found) if (same(x)) x.labels = edited(fresh ?? x.labels);
       }
       const also = [...h.add.map((l) => `added ${l}`), ...h.remove.filter((l) => l !== "agent:working").map((l) => `removed ${l}`)];
       log(`cleared stale agent:working on ${ref} (no active job${also.length ? `; ${also.join(", ")}` : ""})`);

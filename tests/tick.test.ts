@@ -562,6 +562,18 @@ describe("tickOnce: clearing a stale agent:working (#110)", () => {
     expect(o.log).toContain("stop note on o/a#6 failed: comment on o/a#6 failed: HTTP 403: Resource not accessible");
     expect(o.launches[0]!.map((l) => `${l.repo}#${l.issue}`)).toEqual(["o/d#8", "o/a#1"]);
   });
+  test("a job record that can't be read stops the heal for the tick: it could be a running job's", () => {
+    const o = out.healUnreadableJob;
+    expect(o.threw).toBeNull();
+    expect(o.labelEdits).toEqual([]);
+    expect(o.log.some((l) => l.startsWith("stale agent:working check skipped: job record 20261208-0000-implement-a-9-torn.json isn't valid JSON"))).toBe(true);
+  });
+  test("each search result keeps its own labels through the heal, so one that saw agent:needs-human isn't launched", () => {
+    const o = out.healSnapshots;
+    expect(o.labelEdits).toEqual(["o/a#1 + -agent:working"]);
+    expect(o.searches).toHaveLength(1);
+    expect(o.launches).toEqual([[]]);
+  });
   test("a dry run changes nothing", () => {
     expect(out.healDryRun.labelEdits).toEqual([]);
     expect(out.healDryRun.comments).toEqual([]);
