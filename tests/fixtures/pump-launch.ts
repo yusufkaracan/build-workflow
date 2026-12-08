@@ -24,8 +24,9 @@ const URL_B = "https://hooks.example.test/secret-token-b";
 const cfg = readConfig(undefined, null, null);
 const quota: QuotaView = { state: "normal", maxWorkers: 3, teamAllowed: false, codexReview: true, detail: "test" };
 const repo = (slug: string): RepoInfo => ({ slug, localPath: `/x/${slug}`, defaultBranch: "main", hasWorkflows: false, pushedAt: "", eligible: true });
-const repos = ["o/a", "o/b", "o/c"].map(repo);
-const state: State = { repos: Object.fromEntries(repos.map((r) => [r.slug, { labelsVersion: LABELS_VERSION }])), plansByDay: {} };
+const repos = ["o/a", "o/b", "o/c", "o/d"].map(repo);
+// o/d's labels were never set up (scenario 13).
+const state: State = { repos: Object.fromEntries(repos.filter((r) => r.slug !== "o/d").map((r) => [r.slug, { labelsVersion: LABELS_VERSION }])), plansByDay: {} };
 const impl = (repo: string, issue: number): Launch => ({ mode: "implement", repo, issue, title: `i${issue}`, reason: "filed improvement" });
 const plan = (repo: string): Launch => ({ mode: "plan", repo, reason: "pipeline empty: improvement turn" });
 
@@ -54,7 +55,7 @@ function io(answers: Answer[], opts: { labelsThrow?: boolean; claim?: boolean } 
       if (opts.labelsThrow && add.length) throw new Error("label edit failed: gh down");
       labels.push(`${repo}#${n} +${add.join(",")} -${remove.join(",")}`);
     },
-    ensureLabels: () => {},
+    ensureLabels: () => null,
   };
   return { fake, posts, labels };
 }
@@ -177,6 +178,24 @@ const out: Record<string, unknown> = {};
   const t2 = io([404]);
   await launchAll(cfg, state, [task("o/c", 52, true)], quota, URL_B, repos, t2.fake);
   out.followUp = { labels: t.labels, refusedLabels: t2.labels, notes: listJobs().filter((j) => j.issue === 50).map((j) => j.notes[0]) };
+}
+// 13. o/d's label setup fails (a gh blip): its launch fails before any label edit or POST, isn't an attempt, and records
+// no labelsVersion; the next launch in the list still goes. The next launch on o/d sets the labels up again and records it.
+{
+  const setups: string[] = [];
+  const t = io([200]);
+  t.fake.ensureLabels = (r) => (setups.push(r), "agent:ready: HTTP 403: You have exceeded a secondary rate limit");
+  const result = await launchAll(cfg, state, [impl("o/d", 60), impl("o/a", 61)], quota, URL_B, repos, t.fake);
+  const versionAfterFail = state.repos["o/d"]?.labelsVersion ?? null;
+  const t2 = io([200]);
+  t2.fake.ensureLabels = (r) => (setups.push(r), null);
+  const retry = await launchAll(cfg, state, [impl("o/d", 60)], quota, URL_B, repos, t2.fake);
+  // Set up now, so a later launch doesn't do it again.
+  await launchAll(cfg, state, [impl("o/d", 62)], quota, URL_B, repos, t2.fake);
+  out.setupFailed = {
+    result, posts: t.posts, labels: t.labels, versionAfterFail, retry, retryPosts: t2.posts, retryLabels: t2.labels, setups,
+    versionAfterRetry: state.repos["o/d"]?.labelsVersion ?? null,
+  };
 }
 out.jobs = listJobs().map((j) => ({ issue: j.issue, mode: j.mode, status: j.status, attempt: j.attempt, launchFailed: j.launchFailed ?? false, summary: j.summary ?? "" }));
 out.stored = [

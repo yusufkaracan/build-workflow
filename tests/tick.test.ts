@@ -23,6 +23,7 @@ type Out = {
   answerViews?: string[];
   log: string[];
   roadmapEdits?: string[];
+  labelEdits: string[];
 };
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
@@ -494,6 +495,44 @@ describe("tick: a pass that throws", () => {
 });
 
 // When tick() takes a kick to have come: kickedAt reads a KICK file at a path it's given, so this one is in a temp folder.
+describe("tickOnce: clearing a stale agent:working (#110)", () => {
+  const CLEARED = "cleared stale agent:working on o/a#1 (no active job)";
+  test("clears it, once, from an issue no job is working on, after the reaper, and logs it", () => {
+    const o = out.heal;
+    expect(o.labelEdits).toEqual(["o/a#1 + -agent:working"]);
+    expect(o.log).toContain(CLEARED);
+    expect(o.calls.indexOf("editLabels")).toBeGreaterThan(o.calls.indexOf("reap"));
+    expect(o.calls.indexOf("editLabels")).toBeLessThan(o.calls.indexOf("fetchQuota"));
+  });
+  test("leaves it on an issue with a running or launched job, one whose job ended within the grace window, and in a repo the pump doesn't work in", () => {
+    expect(out.heal.labelEdits.filter((e) => !e.startsWith("o/a#1 "))).toEqual([]);
+  });
+  test("selection then picks the issue up again", () => {
+    expect(out.heal.launches).toEqual([[expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 })]]);
+    // And on a later tick, when GitHub's search no longer shows the label.
+    expect(out.healNextTick.launches).toEqual([[expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 })]]);
+    expect(out.healNextTick.labelEdits).toEqual([]);
+  });
+  test("a failed removal is logged, doesn't fail or end the pass, and the issue stays skipped until a later tick clears it", () => {
+    const o = out.healFails;
+    expect(o.threw).toBeNull();
+    expect(o.labelEdits).toEqual(["o/a#1 + -agent:working"]);
+    expect(o.log).toContain("couldn't clear stale agent:working on o/a#1: label edit on o/a#1 failed: HTTP 403: You have exceeded a secondary rate limit");
+    expect(o.log).not.toContain(CLEARED);
+    expect(o.status!.decision).toStartWith("nothing to launch");
+    expect(called(o, "launchAll")).toEqual(["launchAll"]);
+    expect(o.launches).toEqual([[]]);
+  });
+  test("runs while every slot is busy too", () => {
+    expect(out.healBusy.status!.decision).toBe("all worker slots busy");
+    expect(out.healBusy.labelEdits).toEqual(["o/a#1 + -agent:working"]);
+  });
+  test("a dry run changes nothing", () => {
+    expect(out.healDryRun.labelEdits).toEqual([]);
+    expect(out.healDryRun.printed!.launches).toEqual([]);
+  });
+});
+
 describe("kickedAt", () => {
   const dir = mkdtempSync(join(tmpdir(), "kicked-at-test-"));
   const kickFile = (name: string, text: string, mtime: Date) => {

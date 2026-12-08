@@ -73,6 +73,7 @@ async function run(s: Scenario) {
   const issueViews: string[] = [];
   const searches: { owner: string; labels: string[] }[] = [];
   const answersFrom: (IssueRef[] | null)[] = [];
+  const labelEdits: string[] = [];
   const rec = <F extends (...a: any[]) => any>(name: string, f: F): F => ((...a: any[]) => (calls.push(name), f(...a))) as F;
   const defaults: TickIO = {
     loadConfig: () => cfg,
@@ -96,6 +97,7 @@ async function run(s: Scenario) {
     pendingCounts: () => ({}),
     urgentPending: () => new Set<string>(),
     launchAll: async (_cfg, _state, launches) => ({ launched: launches.length, held: -1 }),
+    editLabels: () => {},
   };
   const merged = { ...defaults, ...s.io };
   const io = Object.fromEntries(Object.entries(merged).map(([k, f]) => [k, rec(k, f as (...a: any[]) => any)])) as TickIO;
@@ -108,6 +110,8 @@ async function run(s: Scenario) {
   io.issueView = (r, n) => (issueViews.push(`${r}#${n}`), issueView(r, n));
   const syncLocal = io.syncLocalCheckout;
   io.syncLocalCheckout = (r, c, checkOnly) => (syncCalls.push({ repo: r.slug, checkOnly: !!checkOnly }), syncLocal(r, c, checkOnly));
+  const editLabels = io.editLabels;
+  io.editLabels = (r, n, add, remove = []) => (labelEdits.push(`${r}#${n} +${add.join(",")} -${remove.join(",")}`), editLabels(r, n, add, remove));
   const launchAll = io.launchAll;
   io.launchAll = (c, st, launches, q, w, rs) => (launchCalls.push(launches), launchAll(c, st, launches, q, w, rs));
 
@@ -139,6 +143,7 @@ async function run(s: Scenario) {
     issueViews,
     searches,
     answersFrom,
+    labelEdits,
   };
 }
 
@@ -337,7 +342,7 @@ const launchIO: LaunchIO = {
   fetch: async () => new Response("{}", { status: 200 }),
   editLabels: () => {},
   ensureLabels: () => {
-    if (++ensured < 2) return;
+    if (++ensured < 2) return null;
     updateState((s) => {
       repoState(s, "o/b").lastPlanIssue = 42;
       repoState(s, "o/a").lastPlanIssue = 43;
@@ -471,6 +476,40 @@ out.roadmapRateLimited = { ...(await run({
       }),
   },
 })), roadmapEdits };
+
+// Self-heal of agent:working (#110). o/a#1 still carries it two days after its job failed with attempts left (the finish
+// couldn't remove it), so selection skipped it for good. o/b#2's job is running, o/a#3's ended 5 minutes ago (its finish
+// may still be cleaning up), o/c#4's is still launched, and o/x is a repo the pump doesn't work in: those keep theirs.
+const endedJob = (id: string, repoSlug: string, n: number, status: Job["status"], minsAgo: number): Job => ({
+  ...runningJob(id, repoSlug), issue: n, status, createdAt: new Date(NOW - (minsAgo + 30) * 60_000).toISOString(), finishedAt: new Date(NOW - minsAgo * 60_000).toISOString(),
+});
+const working = (r: string, n: number, label = "agent:improvement") => issue(r, n, [label, "agent:working"], `2026-11-0${n}T00:00:00Z`);
+const healJobs = () => [
+  endedJob("20261206-0000-implement-a-1-fail", "o/a", 1, "failed", 2 * 24 * 60),
+  { ...runningJob("20261208-0000-implement-b-2-busy", "o/b"), issue: 2 },
+  endedJob("20261208-0000-implement-a-3-done", "o/a", 3, "done", 5),
+  { ...runningJob("20261208-0000-implement-c-4-lnch", "o/c"), issue: 4, status: "launched" as const },
+];
+const healIssues = () => ({
+  "agent:improvement": [working("o/a", 1), working("o/b", 2), working("o/a", 3), working("o/c", 4), working("o/x", 5)],
+  // The same issue in two buckets is cleared once.
+  "agent:stacked": [working("o/a", 1, "agent:stacked")],
+});
+const healIO: Partial<TickIO> = { allRepos: () => [...REPOS, repo("o/c", "2026-11-30T00:00:00Z")] };
+out.heal = await run({ cfg: { maxWorkers: 5 }, jobs: healJobs(), issues: healIssues(), io: healIO });
+// The removal fails (gh rate-limited): logged, the pass goes on, and the issue stays skipped until a later tick clears it.
+out.healFails = await run({
+  cfg: { maxWorkers: 5 },
+  jobs: healJobs(),
+  issues: healIssues(),
+  io: { ...healIO, editLabels: () => { throw new Error("label edit on o/a#1 failed: HTTP 403: You have exceeded a secondary rate limit"); } },
+});
+// The next tick: GitHub's search no longer shows the label, so selection picks the issue up again.
+out.healNextTick = await run({ cfg: { maxWorkers: 5 }, jobs: healJobs(), io: healIO, issues: { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z")] } });
+// Every slot busy: still cleared, before the pass ends.
+out.healBusy = await run({ ...busy, io: { ...healIO, ...lowMem.io }, jobs: [...busy.jobs, ...healJobs()], issues: healIssues() });
+// A dry run changes nothing.
+out.healDryRun = await run({ dryRun: true, cfg: { maxWorkers: 5 }, jobs: healJobs(), issues: healIssues(), io: healIO });
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };

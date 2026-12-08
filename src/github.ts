@@ -1,4 +1,4 @@
-import { run, runOk } from "./sh";
+import { run, runOk, type Result } from "./sh";
 
 export const LABELS: Record<string, { color: string; description: string }> = {
   "agent:ready": { color: "0E8A16", description: "Approved for an agent: it opens a PR to the default branch" },
@@ -101,23 +101,42 @@ export function issueView(repo: string, n: number): { state: string; labels: str
   return { state: j.state, labels: j.labels.map((l: any) => l.name), title: j.title, url: j.url };
 }
 
-export function editLabels(repo: string, n: number, add: string[], remove: string[] = []) {
-  const args = ["gh", "issue", "edit", String(n), "--repo", repo];
-  for (const l of add) args.push("--add-label", l);
-  for (const l of remove) args.push("--remove-label", l);
-  const r = run(args);
-  if (r.code !== 0 && remove.length && add.length === 0) return; // removing an absent label is fine
-  if (r.code !== 0) throw new Error(`label edit on ${repo}#${n} failed: ${r.stderr.trim()}`);
+/**
+ * Adds and removes labels on an issue in one `gh issue edit`. Throws when the edit fails, with one exception: a
+ * remove-only edit whose labels aren't there. gh 2.105 succeeds when the issue doesn't carry a label it is asked to
+ * remove, and fails with `'<label>' not found` when the repo has no such label; then the edit is retried without the
+ * missing ones (gh changes nothing when any label is unknown), so the rest are still removed. Any other failure (a rate
+ * limit, an expired token, a network error) throws, so a caller never takes a label it couldn't remove as gone.
+ */
+export function editLabels(repo: string, n: number, add: string[], remove: string[] = [], exec: (cmd: string[]) => Result = run) {
+  let left = remove;
+  for (;;) {
+    const args = ["gh", "issue", "edit", String(n), "--repo", repo];
+    for (const l of add) args.push("--add-label", l);
+    for (const l of left) args.push("--remove-label", l);
+    const r = exec(args);
+    if (r.code === 0) return;
+    const missing = add.length ? [] : left.filter((l) => r.stderr.includes(`'${l}' not found`));
+    if (!missing.length) throw new Error(`label edit on ${repo}#${n} failed: ${r.stderr.trim()}`);
+    left = left.filter((l) => !missing.includes(l));
+    if (!left.length) return;
+  }
 }
-
 export function comment(repo: string, n: number, body: string) {
   run(["gh", "issue", "comment", String(n), "--repo", repo, "--body-file", "-"], { input: body });
 }
 
-export function ensureLabels(repo: string) {
+/**
+ * Creates or updates every pipeline label in `repo` (`--force` makes an existing label succeed). Returns null when every
+ * label is in place, else the first failure: it stops there, since what failed one call (a rate limit, an expired
+ * token) fails the rest too, and the caller retries the whole setup later.
+ */
+export function ensureLabels(repo: string, exec: (cmd: string[]) => Result = run): string | null {
   for (const [name, { color, description }] of Object.entries(LABELS)) {
-    run(["gh", "label", "create", name, "--repo", repo, "--color", color, "--description", description, "--force"]);
+    const r = exec(["gh", "label", "create", name, "--repo", repo, "--color", color, "--description", description, "--force"]);
+    if (r.code !== 0) return `${name}: ${(r.stderr || r.stdout).trim().split("\n")[0] || `gh exited ${r.code}`}`;
   }
+  return null;
 }
 
 export type PrInfo = { number: number; url: string; state: string; headRefOid: string; baseRefName: string; headRefName: string };

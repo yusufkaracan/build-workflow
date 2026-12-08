@@ -208,7 +208,13 @@ async function main() {
       return editState((state) => {
         const targets = sub === "--all" ? allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug) : sub ? [sub] : die("usage: agentctl labels <owner/repo|--all>");
         for (const t of targets) {
-          ensureLabels(t);
+          // Recorded only when every label is in place, so the pump's next launch there retries a failed setup.
+          const failed = ensureLabels(t);
+          if (failed) {
+            console.error(`labels failed: ${t}: ${failed}`);
+            process.exitCode = 1;
+            continue;
+          }
           (state.repos[t] ??= {}).labelsVersion = LABELS_VERSION;
           console.log(`labels ok: ${t}`);
         }
