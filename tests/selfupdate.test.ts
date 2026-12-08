@@ -11,7 +11,7 @@ import { recordWebhookFailure, type State } from "../src/store";
 import type { Config } from "../src/config";
 import { faultLines } from "../src/digest";
 import { HEAVY_LOCK_TIMEOUT } from "../src/helpers";
-import { clearHold, describeSelfUpdate, detect, HEAVY_LOCK_EXIT, HEAVY_LOCK_MESSAGE, MAX_TRANSIENT_ATTEMPTS, OUTSIDE_PROBE_FILES, realSelfUpdateIO, recordedHold, RETRY_BACKOFF_MS, selfUpdateTick, transientReason, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
+import { clearHold, describeSelfUpdate, detect, HEAVY_LOCK_EXIT, HEAVY_LOCK_MESSAGE, MAX_TRANSIENT_ATTEMPTS, probeFiles, realSelfUpdateIO, recordedHold, RETRY_BACKOFF_MS, selfUpdateTick, transientReason, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
 import { run, runOk, type Result } from "../src/sh";
 
 const ok = (stdout = ""): Result => ({ code: 0, stdout, stderr: "" });
@@ -53,7 +53,7 @@ type World = {
   mem: number;
   /** Doctor's outside checks failing right now, as the tick's probe reads them (not doctor's run inside the update). */
   outsideDown: string[];
-  /** The update changes the files behind doctor's outside checks (OUTSIDE_PROBE_FILES). */
+  /** The update changes the files behind doctor's outside checks (OUTSIDE_PROBE_FILES), for every check. */
   checksChanged: boolean;
 };
 
@@ -912,6 +912,11 @@ describe("self-update: an outside check that still fails doesn't spend retries (
     f.w.dirty = true;
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("uncommitted changes") });
     expect(state.selfUpdate?.failed).toMatchObject({ attempts: 3 });
+    // --clear can still decline it then, though launches already go on.
+    const cleared = structuredClone(state);
+    expect(clearHold(cleared.selfUpdate)).toStartWith("released: bbbbbbb won't be retried");
+    expect(cleared.selfUpdate).toMatchObject({ released: B });
+    expect(cleared.selfUpdate?.failed).toBeUndefined();
     f.w.dirty = false;
     f.w.mem = 10;
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("waiting for free memory") });
@@ -971,7 +976,10 @@ describe("self-update: an outside check that still fails doesn't spend retries (
     expect(await selfUpdateTick(ON, held, g.io)).toMatchObject({ action: "hold" });
     expect(g.calls.filter((c) => c.startsWith("probe"))).toEqual([]);
     expect(mutating(g.calls)).toEqual([]);
-    expect(g.calls).toContain(`git diff --quiet ${A} ${B} -- ${OUTSIDE_PROBE_FILES.join(" ")}`);
+    expect(g.calls).toContain(`git diff --quiet ${A} ${B} -- ${probeFiles([QUOTA]).join(" ")}`);
+    // Each check has its own files: the webhook's refusal record and reader, the quota's config and feed.
+    expect(probeFiles([QUOTA])).toEqual(["src/doctor.ts", "src/outsidechecks.ts", "config.json", "src/config.ts", "src/quota.ts", "src/cliproxy.ts"]);
+    expect(probeFiles([OUTSIDE_CHECKS.webhook, OUTSIDE_CHECKS.gh])).toEqual(["src/doctor.ts", "src/outsidechecks.ts", "src/store.ts", "src/pump.ts"]);
   });
 
   test("outsideChecksIn reads only reasons made of doctor's outside checks", () => {

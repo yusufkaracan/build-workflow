@@ -132,11 +132,19 @@ export const MAX_TRANSIENT_ATTEMPTS = 3;
 /** The wait before the next try after the 1st, 2nd, … failure for an outside reason. */
 export const RETRY_BACKOFF_MS = [30 * 60_000, 2 * 60 * 60_000];
 /**
- * The files behind doctor's outside checks and the config they read. When the target changes one, its doctor may
- * test something else than the tick's probe (the rolled-back code) does, e.g. another quota feed: then the probe
- * can't tell, and a due retry goes ahead and an exhausted hold stays, as before the probe existed.
+ * The files behind each of doctor's outside checks and the config they read (doctor.ts and outsidechecks.ts are behind
+ * all of them). When the target changes one, its doctor may test something else than the tick's probe (the
+ * rolled-back code) does, e.g. another quota feed or another way to match a refused webhook: then the probe can't
+ * tell, and a due retry goes ahead and an exhausted hold stays, as before the probe existed.
  */
-export const OUTSIDE_PROBE_FILES = ["config.json", "src/config.ts", "src/quota.ts", "src/cliproxy.ts", "src/outsidechecks.ts", "src/doctor.ts"];
+export const OUTSIDE_PROBE_FILES: Record<OutsideCheck, string[]> = {
+  [OUTSIDE_CHECKS.gh]: [],
+  [OUTSIDE_CHECKS.webhook]: ["src/store.ts", "src/pump.ts"],
+  [OUTSIDE_CHECKS.quota]: ["config.json", "src/config.ts", "src/quota.ts", "src/cliproxy.ts"],
+  [OUTSIDE_CHECKS.timer]: [],
+};
+/** The files behind the given checks, in a stable order. */
+export const probeFiles = (checks: OutsideCheck[]) => ["src/doctor.ts", "src/outsidechecks.ts", ...new Set(checks.flatMap((c) => OUTSIDE_PROBE_FILES[c]))];
 /** The wait after the given number of failures in a row for an outside reason. */
 const backoffAfter = (attempts: number) => RETRY_BACKOFF_MS[Math.max(1, Math.min(attempts, RETRY_BACKOFF_MS.length)) - 1];
 
@@ -268,7 +276,7 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
     const named = outsideChecksIn(f.reason);
     if (!named.length) return [];
     try {
-      const same = await io.git(["diff", "--quiet", f.from, f.target, "--", ...OUTSIDE_PROBE_FILES], GIT_MS);
+      const same = await io.git(["diff", "--quiet", f.from, f.target, "--", ...probeFiles(named)], GIT_MS);
       if (same.code !== 0) {
         io.log(`self-update: ${short(f.target)} changes how ${named.join(", ")} ${named.length > 1 ? "are" : "is"} checked, so the running code can't tell whether ${named.length > 1 ? "they pass" : "it passes"} for it`);
         return null;
@@ -530,7 +538,9 @@ export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpda
 
 /** `agentctl self-update --clear`: release the hold so launches go on with the current code. Returns what it did. */
 export function clearHold(su: SelfUpdateState | undefined): string {
-  if (!su?.target && pendingRetry(su?.failed)) {
+  // A retry pending, or an exhausted hold whose recheck passed but whose update a dirty checkout skipped: launches
+  // already go on, and the record would still be tried later.
+  if (!su?.target && su?.failed && (pendingRetry(su.failed) || recheckable(su.failed))) {
     // Launches already go on; the owner doesn't want this sha tried again.
     const t = su.failed.target;
     su.released = t;
