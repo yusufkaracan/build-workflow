@@ -232,6 +232,16 @@ describe("self-update: when it does nothing", () => {
     expect(failed).toEqual({});
   });
 
+  test("--clear leaves a kept interrupted update alone while a tick may still be running it", () => {
+    const at = "2026-12-03T09:00:00.000Z";
+    for (const on of [false, true]) {
+      const su: SelfUpdateState = { updating: { from: A, to: B, at } };
+      expect(clearHold(su, on, Date.parse(at) + 10 * 60_000)).toStartWith("an update to bbbbbbb started at 2026-12-03 09:00 UTC may still be running; try again after 2026-12-03 09:20 UTC");
+      expect(su).toEqual({ updating: { from: A, to: B, at } });
+      expect(clearHold(su, on, Date.parse(at) + 20 * 60_000)).toStartWith("removed the record of the interrupted update to bbbbbbb");
+    }
+  });
+
   test("--clear with selfUpdate off removes a kept record, and says so", () => {
     const at = "2026-12-03T09:00:00.000Z";
     const su: SelfUpdateState = { updating: { from: A, to: B, at } };

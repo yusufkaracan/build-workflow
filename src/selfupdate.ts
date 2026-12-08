@@ -603,7 +603,11 @@ export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpda
  * `selfUpdate` off (`on` false) nothing holds launches: it empties the record, which then holds at most what still
  * needed the owner (unrecovered); the caller drops the empty record.
  */
-export function clearHold(su: SelfUpdateState | undefined, on = true): string {
+export function clearHold(su: SelfUpdateState | undefined, on = true, now = Date.now()): string {
+  // An `updating` this young may belong to a tick still verifying it (one run by hand isn't stopped at 15 min, so its
+  // tick lock can be taken over as stale): never erase that tick's only record of unfinished work.
+  if (su?.updating && !su.target && now - Date.parse(su.updating.at) < LIVE_UPDATE_MS)
+    return `an update to ${short(su.updating.to)} started at ${utc(su.updating.at)} may still be running; try again after ${utc(new Date(Date.parse(su.updating.at) + LIVE_UPDATE_MS).toISOString())}`;
   if (!on) {
     const left = unrecovered(su);
     for (const k of Object.keys(su ?? {}) as (keyof SelfUpdateState)[]) delete su![k];
@@ -639,6 +643,12 @@ export function clearHold(su: SelfUpdateState | undefined, on = true): string {
   if (unresolved || pendingRetry(su.failed)) delete su.failed;
   return `released: launches continue on the code the checkout holds now; ${short(t)} won't be installed, a newer commit on origin will${unresolved ? ". The rollback had failed, so check that checkout before relying on it" : ""}`;
 }
+
+/**
+ * The longest an update can still be running after it recorded `updating`: its time budget, a rollback's reinstall
+ * (4 min) and some slack. Before that, `--clear` leaves a targetless `updating` alone.
+ */
+export const LIVE_UPDATE_MS = UPDATE_BUDGET_MS + 9 * 60_000;
 
 /** How long `agentctl self-update --clear` waits for a running tick to let go of the tick lock. */
 export const CLEAR_WAIT_MS = 30_000;
