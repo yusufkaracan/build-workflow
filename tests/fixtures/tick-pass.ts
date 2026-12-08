@@ -533,6 +533,12 @@ out.healTaskRaced = await run({
   cfg: healCfg, jobs: healJobs(), issues: healIssues(),
   io: { ...healIO, issueView: (r, n) => (r === "o/d" && n === 7 ? { state: "OPEN", labels: ["agent:ready", "agent:review", "agent:working"], title: "i7", url: "" } : null) },
 });
+// Since the search, the owner removed o/d#7's agent:ready (and the stale agent:working is still on): only agent:working
+// comes off, and the pass doesn't launch the task from the search's agent:ready results.
+out.healTaskRevoked = await run({
+  cfg: healCfg, jobs: healJobs(), issues: healIssues(),
+  io: { ...healIO, issueView: (r, n) => (r === "o/d" && n === 7 ? { state: "OPEN", labels: ["agent:working"], title: "i7", url: "" } : null) },
+});
 // o/d#7 can't be read: it's left as it is until a later tick. The stop note on o/a#6 fails to post: logged.
 out.healTaskUnreadable = await run({
   cfg: healCfg, jobs: healJobs(), issues: healIssues(),

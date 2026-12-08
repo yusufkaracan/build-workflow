@@ -534,11 +534,14 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
         log(`couldn't clear stale agent:working on ${ref}: ${tickErrorText(e)}`);
         continue;
       }
+      // The issue's labels now, from the fresh read when there was one, else the search. It leaves the bucket of every
+      // label it no longer has (an old agent:ready the edit removed, or one the owner removed since the search), since
+      // selection launches from the buckets.
       const same = (x: IssueRef) => x.repo.toLowerCase() === repo.toLowerCase() && x.number === number;
+      const labelsNow = [...(fresh ?? h.issue.labels).filter((l) => !h.remove.includes(l)), ...h.add];
       for (const [label, found] of labeled) {
-        // Out of the bucket of a label it lost (a finished task's old agent:ready), so selection doesn't launch it from there.
-        if (h.remove.includes(label)) labeled.set(label, found.filter((x) => !same(x)));
-        for (const x of found) if (same(x)) x.labels = [...(fresh ?? x.labels).filter((l) => !h.remove.includes(l)), ...h.add];
+        if (!labelsNow.includes(label)) labeled.set(label, found.filter((x) => !same(x)));
+        for (const x of found) if (same(x)) x.labels = labelsNow;
       }
       const also = [...h.add.map((l) => `added ${l}`), ...h.remove.filter((l) => l !== "agent:working").map((l) => `removed ${l}`)];
       log(`cleared stale agent:working on ${ref} (no active job${also.length ? `; ${also.join(", ")}` : ""})`);

@@ -549,6 +549,11 @@ describe("tickOnce: clearing a stale agent:working (#110)", () => {
       expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 }),
     ]]);
   });
+  test("a finished task whose agent:ready the owner removed since the search isn't launched from the search's results", () => {
+    const o = out.healTaskRevoked;
+    expect([...o.labelEdits].sort()).toEqual(EDITS.map((e) => (e.startsWith("o/d#7 ") ? "o/d#7 + -agent:working" : e)));
+    expect(o.launches[0]!.map((l) => `${l.repo}#${l.issue}`)).toEqual(["o/d#8", "o/a#1"]);
+  });
   test("an unreadable issue is left for a later tick, and a stop note that fails to post is logged", () => {
     const o = out.healTaskUnreadable;
     expect(o.threw).toBeNull();
