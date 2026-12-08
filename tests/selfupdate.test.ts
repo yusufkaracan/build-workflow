@@ -1381,6 +1381,9 @@ describe("self-update --clear and the tick lock", () => {
   test("a fresh lock is never taken over", () => {
     expect(out.fresh).toEqual({ taken: false, kept: true, recoverLeft: false });
   });
+  test("a holder whose lock was taken over as stale leaves the new holder's lock alone", () => {
+    expect(out.overrun).toEqual({ otherKept: true, recoverLeft: false });
+  });
   test("the lock is let go when the work throws", () => {
     expect(out.throws).toEqual({ threw: true, lockGone: true });
   });

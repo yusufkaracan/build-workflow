@@ -273,15 +273,28 @@ export function saveState(s: State) {
 /** A tick lock older than this was left by a crashed tick: ticks never take this long (agent-pump.service stops one at 15 min). */
 export const TICK_LOCK_STALE_MS = 15 * 60_000;
 
+/** The tick lock this process holds: its folder's identity when taken, so a release removes only that folder. */
+let heldTickLock: string | null = null;
+const lockIdentity = (path: string) => {
+  const st = statSync(path);
+  return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}`;
+};
+
 /**
  * Take the tick lock (PATHS.tickLock) without waiting: true when taken. A lock left by a crashed tick is taken over.
  * The pump's tick holds it for its whole run; `agentctl self-update --clear` takes it too (withTickLock), so its
  * release can't be undone by a tick that loaded the state before it.
  */
 export function tryTickLock(): boolean {
-  if (tryMkdir(PATHS.tickLock)) return true;
-  // The age check and the removal happen under the lock's recovery lock, so two processes that both found it stale
-  // can't both remove it: the second would remove the lock the first (or a tick) has just taken.
+  const take = () => {
+    if (!tryMkdir(PATHS.tickLock)) return false;
+    heldTickLock = lockIdentity(PATHS.tickLock);
+    return true;
+  };
+  if (take()) return true;
+  // Stale-lock recovery and every release go through the lock's recovery lock, and both remove only the folder they
+  // just looked at. So a reclaimer can't remove a lock someone took after its age check, and a holder that overran
+  // the stale limit can't remove the lock of whoever took over.
   let removed = false;
   underRecoverLock(PATHS.tickLock, () => {
     try {
@@ -291,20 +304,33 @@ export function tryTickLock(): boolean {
       }
     } catch {} // gone already, or not removable: the caller tries again later
   });
-  return removed && tryMkdir(PATHS.tickLock);
+  return removed && take();
 }
 
+/** Let go of the tick lock this process took, unless it was taken over meanwhile (then it's someone else's). */
 export function releaseTickLock() {
-  rmdirSync(PATHS.tickLock);
+  const mine = heldTickLock;
+  heldTickLock = null;
+  underRecoverLock(PATHS.tickLock, () => {
+    let current: string | null = null;
+    try {
+      current = lockIdentity(PATHS.tickLock);
+    } catch {} // already gone: taken over as stale and released
+    if (current !== null && current === mine) rmdirSync(PATHS.tickLock);
+  });
 }
 
 /**
  * Run `fn` holding the tick lock, waiting up to `waitMs` for a running tick to finish. Resolves to `{ ran: false }`,
- * without running `fn`, when the lock stayed taken.
+ * without running `fn`, when the lock stayed taken, also when it was only taken after `waitMs` (a recovery lock left
+ * by a crashed contender can make one try slow).
  */
 export async function withTickLock<T>(fn: () => T | Promise<T>, waitMs = 30_000, pollMs = 500): Promise<{ ran: true; value: T } | { ran: false }> {
   const deadline = Date.now() + waitMs;
-  while (!tryTickLock()) {
+  for (;;) {
+    const taken = tryTickLock();
+    if (taken && Date.now() <= deadline) break;
+    if (taken) releaseTickLock();
     if (Date.now() >= deadline) return { ran: false };
     await Bun.sleep(Math.max(1, Math.min(pollMs, deadline - Date.now())));
   }

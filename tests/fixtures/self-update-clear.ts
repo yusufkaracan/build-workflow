@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmdirSync, utimesSync } from "node
 import { tmpdir } from "node:os";
 import { PATHS } from "../../src/config";
 import { clearSelfUpdate } from "../../src/selfupdate";
-import { ensureDirs, loadState, saveState, tryTickLock, withTickLock } from "../../src/store";
+import { ensureDirs, loadState, releaseTickLock, saveState, tryTickLock, withTickLock } from "../../src/store";
 
 if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
   console.error("self-update-clear: run only with AGENT_HOME set to a scratch folder");
@@ -84,6 +84,21 @@ const out: Record<string, unknown> = {};
   mkdirSync(PATHS.tickLock);
   const taken = tryTickLock();
   out.fresh = { taken, kept: existsSync(PATHS.tickLock), recoverLeft: existsSync(`${PATHS.tickLock}.recover`) };
+  rmdirSync(PATHS.tickLock);
+}
+
+// 8. A holder whose lock was taken over as stale doesn't remove the new holder's lock when it lets go of its own.
+{
+  tryTickLock();
+  const old = new Date(Date.now() - 20 * 60_000);
+  utimesSync(PATHS.tickLock, old, old);
+  // Another process takes it over: removes the stale folder and makes its own.
+  rmdirSync(PATHS.tickLock);
+  mkdirSync(PATHS.tickLock);
+  const fresh = new Date(Date.now() + 5_000);
+  utimesSync(PATHS.tickLock, fresh, fresh);
+  releaseTickLock();
+  out.overrun = { otherKept: existsSync(PATHS.tickLock), recoverLeft: existsSync(`${PATHS.tickLock}.recover`) };
   rmdirSync(PATHS.tickLock);
 }
 
