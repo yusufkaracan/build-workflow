@@ -131,6 +131,12 @@ export const HEAVY_LOCK_MESSAGE = "agentctl heavy: gave up waiting";
 export const MAX_TRANSIENT_ATTEMPTS = 3;
 /** The wait before the next try after the 1st, 2nd, … failure for an outside reason. */
 export const RETRY_BACKOFF_MS = [30 * 60_000, 2 * 60 * 60_000];
+/**
+ * The files behind doctor's outside checks and the config they read. When the target changes one, its doctor may
+ * test something else than the tick's probe (the rolled-back code) does, e.g. another quota feed: then the probe
+ * can't tell, and a due retry goes ahead and an exhausted hold stays, as before the probe existed.
+ */
+export const OUTSIDE_PROBE_FILES = ["config.json", "src/config.ts", "src/quota.ts", "src/cliproxy.ts", "src/outsidechecks.ts", "src/doctor.ts"];
 /** The wait after the given number of failures in a row for an outside reason. */
 const backoffAfter = (attempts: number) => RETRY_BACKOFF_MS[Math.max(1, Math.min(attempts, RETRY_BACKOFF_MS.length)) - 1];
 
@@ -262,6 +268,11 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
     const named = outsideChecksIn(f.reason);
     if (!named.length) return [];
     try {
+      const same = await io.git(["diff", "--quiet", f.from, f.target, "--", ...OUTSIDE_PROBE_FILES], GIT_MS);
+      if (same.code !== 0) {
+        io.log(`self-update: ${short(f.target)} changes how ${named.join(", ")} ${named.length > 1 ? "are" : "is"} checked, so the running code can't tell whether ${named.length > 1 ? "they pass" : "it passes"} for it`);
+        return null;
+      }
       return await io.outsideFailing(named);
     } catch (e) {
       io.log(`self-update: couldn't check ${named.join(", ")} (${clean((e as Error).message, 200)})`);
@@ -331,8 +342,9 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
       const f = su.failed;
       if (recheckable(f) && io.now() >= recheckAt(f) && (await stillFailing(f))?.length === 0) {
         // The outside checks it failed on pass again: try once more, as a fresh attempt with the usual retries (#105).
+        // The record stays until the update replaces it, so a tick that waits for idle, memory or a clean checkout
+        // below checks again next time rather than starting the update on a stale reading.
         io.log(`self-update: ${passAgain(outsideChecksIn(f.reason))}; trying ${short(f.target)} once more after ${f.attempts} failures in a row for that outside reason`);
-        delete su.failed;
       } else {
         // Not retried: the same sha would fail the same way. A newer sha, a manual pull or --clear ends this.
         if (su.target !== d.target) Object.assign(su, { target: d.target, since: f.at });

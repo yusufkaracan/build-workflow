@@ -11,7 +11,7 @@ import { recordWebhookFailure, type State } from "../src/store";
 import type { Config } from "../src/config";
 import { faultLines } from "../src/digest";
 import { HEAVY_LOCK_TIMEOUT } from "../src/helpers";
-import { clearHold, describeSelfUpdate, detect, HEAVY_LOCK_EXIT, HEAVY_LOCK_MESSAGE, MAX_TRANSIENT_ATTEMPTS, realSelfUpdateIO, recordedHold, RETRY_BACKOFF_MS, selfUpdateTick, transientReason, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
+import { clearHold, describeSelfUpdate, detect, HEAVY_LOCK_EXIT, HEAVY_LOCK_MESSAGE, MAX_TRANSIENT_ATTEMPTS, OUTSIDE_PROBE_FILES, realSelfUpdateIO, recordedHold, RETRY_BACKOFF_MS, selfUpdateTick, transientReason, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
 import { run, runOk, type Result } from "../src/sh";
 
 const ok = (stdout = ""): Result => ({ code: 0, stdout, stderr: "" });
@@ -53,11 +53,13 @@ type World = {
   mem: number;
   /** Doctor's outside checks failing right now, as the tick's probe reads them (not doctor's run inside the update). */
   outsideDown: string[];
+  /** The update changes the files behind doctor's outside checks (OUTSIDE_PROBE_FILES). */
+  checksChanged: boolean;
 };
 
 /** A fake live checkout: git commands against a linear history, and the verification steps as scripted. */
 function fake(over: Partial<World> = {}) {
-  const w: World = { branch: "main", head: A, origin: B, history: [A, B, C], dirty: false, lockChanged: false, fetchFails: false, mergeFails: false, resetFails: false, keepRefused: false, edits: [], staged: [], active: 0, paused: false, mem: 4000, outsideDown: [], ...over };
+  const w: World = { branch: "main", head: A, origin: B, history: [A, B, C], dirty: false, lockChanged: false, fetchFails: false, mergeFails: false, resetFails: false, keepRefused: false, edits: [], staged: [], active: 0, paused: false, mem: 4000, outsideDown: [], checksChanged: false, ...over };
   const calls: string[] = [];
   const logs: string[] = [];
   const persisted: SelfUpdateState[] = [];
@@ -82,6 +84,7 @@ function fake(over: Partial<World> = {}) {
       const files = args.includes("--cached") ? w.staged : args.at(-1) === "HEAD" ? w.edits : ["src/pump.ts", ...(w.lockChanged ? ["bun.lock"] : [])];
       return ok(files.map((p) => `${p}\0`).join(""));
     }
+    if (args[0] === "diff" && args.includes("src/outsidechecks.ts")) return w.checksChanged ? err(1) : ok();
     if (args[0] === "diff") return w.lockChanged ? err(1) : ok();
     if (args[0] === "reset") {
       if (args[1] !== "--keep") throw new Error(`unexpected git ${a}`);
@@ -897,7 +900,19 @@ describe("self-update: an outside check that still fails doesn't spend retries (
     f.advance(RETRY_BACKOFF_MS[1]);
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("waiting for 1 active job(s)") });
     expect(mutating(f.calls)).toEqual([]);
+    // The record stays while it waits: if the feed fails again meanwhile, it's held on the failure, not updated.
+    expect(state.selfUpdate?.failed).toMatchObject({ attempts: 3 });
     f.w.active = 0;
+    f.w.outsideDown = [QUOTA];
+    f.calls.length = 0;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining(`tried again once ${QUOTA} passes again`) });
+    expect(mutating(f.calls)).toEqual([]);
+    f.w.outsideDown = [];
+    // A dirty checkout skips it as any update, and keeps the record for the next look.
+    f.w.dirty = true;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("uncommitted changes") });
+    expect(state.selfUpdate?.failed).toMatchObject({ attempts: 3 });
+    f.w.dirty = false;
     f.w.mem = 10;
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("waiting for free memory") });
     f.w.mem = 4000;
@@ -936,6 +951,27 @@ describe("self-update: an outside check that still fails doesn't spend retries (
     f.calls.length = 0;
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("released by the owner") });
     expect(mutating(f.calls)).toEqual([]);
+  });
+
+  test("a target that changes how the checks are made isn't judged by the running code's probe", async () => {
+    // A due retry goes ahead, as before the probe existed.
+    const f = fake({ failStep: "doctor", failResult: quotaDown, outsideDown: [QUOTA], checksChanged: true });
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    await selfUpdateTick(ON, state, f.io);
+    f.advance(RETRY_BACKOFF_MS[0]);
+    f.calls.length = 0;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("attempt 3 of 3") });
+    expect(f.calls.filter((c) => c.startsWith("probe"))).toEqual([]);
+    expect(mutating(f.calls)).toContain(`git merge --ff-only --quiet ${B}`);
+    expect(f.logs.some((l) => l.includes(`bbbbbbb changes how ${QUOTA} is checked`))).toBe(true);
+    // An exhausted hold stays held.
+    const g = fake({ checksChanged: true });
+    const held: { selfUpdate?: SelfUpdateState } = { selfUpdate: incidentRecord() };
+    g.advance(RETRY_BACKOFF_MS[1]);
+    expect(await selfUpdateTick(ON, held, g.io)).toMatchObject({ action: "hold" });
+    expect(g.calls.filter((c) => c.startsWith("probe"))).toEqual([]);
+    expect(mutating(g.calls)).toEqual([]);
+    expect(g.calls).toContain(`git diff --quiet ${A} ${B} -- ${OUTSIDE_PROBE_FILES.join(" ")}`);
   });
 
   test("outsideChecksIn reads only reasons made of doctor's outside checks", () => {
