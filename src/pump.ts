@@ -182,7 +182,11 @@ export const realTickIO: TickIO = {
 export function outsideProbe(cfg: Config, state: Pick<State, "webhookError">, io: Pick<TickIO, "readWebhook" | "fetchQuota">): OutsideProbe {
   return {
     gh: ghAuthed,
-    webhook: () => !activeWebhookError(state, io.readWebhook()),
+    // A missing URL isn't a recovery: doctor's run inside the update would fail on `webhook URL configured` instead.
+    webhook: () => {
+      const hook = io.readWebhook();
+      return !!hook && !activeWebhookError(state, hook);
+    },
     quota: async () => (await io.fetchQuota(cfg, Date.now())).state !== "unknown",
     timer: timerActive,
   };

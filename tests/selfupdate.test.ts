@@ -979,7 +979,7 @@ describe("self-update: an outside check that still fails doesn't spend retries (
     expect(g.calls).toContain(`git diff --quiet ${A} ${B} -- ${probeFiles([QUOTA]).join(" ")}`);
     // Each check has its own files: the webhook's refusal record and reader, the quota's config and feed.
     expect(probeFiles([QUOTA])).toEqual(["src/doctor.ts", "src/outsidechecks.ts", "config.json", "src/config.ts", "src/quota.ts", "src/cliproxy.ts"]);
-    expect(probeFiles([OUTSIDE_CHECKS.webhook, OUTSIDE_CHECKS.gh])).toEqual(["src/doctor.ts", "src/outsidechecks.ts", "src/store.ts", "src/pump.ts"]);
+    expect(probeFiles([OUTSIDE_CHECKS.webhook, OUTSIDE_CHECKS.gh])).toEqual(["src/doctor.ts", "src/outsidechecks.ts", "src/store.ts", "src/pump.ts", "src/config.ts"]);
   });
 
   test("outsideChecksIn reads only reasons made of doctor's outside checks", () => {
@@ -1005,6 +1005,8 @@ describe("self-update: an outside check that still fails doesn't spend retries (
     expect(quotaReads).toBe(3);
     // A recorded refusal for another URL isn't this webhook's.
     expect(await failingOutsideChecks([OUTSIDE_CHECKS.webhook], outsideProbe(cfg, st, { ...tio, readWebhook: () => "https://hooks.example.test/new" }))).toEqual([]);
+    // No URL configured isn't a recovery.
+    expect(await failingOutsideChecks([OUTSIDE_CHECKS.webhook], outsideProbe(cfg, {}, { ...tio, readWebhook: () => null }))).toEqual([OUTSIDE_CHECKS.webhook]);
   });
 });
 

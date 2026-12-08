@@ -139,7 +139,7 @@ export const RETRY_BACKOFF_MS = [30 * 60_000, 2 * 60 * 60_000];
  */
 export const OUTSIDE_PROBE_FILES: Record<OutsideCheck, string[]> = {
   [OUTSIDE_CHECKS.gh]: [],
-  [OUTSIDE_CHECKS.webhook]: ["src/store.ts", "src/pump.ts"],
+  [OUTSIDE_CHECKS.webhook]: ["src/store.ts", "src/pump.ts", "src/config.ts"],
   [OUTSIDE_CHECKS.quota]: ["config.json", "src/config.ts", "src/quota.ts", "src/cliproxy.ts"],
   [OUTSIDE_CHECKS.timer]: [],
 };
