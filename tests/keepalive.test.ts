@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PATHS } from "../src/config";
 import {
-  claudeCredentialsPath, claudeKeepAliveTick, KEEPALIVE_CMD, KEEPALIVE_INTERVAL_MS, KEEPALIVE_MODEL, KEEPALIVE_PROMPT, KEEPALIVE_TIMEOUT_MS,
+  claudeCredentialsPath, realKeepAliveIO, claudeKeepAliveTick, KEEPALIVE_CMD, KEEPALIVE_INTERVAL_MS, KEEPALIVE_MODEL, KEEPALIVE_PROMPT, KEEPALIVE_TIMEOUT_MS,
   keepAliveTriedRecently, readClaudeExpiresAt, type KeepAliveIO,
 } from "../src/keepalive";
 import type { Result } from "../src/sh";
@@ -212,6 +213,25 @@ describe("claudeKeepAliveTick", () => {
     };
     claudeKeepAliveTick(f.io);
     expect(seen).toEqual({ lastTryAt: iso(NOW) });
+  });
+
+  test("the real state access refuses an unreadable state.json, so the try's marker can't replace it with an empty state", () => {
+    const had = existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null;
+    writeFileSync(PATHS.state, "{damaged");
+    try {
+      const io = realKeepAliveIO();
+      expect(() => io.loadState()).toThrow();
+      expect(() => io.updateState((s) => void (s.claudeKeepAlive = { lastTryAt: iso(NOW) }))).toThrow();
+      expect(readFileSync(PATHS.state, "utf8")).toBe("{damaged");
+      // And so the tick stands down, logged, before anything runs.
+      const f = setup();
+      expect(claudeKeepAliveTick({ ...f.io, loadState: io.loadState })).toBeNull();
+      expect(f.runs).toEqual([]);
+      expect(f.logs[0]).toStartWith("claude keep-alive failed: ");
+    } finally {
+      if (had === null) rmSync(PATHS.state, { force: true });
+      else writeFileSync(PATHS.state, had);
+    }
   });
 
   test("never stores or logs the tokens", () => {

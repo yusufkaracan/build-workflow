@@ -311,11 +311,17 @@ const SECRET_RES: [RegExp, string][] = [
   [/\b(?=[\w+/=-]*\d)(?=[\w+/=-]*[A-Za-z])[\w+/-]{32,}={0,2}/g, "<redacted>"],
 ];
 
+/** `text` with anything credential-like (SECRET_RES) replaced by <redacted>, e.g. outside text bound for state or the digest. */
+export function redactSecrets(text: string): string {
+  for (const [re, to] of SECRET_RES) text = text.replace(re, to);
+  return text;
+}
+
 /** `output`'s non-empty lines, trimmed, with every secret in `secrets` and anything else credential-like (SECRET_RES) replaced. */
 function redactedLines(output: string, secrets: (string | null | undefined)[] = []): string[] {
   let text = output;
   for (const sec of secrets) if (sec && sec.length >= 4) text = text.split(sec).join("<redacted>");
-  for (const [re, to] of SECRET_RES) text = text.replace(re, to);
+  text = redactSecrets(text);
   return text.split("\n").map((l) => l.trim()).filter(Boolean);
 }
 

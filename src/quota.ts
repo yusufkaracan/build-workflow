@@ -1,5 +1,6 @@
 import { proxyRoute } from "./cliproxy";
 import type { Config } from "./config";
+import { redactSecrets } from "./faults";
 import { clean } from "./sh";
 
 export type QuotaState = "ample" | "normal" | "tight" | "exhausted" | "unknown";
@@ -82,8 +83,9 @@ export function assessQuota(data: any, nowMs: number, cfg: Config, codexPool = f
   const unknown = (why: string): QuotaView => ({ state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview, geminiSkip, detail: why });
   if (!claude) return unknown("no Claude account in quota data");
   // The dashboard's own reason its Claude fetch failed (an expired login, say), so the quota-unknown fault, doctor,
-  // status, the digest and overview say what to do rather than only "stale". URLs out, and capped.
-  const claudeError = typeof claude.error === "string" ? clean(claude.error, CLAUDE_ERROR_MAX) : "";
+  // status, the digest and overview say what to do rather than only "stale". It is outside text bound for state and the
+  // digest, so anything credential-like is redacted, URLs go, and it's capped.
+  const claudeError = typeof claude.error === "string" ? clean(redactSecrets(claude.error), CLAUDE_ERROR_MAX) : "";
   const unknownClaude = (why: string) => unknown(claudeError ? `${why}: ${claudeError}` : why);
   if (claude.fetchedAt && nowMs - claude.fetchedAt > q.maxStaleMinutes * 60_000) return unknownClaude("Claude quota reading is stale");
 

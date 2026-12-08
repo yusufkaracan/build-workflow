@@ -133,7 +133,11 @@ describe("assessQuota", () => {
     // No last good reading at all: the windows are missing, and the error still says why.
     const none = { accounts: [{ provider: "claude", fetchedAt: NOW, error: "Login token expired. Run `claude` once and it will refresh." }] };
     expect(assessQuota(none, NOW, cfg).detail).toBe("Claude weekly quota window missing: Login token expired. Run `claude` once and it will refresh.");
-    // URLs out, whitespace folded, capped; a non-string error is left out.
+    // URLs out and credentials redacted, short of the cap; then a long one is capped; a non-string error is left out.
+    Object.assign(d.accounts[0], { error: "Usage request failed (fetch https://api.example.com/x?token=abc failed)." });
+    expect(assessQuota(d, NOW, cfg).detail).toBe("Claude quota reading is stale: Usage request failed (fetch <url> failed).");
+    Object.assign(d.accounts[0], { error: "Usage request failed (Bearer sk-ant-oat01-abcdefghijkl rejected;\n  access_token: xyz123)." });
+    expect(assessQuota(d, NOW, cfg).detail).toBe("Claude quota reading is stale: Usage request failed (Bearer <redacted> rejected; access_token: <redacted>).");
     Object.assign(d.accounts[0], { error: `Usage request failed (fetch https://api.example.com/x?token=abc failed\n${"x".repeat(400)}).` });
     const long = assessQuota(d, NOW, cfg).detail;
     expect(long).toStartWith("Claude quota reading is stale: …");

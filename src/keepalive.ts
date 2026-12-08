@@ -99,8 +99,10 @@ export const realKeepAliveIO = (): KeepAliveIO => ({
   loadConfig: () => readConfig(),
   paused: () => existsSync(PATHS.paused),
   activeJobs: () => listJobs().filter((j) => ACTIVE.includes(j.status)).length,
-  loadState,
-  updateState,
+  // Strict: the keep-alive is optional, so an unreadable state.json makes it stand down (logged) rather than be
+  // replaced with an empty state by the try's marker.
+  loadState: () => loadState(true),
+  updateState: (mutate) => updateState(mutate, { refuseUnreadable: true }),
   credentialsPath: claudeCredentialsPath(),
   runClaude: (cmd, opts) => run(cmd, opts),
   log,
