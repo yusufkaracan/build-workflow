@@ -154,7 +154,7 @@ describe("launching through the webhook", () => {
     expect(o.posts).toEqual(["B"]);
     expect(o.labels).toEqual(["o/a#61 +agent:working -"]); // nothing on o/d#60, not even a cleanup
     expect(o.versionAfterFail).toBeNull();
-    expect(jobsFor(60)[0]).toMatchObject({ status: "failed", launchFailed: true, attempt: 1, summary: "launch failed: label setup on o/d failed: agent:ready: HTTP 403: You have exceeded a secondary rate limit" });
+    expect(jobsFor(60).find((j) => j.status === "failed")).toMatchObject({ launchFailed: true, attempt: 1, summary: "launch failed: label setup on o/d failed: agent:ready: HTTP 403: You have exceeded a secondary rate limit" });
   });
   test("the next launch there retries the setup, records labelsVersion once it works, and is still attempt 1", () => {
     const o = out.setupFailed;
@@ -162,7 +162,7 @@ describe("launching through the webhook", () => {
     expect(o.retryLabels).toEqual(["o/d#60 +agent:working -", "o/d#62 +agent:working -"]);
     expect(o.setups).toEqual(["o/d", "o/d"]); // not again for o/d#62
     expect(o.versionAfterRetry).toBe(LABELS_VERSION);
-    expect(jobsFor(60).map((j) => [j.status, j.attempt, j.launchFailed])).toEqual([["failed", 1, true], ["launched", 1, false]]);
+    expect(jobsFor(60).map((j) => [j.status, j.attempt, j.launchFailed]).sort()).toEqual([["failed", 1, true], ["launched", 1, false]]);
   });
   test("no webhook URL is stored or logged", () => {
     expect(out.stored).toContain("hook_not_found"); // the log and the jobs were captured

@@ -138,6 +138,7 @@ export type TickIO = {
   urgentPending: typeof urgentPending;
   launchAll: (cfg: Config, state: State, launches: Launch[], quota: QuotaView, webhook: string, repos: RepoInfo[]) => Promise<{ launched: number; held: number }>;
   editLabels: typeof editLabels;
+  comment: typeof comment;
 };
 
 export const realTickIO: TickIO = {
@@ -161,6 +162,7 @@ export const realTickIO: TickIO = {
   urgentPending,
   launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
   editLabels,
+  comment,
 };
 
 /**
@@ -454,49 +456,84 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
 /** How long after a job on an issue ended the heal leaves the issue's agent:working alone: its finish may still be cleaning up. */
 export const HEAL_GRACE_MS = 10 * 60_000;
 
+/** The label edit that clears one stale agent:working, as its last job's own cleanup would have made it. */
+export type WorkingHeal = { issue: IssueRef; add: string[]; remove: string[]; capped?: { jobId: string; fails: number } };
+
 /**
  * The issues among `issues` (in the `repos` slugs) that carry agent:working while no job is working on them: none
- * launched or running for that repo and issue, and none that ended within HEAL_GRACE_MS. Each issue once.
+ * launched or running for that repo and issue, and none that ended within HEAL_GRACE_MS. Each issue once, with the edit
+ * the issue's last job's cleanup (finish() or the reaper) would have made, so a failed one is made good, not undone:
+ *  - its last job failed or stalled at the attempt cap: agent:needs-human goes on as agent:working comes off, so the
+ *    cap still stops the issue until the owner removes agent:needs-human;
+ *  - its last job was a task that finished done, and the issue has agent:ready without agent:review: that is the old
+ *    approval (finish() clears it), not the owner's new request, so it comes off too;
+ *  - otherwise only agent:working comes off.
  */
-export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], now: number): IssueRef[] {
+export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], now: number, maxAttempts: number): WorkingHeal[] {
   const key = (repo: string, n: number) => `${repo.toLowerCase()}#${n}`;
   const inScope = new Set(repos.map((r) => r.toLowerCase()));
   const busy = new Set<string>();
+  const last = new Map<string, Job>();
   for (const j of jobs) {
     if (!j.issue) continue;
+    const k = key(j.repo, j.issue);
     const ended = Date.parse(j.finishedAt ?? j.heartbeatAt ?? j.startedAt ?? j.createdAt);
-    if (ACTIVE.includes(j.status) || !(now - ended >= HEAL_GRACE_MS)) busy.add(key(j.repo, j.issue));
+    if (ACTIVE.includes(j.status) || !(now - ended >= HEAL_GRACE_MS)) busy.add(k);
+    const prev = last.get(k);
+    if (!prev || prev.createdAt < j.createdAt) last.set(k, j);
   }
   const seen = new Set<string>();
-  return issues.filter((i) => {
+  const heals: WorkingHeal[] = [];
+  for (const i of issues) {
     const k = key(i.repo, i.number);
-    if (seen.has(k) || !i.labels.includes("agent:working") || !inScope.has(i.repo.toLowerCase()) || busy.has(k)) return false;
+    if (seen.has(k) || !i.labels.includes("agent:working") || !inScope.has(i.repo.toLowerCase()) || busy.has(k)) continue;
     seen.add(k);
-    return true;
-  });
+    const j = last.get(k);
+    const fails = j ? failedAttempts(jobs, j.repo, i.number) : 0;
+    if (j && (j.status === "stalled" || (j.status === "failed" && !j.launchFailed)) && fails >= maxAttempts)
+      heals.push({ issue: i, add: i.labels.includes("agent:needs-human") ? [] : ["agent:needs-human"], remove: ["agent:working"], capped: { jobId: j.id, fails } });
+    else if (j?.mode === "task" && j.status === "done" && i.labels.includes("agent:ready") && !i.labels.includes("agent:review"))
+      heals.push({ issue: i, add: [], remove: ["agent:working", "agent:ready"] });
+    else heals.push({ issue: i, add: [], remove: ["agent:working"] });
+  }
+  return heals;
 }
 
 /**
- * Removes agent:working from the issues in the pass's search results that no job is working on (staleWorking), in the
+ * Clears agent:working from the issues in the pass's search results that no job is working on (staleWorking), in the
  * repos the pump works in. finish(), the reaper and a failed launch each remove it once, and a failed removal there
  * was only logged, while selection skips an issue carrying it: so one gh blip left the issue (and, for an improvement,
- * its repo's plan turns) frozen. A cleared issue is dropped from the label in the pass's results too, so selection sees
- * it as GitHub now does. A failed removal is logged and tried again next tick; nothing here fails the pass.
+ * its repo's plan turns) frozen. The edit is the one that cleanup meant to make (see staleWorking); one that puts the
+ * attempt cap's agent:needs-human on also posts the note the lost cleanup would have. The pass's results get the same
+ * edit, so selection sees the issue as GitHub now does. A failed edit is logged and tried again next tick; nothing here
+ * fails the pass.
  */
-function healWorking(io: Pick<TickIO, "allRepos" | "editLabels">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, jobs: Job[], now: number) {
+function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, jobs: Job[], now: number) {
   try {
     const repos = io.allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug);
-    for (const i of staleWorking([...labeled.values()].flat(), jobs, repos, now)) {
-      const ref = `${i.repo}#${i.number}`;
+    for (const h of staleWorking([...labeled.values()].flat(), jobs, repos, now, cfg.maxAttempts)) {
+      const { repo, number } = h.issue;
+      const ref = `${repo}#${number}`;
       try {
-        io.editLabels(i.repo, i.number, [], ["agent:working"]);
+        io.editLabels(repo, number, h.add, h.remove);
       } catch (e) {
         log(`couldn't clear stale agent:working on ${ref}: ${tickErrorText(e)}`);
         continue;
       }
-      for (const found of labeled.values())
-        for (const x of found) if (x.repo.toLowerCase() === i.repo.toLowerCase() && x.number === i.number) x.labels = x.labels.filter((l) => l !== "agent:working");
-      log(`cleared stale agent:working on ${ref} (no active job)`);
+      const same = (x: IssueRef) => x.repo.toLowerCase() === repo.toLowerCase() && x.number === number;
+      for (const [label, found] of labeled) {
+        // Out of the bucket of a label it lost (a finished task's old agent:ready), so selection doesn't launch it from there.
+        if (h.remove.includes(label)) labeled.set(label, found.filter((x) => !same(x)));
+        for (const x of found) if (same(x)) x.labels = [...x.labels.filter((l) => !h.remove.includes(l)), ...h.add];
+      }
+      const also = [...h.add.map((l) => `added ${l}`), ...h.remove.filter((l) => l !== "agent:working").map((l) => `removed ${l}`)];
+      log(`cleared stale agent:working on ${ref} (no active job${also.length ? `; ${also.join(", ")}` : ""})`);
+      if (h.capped && h.add.length)
+        try {
+          io.comment(repo, number, `🤖 Agent job \`${h.capped.jobId}\` was attempt ${h.capped.fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying; marking this issue then failed, so it is marked now. Remove \`agent:needs-human\` to let it try again.`);
+        } catch (e) {
+          log(`note on ${ref} failed: ${tickErrorText(e)}`);
+        }
     }
   } catch (e) {
     log(`stale agent:working check failed: ${tickErrorText(e)}`);
@@ -589,6 +626,14 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     createdAt: now,
     notes: [`${now} launched: ${l.reason}${l.title ? ` — ${l.title}` : ""}`],
   };
+  if (setupFailed) {
+    // Failed in its first save, so nothing (a crash, the reaper) can take it for a launched attempt. No label was
+    // edited and nothing was POSTed; the next launch in this repo sets the labels up again.
+    const msg = `label setup on ${repo.slug} failed: ${scrubUrls(setupFailed, webhook)}`;
+    saveJob({ ...job, status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true });
+    log(`launch of ${job.id} failed: ${msg}`);
+    return "failed";
+  }
   saveJob(job);
   // A launch that may have started a thread uses up the repo's plan turn and a slot of the daily plan cap.
   const takePlanTurn = () => {
@@ -596,22 +641,21 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     rs.lastPlannedAt = now;
     state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
   };
-  // No thread started: fail the job and free its issue. A launch the webhook refused, or whose label setup failed before
-  // anything was labeled, isn't an attempt (launchFailed: failedAttempts skips it).
-  const fail = (msg: string, why: "refused" | "setup" | "attempt"): LaunchResult => {
+  // No thread started: fail the job and free its issue. A launch the webhook refused isn't an attempt (launchFailed:
+  // failedAttempts skips it).
+  const fail = (msg: string, why: "refused" | "attempt"): LaunchResult => {
     // Only the fields it changes, applied to the fresh record.
     const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(why !== "attempt" ? { launchFailed: true } : {}) };
     Object.assign(job, failed);
     updateJob(job.id, (j) => void Object.assign(j, failed));
     try {
-      if (l.issue && why !== "setup") io.editLabels(repo.slug, l.issue, [], ["agent:working"]);
+      if (l.issue) io.editLabels(repo.slug, l.issue, [], ["agent:working"]);
     } catch (e2) {
       log(`launch of ${job.id}: label cleanup failed: ${(e2 as Error).message}`);
     }
     log(`launch of ${job.id} failed: ${msg}`);
     return why === "refused" ? "webhook-refused" : "failed";
   };
-  if (setupFailed) return fail(`label setup on ${repo.slug} failed: ${scrubUrls(setupFailed, webhook)}`, "setup");
 
   let res: Response;
   try {

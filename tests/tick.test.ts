@@ -24,6 +24,7 @@ type Out = {
   log: string[];
   roadmapEdits?: string[];
   labelEdits: string[];
+  comments: string[];
 };
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
@@ -497,18 +498,29 @@ describe("tick: a pass that throws", () => {
 // When tick() takes a kick to have come: kickedAt reads a KICK file at a path it's given, so this one is in a temp folder.
 describe("tickOnce: clearing a stale agent:working (#110)", () => {
   const CLEARED = "cleared stale agent:working on o/a#1 (no active job)";
-  test("clears it, once, from an issue no job is working on, after the reaper, and logs it", () => {
+  const EDITS = ["o/a#1 + -agent:working", "o/a#6 +agent:needs-human -agent:working", "o/d#7 + -agent:working,agent:ready", "o/d#8 + -agent:working"];
+  test("clears it, once each, from the issues no job is working on, after the reaper, and logs it", () => {
     const o = out.heal;
-    expect(o.labelEdits).toEqual(["o/a#1 + -agent:working"]);
+    expect([...o.labelEdits].sort()).toEqual(EDITS);
     expect(o.log).toContain(CLEARED);
     expect(o.calls.indexOf("editLabels")).toBeGreaterThan(o.calls.indexOf("reap"));
-    expect(o.calls.indexOf("editLabels")).toBeLessThan(o.calls.indexOf("fetchQuota"));
+    expect(o.calls.lastIndexOf("editLabels")).toBeLessThan(o.calls.indexOf("fetchQuota"));
   });
   test("leaves it on an issue with a running or launched job, one whose job ended within the grace window, and in a repo the pump doesn't work in", () => {
-    expect(out.heal.labelEdits.filter((e) => !e.startsWith("o/a#1 "))).toEqual([]);
+    for (const ref of ["o/b#2", "o/a#3", "o/c#4", "o/x#5"]) expect(out.heal.labelEdits.filter((e) => e.startsWith(`${ref} `))).toEqual([]);
   });
-  test("selection then picks the issue up again", () => {
-    expect(out.heal.launches).toEqual([[expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 })]]);
+  test("makes the edit the lost cleanup meant: the attempt cap's agent:needs-human with its note, a finished task's old agent:ready", () => {
+    const o = out.heal;
+    expect(o.log).toContain("cleared stale agent:working on o/a#6 (no active job; added agent:needs-human)");
+    expect(o.log).toContain("cleared stale agent:working on o/d#7 (no active job; removed agent:ready)");
+    expect(o.comments).toEqual([expect.stringMatching(/^o\/a#6 🤖 Agent job `20261207-0100-implement-a-6-try2` was attempt 2 of 2, so the pipeline has stopped retrying.*Remove `agent:needs-human`/)]);
+  });
+  test("selection then picks up what is free again, and not what the cap stopped or the old approval was", () => {
+    // o/a#6 carries agent:needs-human, o/d#7 lost its agent:ready; o/d#8 is the owner's follow-up request.
+    expect(out.heal.launches).toEqual([[
+      expect.objectContaining({ mode: "task", repo: "o/d", issue: 8, followUp: true }),
+      expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 }),
+    ]]);
     // And on a later tick, when GitHub's search no longer shows the label.
     expect(out.healNextTick.launches).toEqual([[expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 })]]);
     expect(out.healNextTick.labelEdits).toEqual([]);
@@ -516,19 +528,20 @@ describe("tickOnce: clearing a stale agent:working (#110)", () => {
   test("a failed removal is logged, doesn't fail or end the pass, and the issue stays skipped until a later tick clears it", () => {
     const o = out.healFails;
     expect(o.threw).toBeNull();
-    expect(o.labelEdits).toEqual(["o/a#1 + -agent:working"]);
+    expect([...o.labelEdits].sort()).toEqual(EDITS);
     expect(o.log).toContain("couldn't clear stale agent:working on o/a#1: label edit on o/a#1 failed: HTTP 403: You have exceeded a secondary rate limit");
     expect(o.log).not.toContain(CLEARED);
+    expect(o.comments).toEqual([]);
     expect(o.status!.decision).toStartWith("nothing to launch");
-    expect(called(o, "launchAll")).toEqual(["launchAll"]);
     expect(o.launches).toEqual([[]]);
   });
   test("runs while every slot is busy too", () => {
     expect(out.healBusy.status!.decision).toBe("all worker slots busy");
-    expect(out.healBusy.labelEdits).toEqual(["o/a#1 + -agent:working"]);
+    expect([...out.healBusy.labelEdits].sort()).toEqual(EDITS);
   });
   test("a dry run changes nothing", () => {
     expect(out.healDryRun.labelEdits).toEqual([]);
+    expect(out.healDryRun.comments).toEqual([]);
     expect(out.healDryRun.printed!.launches).toEqual([]);
   });
 });
