@@ -539,6 +539,24 @@ describe("tickOnce: clearing a stale agent:working (#110)", () => {
     expect(out.healBusy.status!.decision).toBe("all worker slots busy");
     expect([...out.healBusy.labelEdits].sort()).toEqual(EDITS);
   });
+  test("a finished task's agent:ready comes off only if a fresh read still shows the old approval", () => {
+    expect(out.heal.issueViews).toEqual(["o/d#7"]);
+    const raced = out.healTaskRaced;
+    expect([...raced.labelEdits].sort()).toEqual(EDITS.map((e) => (e.startsWith("o/d#7 ") ? "o/d#7 + -agent:working" : e)));
+    // The owner's follow-up request, as GitHub now has it (the older of the two follow-ups in o/d).
+    expect(raced.launches).toEqual([[
+      expect.objectContaining({ mode: "task", repo: "o/d", issue: 7, followUp: true }),
+      expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 }),
+    ]]);
+  });
+  test("an unreadable issue is left for a later tick, and a stop note that fails to post is logged", () => {
+    const o = out.healTaskUnreadable;
+    expect(o.threw).toBeNull();
+    expect([...o.labelEdits].sort()).toEqual(EDITS.filter((e) => !e.startsWith("o/d#7 ")));
+    expect(o.log).toContain("couldn't read o/d#7 to clear its stale agent:working; trying again next tick");
+    expect(o.log).toContain("stop note on o/a#6 failed: comment on o/a#6 failed: HTTP 403: Resource not accessible");
+    expect(o.launches[0]!.map((l) => `${l.repo}#${l.issue}`)).toEqual(["o/d#8", "o/a#1"]);
+  });
   test("a dry run changes nothing", () => {
     expect(out.healDryRun.labelEdits).toEqual([]);
     expect(out.healDryRun.comments).toEqual([]);

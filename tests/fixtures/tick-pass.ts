@@ -511,6 +511,8 @@ const healIssues = () => ({
 const healIO: Partial<TickIO> = {
   allRepos: () => [...REPOS, repo("o/c", "2026-11-30T00:00:00Z"), repo("o/d", "2026-11-29T00:00:00Z")],
   fetchQuota: async () => quota({ maxWorkers: 5 }),
+  // The fresh read the heal makes before it removes a finished task's old agent:ready.
+  issueView: (r, n) => (r === "o/d" && n === 7 ? { state: "OPEN", labels: ["agent:ready", "agent:working"], title: "i7", url: "" } : null),
 };
 const healCfg = { maxWorkers: 5, maxAttempts: 2 };
 out.heal = await run({ cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });
@@ -525,6 +527,17 @@ out.healFails = await run({
 out.healNextTick = await run({ cfg: healCfg, jobs: healJobs(), io: healIO, issues: { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z")] } });
 // Every slot busy: still cleared, before the pass ends.
 out.healBusy = await run({ ...busy, cfg: { ...healCfg, maxWorkers: 1 }, io: { ...healIO, ...lowMem.io }, jobs: [...busy.jobs, ...healJobs()], issues: healIssues() });
+// Since the search, the owner put o/d#7 back to agent:ready with agent:review (a follow-up request): its agent:ready stays,
+// and selection sees the fresh labels.
+out.healTaskRaced = await run({
+  cfg: healCfg, jobs: healJobs(), issues: healIssues(),
+  io: { ...healIO, issueView: (r, n) => (r === "o/d" && n === 7 ? { state: "OPEN", labels: ["agent:ready", "agent:review", "agent:working"], title: "i7", url: "" } : null) },
+});
+// o/d#7 can't be read: it's left as it is until a later tick. The stop note on o/a#6 fails to post: logged.
+out.healTaskUnreadable = await run({
+  cfg: healCfg, jobs: healJobs(), issues: healIssues(),
+  io: { ...healIO, issueView: () => null, comment: () => { throw new Error("comment on o/a#6 failed: HTTP 403: Resource not accessible"); } },
+});
 // A dry run changes nothing.
 out.healDryRun = await run({ dryRun: true, cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });
 

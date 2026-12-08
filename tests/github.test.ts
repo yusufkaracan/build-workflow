@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bucketByLabel, editLabels, ensureLabels, LABELS, labelSearchCommand, searchOpenIssuesByLabels, type IssueRef } from "../src/github";
+import { bucketByLabel, commentChecked, editLabels, ensureLabels, LABELS, labelSearchCommand, searchOpenIssuesByLabels, type IssueRef } from "../src/github";
 import type { Result } from "../src/sh";
 
 const FIVE = ["agent:decision", "agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
@@ -168,5 +168,14 @@ describe("ensureLabels", () => {
     expect(ensureLabels("o/r", gh.exec)).toBe(`${Object.keys(LABELS)[1]}: ${RATE_LIMIT.stderr}`);
     expect(gh.calls).toHaveLength(2);
     expect(ensureLabels("o/r", fakeGh({ code: 1 }).exec)).toBe(`${Object.keys(LABELS)[0]}: gh exited 1`);
+  });
+});
+
+describe("commentChecked", () => {
+  test("posts the body on stdin, and throws when gh fails", () => {
+    const sent: { cmd: string[]; input: string }[] = [];
+    commentChecked("o/r", 5, "🤖 hi", (cmd, opts) => (sent.push({ cmd, input: opts.input }), { code: 0, stdout: "", stderr: "" }));
+    expect(sent).toEqual([{ cmd: ["gh", "issue", "comment", "5", "--repo", "o/r", "--body-file", "-"], input: "🤖 hi" }]);
+    expect(() => commentChecked("o/r", 5, "x", () => ({ code: 1, stdout: "", stderr: "HTTP 403: Resource not accessible\nmore" }))).toThrow("comment on o/r#5 failed: HTTP 403: Resource not accessible");
   });
 });

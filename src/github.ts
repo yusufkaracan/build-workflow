@@ -126,6 +126,12 @@ export function comment(repo: string, n: number, body: string) {
   run(["gh", "issue", "comment", String(n), "--repo", repo, "--body-file", "-"], { input: body });
 }
 
+/** comment(), but a failed post throws, so a best-effort caller can still log it. */
+export function commentChecked(repo: string, n: number, body: string, exec: (cmd: string[], opts: { input: string }) => Result = run) {
+  const r = exec(["gh", "issue", "comment", String(n), "--repo", repo, "--body-file", "-"], { input: body });
+  if (r.code !== 0) throw new Error(`comment on ${repo}#${n} failed: ${(r.stderr || r.stdout).trim().split("\n")[0] || `gh exited ${r.code}`}`);
+}
+
 /**
  * Creates or updates every pipeline label in `repo` (`--force` makes an existing label succeed). Returns null when every
  * label is in place, else the first failure: it stops there, since what failed one call (a rate limit, an expired

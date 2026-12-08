@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
-import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
+import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
@@ -138,7 +138,8 @@ export type TickIO = {
   urgentPending: typeof urgentPending;
   launchAll: (cfg: Config, state: State, launches: Launch[], quota: QuotaView, webhook: string, repos: RepoInfo[]) => Promise<{ launched: number; held: number }>;
   editLabels: typeof editLabels;
-  comment: typeof comment;
+  /** Posts an issue comment, throwing when it fails. */
+  comment: (repo: string, n: number, body: string) => void;
 };
 
 export const realTickIO: TickIO = {
@@ -162,7 +163,7 @@ export const realTickIO: TickIO = {
   urgentPending,
   launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
   editLabels,
-  comment,
+  comment: (repo, n, body) => commentChecked(repo, n, body),
 };
 
 /**
@@ -508,12 +509,25 @@ export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], n
  * edit, so selection sees the issue as GitHub now does. A failed edit is logged and tried again next tick; nothing here
  * fails the pass.
  */
-function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, jobs: Job[], now: number) {
+function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "issueView">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, jobs: Job[], now: number) {
   try {
     const repos = io.allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug);
     for (const h of staleWorking([...labeled.values()].flat(), jobs, repos, now, cfg.maxAttempts)) {
       const { repo, number } = h.issue;
       const ref = `${repo}#${number}`;
+      // The search may be minutes old, and agent:ready with agent:review is the owner's new request: decide on a fresh
+      // read, as finish() does. Unreadable, nothing changes until a later tick, so the old approval can't launch.
+      let fresh: string[] | undefined;
+      if (h.remove.includes("agent:ready")) {
+        try {
+          fresh = io.issueView(repo, number)?.labels;
+        } catch {}
+        if (!fresh) {
+          log(`couldn't read ${ref} to clear its stale agent:working; trying again next tick`);
+          continue;
+        }
+        if (!fresh.includes("agent:ready") || fresh.includes("agent:review")) h.remove = ["agent:working"];
+      }
       try {
         io.editLabels(repo, number, h.add, h.remove);
       } catch (e) {
@@ -524,7 +538,7 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment">, cf
       for (const [label, found] of labeled) {
         // Out of the bucket of a label it lost (a finished task's old agent:ready), so selection doesn't launch it from there.
         if (h.remove.includes(label)) labeled.set(label, found.filter((x) => !same(x)));
-        for (const x of found) if (same(x)) x.labels = [...x.labels.filter((l) => !h.remove.includes(l)), ...h.add];
+        for (const x of found) if (same(x)) x.labels = [...(fresh ?? x.labels).filter((l) => !h.remove.includes(l)), ...h.add];
       }
       const also = [...h.add.map((l) => `added ${l}`), ...h.remove.filter((l) => l !== "agent:working").map((l) => `removed ${l}`)];
       log(`cleared stale agent:working on ${ref} (no active job${also.length ? `; ${also.join(", ")}` : ""})`);
@@ -532,7 +546,7 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment">, cf
         try {
           io.comment(repo, number, `🤖 Agent job \`${h.capped.jobId}\` was attempt ${h.capped.fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying; marking this issue then failed, so it is marked now. Remove \`agent:needs-human\` to let it try again.`);
         } catch (e) {
-          log(`note on ${ref} failed: ${tickErrorText(e)}`);
+          log(`stop note on ${ref} failed: ${tickErrorText(e)}`);
         }
     }
   } catch (e) {
