@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { PATHS, readConfig, type Config } from "./config";
 import { firstErrorLine, tickErrorText } from "./faults";
 import { log, run, type Result } from "./sh";
-import { ACTIVE, listJobs, loadState, updateState, type State } from "./store";
+import { ACTIVE, listJobsStrict, loadState, updateState, type State } from "./store";
 
 /** A try is due when the access token expires within this long, or already has. */
 export const KEEPALIVE_LEAD_MS = 30 * 60_000;
@@ -83,7 +83,7 @@ export function keepAliveTriedRecently(last: KeepAliveState | undefined, now: nu
 export type KeepAliveIO = {
   loadConfig: () => Pick<Config, "claudeKeepAlive">;
   paused: () => boolean;
-  /** How many jobs are launched or running. */
+  /** How many jobs are launched or running. Throws when the job records can't all be read. */
   activeJobs: () => number;
   loadState: () => Pick<State, "claudeKeepAlive">;
   /** The only way the keep-alive writes state: through store.updateState. */
@@ -98,7 +98,9 @@ export const realKeepAliveIO = (): KeepAliveIO => ({
   // Not loadConfig: the keep-alive needs no repos folder or GitHub login, only the one key it reads.
   loadConfig: () => readConfig(),
   paused: () => existsSync(PATHS.paused),
-  activeJobs: () => listJobs().filter((j) => ACTIVE.includes(j.status)).length,
+  // The strict reader: a job record that can't be read could be a running worker's, so the keep-alive stands down
+  // (logged) rather than count it as no job.
+  activeJobs: () => listJobsStrict().filter((j) => ACTIVE.includes(j.status)).length,
   // Strict: the keep-alive is optional, so an unreadable state.json makes it stand down (logged) rather than be
   // replaced with an empty state by the try's marker.
   loadState: () => loadState(true),

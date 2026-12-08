@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PATHS } from "../src/config";
@@ -231,6 +231,22 @@ describe("claudeKeepAliveTick", () => {
     } finally {
       if (had === null) rmSync(PATHS.state, { force: true });
       else writeFileSync(PATHS.state, had);
+    }
+  });
+
+  test("job records that can't all be read make it stand down, logged: an unreadable one could be a running worker's", () => {
+    const bad = join(PATHS.jobs, "20261208-0000-task-keepalive-1-zzzz.json");
+    mkdirSync(PATHS.jobs, { recursive: true });
+    writeFileSync(bad, "{not json");
+    try {
+      expect(() => realKeepAliveIO().activeJobs()).toThrow(/isn't valid JSON/);
+      const f = setup();
+      expect(claudeKeepAliveTick({ ...f.io, activeJobs: realKeepAliveIO().activeJobs })).toBeNull();
+      expect(f.runs).toEqual([]);
+      expect(f.state.claudeKeepAlive).toBeUndefined();
+      expect(f.logs[0]).toMatch(/^claude keep-alive failed: job record 20261208-0000-task-keepalive-1-zzzz\.json isn't valid JSON/);
+    } finally {
+      rmSync(bad, { force: true });
     }
   });
 
