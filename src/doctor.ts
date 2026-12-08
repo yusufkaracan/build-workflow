@@ -10,7 +10,7 @@ import type { CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
 import { fetchQuota, type QuotaView } from "./quota";
 import { describeLiveCheckout } from "./livecheckout";
-import { OUTSIDE_CHECKS } from "./outsidechecks";
+import { ghAuthed, OUTSIDE_CHECKS, timerActive } from "./outsidechecks";
 import { describeSelfUpdate } from "./selfupdate";
 import { run } from "./sh";
 import { faultItems, holdItems, localSignals } from "./status";
@@ -47,7 +47,7 @@ export type DoctorIO = {
 
 export const realDoctorIO: DoctorIO = {
   which: (bin) => run(["which", bin]).code === 0,
-  ghAuthed: () => run(["gh", "auth", "status"]).code === 0,
+  ghAuthed,
   loadConfig: () => loadConfig(),
   exists: existsSync,
   readWebhook,
@@ -55,7 +55,7 @@ export const realDoctorIO: DoctorIO = {
   readProxyKey: () => readProxyKey(),
   fetch: (url, init) => fetch(url, init),
   fetchQuota: (cfg) => fetchQuota(cfg),
-  timerActive: () => run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active",
+  timerActive,
   paused: () => existsSync(PATHS.paused),
   t3Worktrees: (cfg, state) => inventoryT3Worktrees(realT3WorktreeIO(cfg, state.repoCache?.repos ?? [], DOCTOR_GIT_TIMEOUT_MS), { budgetMs: DOCTOR_SCAN_BUDGET_MS }),
   readStatus: () => readJson<Record<string, any>>(PATHS.status, {}),

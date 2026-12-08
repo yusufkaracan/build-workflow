@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { faultsFrom, pipelineFaults, SELF_UPDATE_HOLD_MINUTES } from "../src/faults";
 import { renderChecks } from "../src/doctor";
-import { OUTSIDE_CHECKS } from "../src/outsidechecks";
+import { failingOutsideChecks, OUTSIDE_CHECKS, outsideChecksIn } from "../src/outsidechecks";
+import { outsideProbe } from "../src/pump";
+import type { QuotaView } from "../src/quota";
+import { recordWebhookFailure, type State } from "../src/store";
+import type { Config } from "../src/config";
 import { faultLines } from "../src/digest";
 import { HEAVY_LOCK_TIMEOUT } from "../src/helpers";
 import { clearHold, describeSelfUpdate, detect, HEAVY_LOCK_EXIT, HEAVY_LOCK_MESSAGE, MAX_TRANSIENT_ATTEMPTS, realSelfUpdateIO, recordedHold, RETRY_BACKOFF_MS, selfUpdateTick, transientReason, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
@@ -47,11 +51,13 @@ type World = {
   active: number;
   paused: boolean;
   mem: number;
+  /** Doctor's outside checks failing right now, as the tick's probe reads them (not doctor's run inside the update). */
+  outsideDown: string[];
 };
 
 /** A fake live checkout: git commands against a linear history, and the verification steps as scripted. */
 function fake(over: Partial<World> = {}) {
-  const w: World = { branch: "main", head: A, origin: B, history: [A, B, C], dirty: false, lockChanged: false, fetchFails: false, mergeFails: false, resetFails: false, keepRefused: false, edits: [], staged: [], active: 0, paused: false, mem: 4000, ...over };
+  const w: World = { branch: "main", head: A, origin: B, history: [A, B, C], dirty: false, lockChanged: false, fetchFails: false, mergeFails: false, resetFails: false, keepRefused: false, edits: [], staged: [], active: 0, paused: false, mem: 4000, outsideDown: [], ...over };
   const calls: string[] = [];
   const logs: string[] = [];
   const persisted: SelfUpdateState[] = [];
@@ -103,6 +109,10 @@ function fake(over: Partial<World> = {}) {
     log: (m) => logs.push(m),
     now: () => clock,
     bun: "bun",
+    outsideFailing: async (labels) => {
+      calls.push(`probe ${labels.join(", ")}`);
+      return labels.filter((l) => w.outsideDown.includes(l));
+    },
   };
   return { w, io, calls, logs, persisted, advance: (ms: number) => (clock += ms) };
 }
@@ -559,7 +569,7 @@ describe("self-update: a failure for an outside reason is retried", () => {
     await selfUpdateTick(ON, state, f.io);
     const retryAt = state.selfUpdate!.failed!.retryAt!;
     const hhmm = `${retryAt.slice(0, 16).replace("T", " ")} UTC`;
-    const want = `self-update to bbbbbbb failed at doctor (gh is authenticated); retrying at ${hhmm}, attempt 2 of 3; launches continue on aaaaaaa`;
+    const want = `self-update to bbbbbbb failed at doctor (gh is authenticated); retrying at ${hhmm} once gh is authenticated passes again, attempt 2 of 3; launches continue on aaaaaaa`;
     expect(describeSelfUpdate(ON, state.selfUpdate)).toEqual({ status: "warn", detail: want });
     const faults = faultsOf(state);
     expect(faults).toMatchObject([{ kind: "self-update", severity: "warn", detail: expect.stringContaining(want) }]);
@@ -610,7 +620,9 @@ describe("self-update: a failure for an outside reason is retried", () => {
     expect(state.selfUpdate?.failed?.transient).toBeUndefined();
     expect(describeSelfUpdate(ON, state.selfUpdate).status).toBe("fail");
     expect(faultsOf(state)).toMatchObject([{ kind: "self-update", title: expect.stringContaining("launches are held"), detail: expect.stringContaining("failed 3 times") }]);
-    // Held from here on, as any failure: no 4th try.
+    // Held while the quota dashboard still fails, however long: no 4th try. (Once it passes again, it's tried once
+    // more: see the #105 tests below.)
+    f.w.outsideDown = [OUTSIDE_CHECKS.quota];
     f.advance(24 * 60 * MIN);
     f.calls.length = 0;
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
@@ -723,6 +735,235 @@ describe("self-update: a failure for an outside reason is retried", () => {
   });
 });
 
+describe("self-update: an outside check that still fails doesn't spend retries (#105)", () => {
+  const MIN = 60_000;
+  const QUOTA = OUTSIDE_CHECKS.quota;
+  const quotaDown: Result = { code: 1, stdout: "✓ gh on PATH\n✗ quota dashboard reachable — unknown: down\n⚠ not paused\n", stderr: "" };
+  const execs = (calls: string[]) => calls.filter((c) => c.startsWith("exec"));
+  /** The quota feed is down: the tick's probe and the update's own doctor both see it. */
+  const outage = () => fake({ failStep: "doctor", failResult: quotaDown, outsideDown: [QUOTA] });
+  const recover = (f: ReturnType<typeof fake>) => {
+    f.w.outsideDown = [];
+    f.w.failStep = undefined;
+    f.w.failResult = undefined;
+  };
+
+  test("the incident: quota unknown across 3 due retries, then back. Launches never held; updated once it's back", async () => {
+    const f = outage();
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none" });
+    expect(state.selfUpdate?.failed).toMatchObject({ transient: true, attempts: 1, reason: QUOTA });
+    for (let i = 0; i < 3; i++) {
+      f.advance(Date.parse(state.selfUpdate!.failed!.retryAt!) - f.io.now());
+      f.calls.length = 0;
+      const r = await selfUpdateTick(ON, state, f.io);
+      expect(r).toEqual({ action: "none", note: expect.stringContaining(`(put off: ${QUOTA} still failing)`) });
+      // No merge, no verification step, no attempt spent; the retry moves on by the current backoff step.
+      expect(mutating(f.calls)).toEqual([]);
+      expect(execs(f.calls)).toEqual([]);
+      expect(f.calls).toContain(`probe ${QUOTA}`);
+      expect(state.selfUpdate?.failed).toMatchObject({ transient: true, attempts: 1, retryAt: new Date(f.io.now() + RETRY_BACKOFF_MS[0]).toISOString() });
+      expect(state.selfUpdate?.target).toBeUndefined();
+      expect(recordedHold(ON, state.selfUpdate)).toBeNull();
+      const d = describeSelfUpdate(ON, state.selfUpdate);
+      expect(d).toEqual({ status: "warn", detail: expect.stringContaining(`once ${QUOTA} passes again, attempt 2 of 3; launches continue on aaaaaaa`) });
+      expect(faultsOf(state, f.io.now())).toMatchObject([{ kind: "self-update", severity: "warn", detail: expect.stringContaining(`once ${QUOTA} passes again`) }]);
+    }
+    expect(f.logs.filter((l) => l.includes("put off") && l.includes("attempt 2 of 3 not spent"))).toHaveLength(3);
+    // The feed is back: the next due retry runs, and the update goes in.
+    recover(f);
+    f.advance(Date.parse(state.selfUpdate!.failed!.retryAt!) - f.io.now());
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "updated", from: A, to: B });
+    expect(state.selfUpdate?.failed).toBeUndefined();
+  });
+
+  test("a due retry whose check passes again runs and counts as before", async () => {
+    const f = outage();
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    await selfUpdateTick(ON, state, f.io);
+    // The probe says the feed is back, but the update's own doctor still trips on it (flaky): the attempt is spent.
+    f.w.outsideDown = [];
+    f.advance(RETRY_BACKOFF_MS[0]);
+    f.calls.length = 0;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("attempt 3 of 3") });
+    expect(mutating(f.calls)).toEqual([`git merge --ff-only --quiet ${B}`, `git reset --keep --quiet ${A}`]);
+    expect(state.selfUpdate?.failed).toMatchObject({ attempts: 2 });
+  });
+
+  test("a deferred retry put off at the 2nd backoff step waits 2 h, not 30 min", async () => {
+    const f = outage();
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    await selfUpdateTick(ON, state, f.io);
+    f.w.outsideDown = [];
+    f.advance(RETRY_BACKOFF_MS[0]);
+    await selfUpdateTick(ON, state, f.io);
+    expect(state.selfUpdate?.failed?.attempts).toBe(2);
+    f.w.outsideDown = [QUOTA];
+    f.advance(RETRY_BACKOFF_MS[1]);
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("attempt 3 of 3") });
+    expect(state.selfUpdate?.failed).toMatchObject({ attempts: 2, retryAt: new Date(f.io.now() + RETRY_BACKOFF_MS[1]).toISOString() });
+  });
+
+  test("a retry for a reason that names no doctor check isn't probed, and goes ahead as before", async () => {
+    const f = fake({ failStep: "typecheck", failResult: err(124), outsideDown: [QUOTA] });
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    await selfUpdateTick(ON, state, f.io);
+    expect(state.selfUpdate?.failed).toMatchObject({ reason: "timed out", attempts: 1 });
+    f.advance(RETRY_BACKOFF_MS[0]);
+    f.calls.length = 0;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("attempt 3 of 3") });
+    expect(f.calls.filter((c) => c.startsWith("probe"))).toEqual([]);
+    expect(mutating(f.calls)).toContain(`git merge --ff-only --quiet ${B}`);
+  });
+
+  test("a probe that can't tell lets a due retry go ahead, as before", async () => {
+    const f = outage();
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    await selfUpdateTick(ON, state, f.io);
+    f.io.outsideFailing = async () => {
+      throw new Error("gh: not found");
+    };
+    f.advance(RETRY_BACKOFF_MS[0]);
+    f.calls.length = 0;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("attempt 3 of 3") });
+    expect(mutating(f.calls)).toContain(`git merge --ff-only --quiet ${B}`);
+    expect(f.logs.some((l) => l.includes(`couldn't check ${QUOTA} (gh: not found)`))).toBe(true);
+  });
+
+  /** The record the old code left on 2026-12-08: `transient` unset, attempts 3, held. */
+  const incidentRecord = (at = new Date(T0).toISOString()): SelfUpdateState => ({
+    target: B,
+    since: at,
+    checkedAt: at,
+    failed: {
+      target: B, from: A, step: "doctor", at,
+      detail: "failed 3 times in a row for an outside reason (quota dashboard reachable); the last: exit 1: ✗ quota dashboard reachable — unknown: stale",
+      reason: QUOTA, attempts: 3,
+    },
+  });
+
+  test("an exhausted hold left by the old code: held while the check fails or before 2 h, then tried once more", async () => {
+    const f = fake({ outsideDown: [QUOTA] });
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: incidentRecord() };
+    const from = `${new Date(T0 + RETRY_BACKOFF_MS[1]).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    // Its text everywhere names the check it waits on, and from when.
+    const want = `tried again once ${QUOTA} passes again, from ${from}`;
+    expect(recordedHold(ON, state.selfUpdate)).toContain(want);
+    expect(describeSelfUpdate(ON, state.selfUpdate)).toEqual({ status: "fail", detail: expect.stringContaining(want) });
+    expect(faultsOf(state)).toMatchObject([{ kind: "self-update", title: expect.stringContaining("launches are held"), action: expect.stringContaining(want) }]);
+
+    // Before 2 h: held, not even probed.
+    f.w.outsideDown = [];
+    f.advance(RETRY_BACKOFF_MS[1] - MIN);
+    f.calls.length = 0;
+    expect(await selfUpdateTick(ON, state, f.io)).toEqual({ action: "hold", decision: expect.stringContaining(want) });
+    expect(f.calls.filter((c) => c.startsWith("probe") || c.startsWith("exec"))).toEqual([]);
+    expect(mutating(f.calls)).toEqual([]);
+    // After 2 h but the feed still down: held.
+    f.w.outsideDown = [QUOTA];
+    f.advance(10 * 60 * MIN);
+    f.calls.length = 0;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
+    expect(f.calls).toContain(`probe ${QUOTA}`);
+    expect(mutating(f.calls)).toEqual([]);
+    expect(state.selfUpdate?.failed?.attempts).toBe(3);
+    // Back: tried once more, and it goes in.
+    f.w.outsideDown = [];
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "updated", from: A, to: B });
+    expect(state.selfUpdate).toMatchObject({ last: { from: A, to: B } });
+    expect(state.selfUpdate?.failed).toBeUndefined();
+    expect(state.selfUpdate?.target).toBeUndefined();
+    expect(f.logs.some((l) => l.includes(`${QUOTA} passes again; trying bbbbbbb once more after 3 failures`))).toBe(true);
+  });
+
+  test("an exhausted hold tried once more that fails for an outside reason again starts the usual retries", async () => {
+    const f = fake({ failStep: "doctor", failResult: quotaDown });
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: incidentRecord() };
+    f.advance(RETRY_BACKOFF_MS[1]);
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("attempt 2 of 3") });
+    expect(state.selfUpdate?.failed).toMatchObject({ transient: true, attempts: 1, retryAt: new Date(f.io.now() + RETRY_BACKOFF_MS[0]).toISOString() });
+    expect(state.selfUpdate?.target).toBeUndefined();
+    // A real failure on that try holds as any.
+    const g = fake({ failStep: "bun test" });
+    const held: { selfUpdate?: SelfUpdateState } = { selfUpdate: incidentRecord() };
+    g.advance(RETRY_BACKOFF_MS[1]);
+    expect(await selfUpdateTick(ON, held, g.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("failed at bun test; rolled back") });
+    expect(held.selfUpdate?.failed).toEqual({ target: B, from: A, step: "bun test", at: expect.any(String), detail: "exit 1: 1 fail" });
+  });
+
+  test("an exhausted hold waits for idle and free memory like any update", async () => {
+    const f = fake({ active: 1 });
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: incidentRecord() };
+    f.advance(RETRY_BACKOFF_MS[1]);
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("waiting for 1 active job(s)") });
+    expect(mutating(f.calls)).toEqual([]);
+    f.w.active = 0;
+    f.w.mem = 10;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("waiting for free memory") });
+    f.w.mem = 4000;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "updated" });
+  });
+
+  test("holds that aren't on outside checks only, a failed rollback, a probe that can't tell and --clear stay as before", async () => {
+    const at = new Date(T0).toISOString();
+    const records: [string, SelfUpdateState["failed"]][] = [
+      ["a real failure", { target: B, from: A, step: "bun test", at, detail: "exit 1: 1 fail" }],
+      ["3 timeouts", { target: B, from: A, step: "typecheck", at, detail: "x", reason: "timed out", attempts: 3 }],
+      ["a doctor failure that isn't outside", { target: B, from: A, step: "doctor", at, detail: "x", reason: "this machine's config", attempts: 3 }],
+      ["a failed rollback", { target: B, from: A, step: "doctor", at, detail: "x", reason: QUOTA, attempts: 3, rollbackError: "index.lock" }],
+      ["a record without attempts", { target: B, from: A, step: "doctor", at, detail: "exit 1: ✗ quota dashboard reachable" }],
+    ];
+    for (const [what, failed] of records) {
+      const f = fake();
+      const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: { target: B, since: at, failed } };
+      f.advance(24 * 60 * MIN);
+      const r = await selfUpdateTick(ON, state, f.io);
+      expect({ what, action: r.action }).toEqual({ what, action: "hold" });
+      expect({ what, calls: f.calls.filter((c) => c.startsWith("probe") || c.startsWith("exec") || /^git (merge|reset) /.test(c)) }).toEqual({ what, calls: [] });
+      expect(describeSelfUpdate(ON, state.selfUpdate).detail).not.toContain("tried again once");
+    }
+    // A probe that can't tell keeps the hold.
+    const f = fake();
+    f.io.outsideFailing = async () => {
+      throw new Error("no answer");
+    };
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: incidentRecord() };
+    f.advance(RETRY_BACKOFF_MS[1]);
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
+    expect(mutating(f.calls)).toEqual([]);
+    // --clear releases it as before: that sha isn't installed.
+    expect(clearHold(state.selfUpdate)).toStartWith("released: launches continue");
+    f.calls.length = 0;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("released by the owner") });
+    expect(mutating(f.calls)).toEqual([]);
+  });
+
+  test("outsideChecksIn reads only reasons made of doctor's outside checks", () => {
+    expect(outsideChecksIn(QUOTA)).toEqual([QUOTA]);
+    expect(outsideChecksIn(`${OUTSIDE_CHECKS.gh}, ${OUTSIDE_CHECKS.webhook}`)).toEqual([OUTSIDE_CHECKS.gh, OUTSIDE_CHECKS.webhook]);
+    for (const r of [undefined, "", "timed out", "the heavy lock stayed busy", "out of time for the update", `${QUOTA}, this machine's config`]) expect(outsideChecksIn(r)).toEqual([]);
+  });
+
+  test("the tick's probe uses doctor's predicates over its own webhook record and quota reading, and probes only what it's asked", async () => {
+    const hook = "https://hooks.example.test/secret";
+    const cfg = { owners: ["o"] } as unknown as Config;
+    let quotaState: QuotaView["state"] = "unknown";
+    let quotaReads = 0;
+    const tio = { readWebhook: () => hook, fetchQuota: async () => (quotaReads++, { state: quotaState, maxWorkers: 0, teamAllowed: false, codexReview: false, detail: "" }) as QuotaView };
+    const st: Pick<State, "webhookError"> = {};
+    const probe = outsideProbe(cfg, st, tio);
+    expect(await failingOutsideChecks([QUOTA], probe)).toEqual([QUOTA]);
+    quotaState = "normal";
+    expect(await failingOutsideChecks([QUOTA], probe)).toEqual([]);
+    expect(await failingOutsideChecks([OUTSIDE_CHECKS.webhook], probe)).toEqual([]);
+    recordWebhookFailure(st as State, hook, 404, "hook_not_found");
+    expect(await failingOutsideChecks([OUTSIDE_CHECKS.webhook, QUOTA], probe)).toEqual([OUTSIDE_CHECKS.webhook]);
+    expect(quotaReads).toBe(3);
+    // A recorded refusal for another URL isn't this webhook's.
+    expect(await failingOutsideChecks([OUTSIDE_CHECKS.webhook], outsideProbe(cfg, st, { ...tio, readWebhook: () => "https://hooks.example.test/new" }))).toEqual([]);
+  });
+});
+
 describe("self-update never touches the owner's PAUSED file", () => {
   test("the module has no way to write it", async () => {
     const src = await Bun.file(join(import.meta.dir, "..", "src", "selfupdate.ts")).text();
@@ -785,6 +1026,7 @@ describe("self-update against a real clone", () => {
       log: () => {},
       now: () => Date.now(),
       bun: "bun",
+      outsideFailing: async () => [],
     };
     const fail = (step: string) => (failStep = step);
     /** Runs once, as the first verification step starts: what the owner does in the live checkout meanwhile. */

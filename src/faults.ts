@@ -2,7 +2,7 @@ import type { QuotaState } from "./quota";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveCheckoutState } from "./livecheckout";
-import { pendingRetry, retryNote, short, type SelfUpdateState } from "./selfupdate";
+import { pendingRetry, recheckNote, retryNote, short, type SelfUpdateState } from "./selfupdate";
 import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./store";
 
 /**
@@ -190,7 +190,9 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       detail: `self-update to ${short(f.target)} failed at ${f.step}; ${f.rollbackError ? `rollback FAILED (${clean(f.rollbackError, 120)})` : `rolled back to ${short(f.from)}`}; launches held${f.detail ? `. ${clean(f.detail, 200)}` : ""}`,
       action: f.rollbackError
         ? "Put the checkout the pipeline runs from back on a working commit by hand, then run `agentctl self-update --clear`"
-        : "Fix it on the default branch (a newer commit is tried automatically), or run `agentctl self-update --clear` to launch on the current code",
+        : recheckNote(f)
+          ? `Nothing yet if it was a passing outage: it's ${recheckNote(f)}. Otherwise fix the cause shown on the default branch (a newer commit is tried automatically), or run \`agentctl self-update --clear\` to launch on the current code`
+          : "Fix it on the default branch (a newer commit is tried automatically), or run `agentctl self-update --clear` to launch on the current code",
       since: su.since ?? f.at,
     });
   } else if (!su?.target && pendingRetry(su?.failed) && su?.skipped?.reason !== "dirty") {

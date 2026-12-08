@@ -12,11 +12,12 @@ import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
 import { selectLaunches, type Launch } from "./select";
 import { liveCheckoutTick } from "./livecheckout";
+import { failingOutsideChecks, ghAuthed, timerActive, type OutsideProbe } from "./outsidechecks";
 import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
-  ACTIVE, commitState, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
+  ACTIVE, activeWebhookError, commitState, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
   saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
@@ -174,6 +175,19 @@ export const realTickIO: TickIO = {
   launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
 };
 
+/**
+ * Doctor's outside checks, as the tick reads them: the self-update asks which still fail before it spends a retry on
+ * them (#105). The same predicates as doctor's lines, over the tick's own state, webhook and quota reader.
+ */
+export function outsideProbe(cfg: Config, state: Pick<State, "webhookError">, io: Pick<TickIO, "readWebhook" | "fetchQuota">): OutsideProbe {
+  return {
+    gh: ghAuthed,
+    webhook: () => !activeWebhookError(state, io.readWebhook()),
+    quota: async () => (await io.fetchQuota(cfg, Date.now())).state !== "unknown",
+    timer: timerActive,
+  };
+}
+
 /** The labels a pass picks launches from. */
 const LAUNCH_LABELS = ["agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
 
@@ -246,7 +260,7 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       commitState(pass.base, state);
       pass.base = structuredClone(state);
     };
-    const suIO = io.realSelfUpdateIO(persist);
+    const suIO = io.realSelfUpdateIO(persist, undefined, (labels) => failingOutsideChecks(labels, outsideProbe(cfg, state, io)));
     try {
       const su = await io.selfUpdateTick(cfg, state, suIO);
       if (su.action === "updated") {
