@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmdirSync, utimesSync } from "node
 import { tmpdir } from "node:os";
 import { PATHS } from "../../src/config";
 import { clearSelfUpdate } from "../../src/selfupdate";
-import { ensureDirs, loadState, saveState, withTickLock } from "../../src/store";
+import { ensureDirs, loadState, saveState, tryTickLock, withTickLock } from "../../src/store";
 
 if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
   console.error("self-update-clear: run only with AGENT_HOME set to a scratch folder");
@@ -77,6 +77,14 @@ const out: Record<string, unknown> = {};
     threw = true;
   }
   out.throws = { threw, lockGone: !existsSync(PATHS.tickLock) };
+}
+
+// 7. A fresh lock is never removed, and stale-lock recovery leaves no recovery lock behind.
+{
+  mkdirSync(PATHS.tickLock);
+  const taken = tryTickLock();
+  out.fresh = { taken, kept: existsSync(PATHS.tickLock), recoverLeft: existsSync(`${PATHS.tickLock}.recover`) };
+  rmdirSync(PATHS.tickLock);
 }
 
 console.log(JSON.stringify(out));

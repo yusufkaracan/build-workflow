@@ -303,6 +303,17 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
   };
 
   try {
+    if (su.updating && !su.target) {
+      // Kept while `selfUpdate` was off (unrecovered): the owner may have repaired the checkout by hand since, and a
+      // checkout they accepted at the update's commit looks the same as one the update left there. So no rollback now:
+      // hold until they've looked and run `agentctl self-update --clear`, as after a rollback that didn't complete.
+      const { from, to } = su.updating;
+      delete su.updating;
+      su.failed = { target: to, from, step: "interrupted", at: at(), detail: "the tick running the update stopped before it finished, and selfUpdate was off since", rollbackError: "not rolled back: it was interrupted while selfUpdate was off, so the checkout may have been changed by hand since" };
+      Object.assign(su, { target: to, since: su.failed.at });
+      io.log(`self-update to ${short(to)} was interrupted while selfUpdate was off; not rolled back; launches held until \`agentctl self-update --clear\``);
+      return { action: "hold", decision: failedDecision(su.failed) };
+    }
     if (su.updating) {
       const r = await recoverInterrupted(su, io, at);
       if (r) return r;
@@ -391,7 +402,9 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
     const msg = clean((e as Error).message, 200);
     io.log(`self-update check failed: ${msg}`);
     // Something unexpected (git broken, no origin): keep an existing hold rather than launch half-checked.
-    return su.target ? { action: "hold", decision: `holding launches to update to ${short(su.target)} (the last check failed: ${msg})` } : { action: "none", note: `self-update check failed: ${msg}` };
+    if (su.target) return { action: "hold", decision: `holding launches to update to ${short(su.target)} (the last check failed: ${msg})` };
+    if (su.updating) return { action: "hold", decision: `holding launches until the interrupted update to ${short(su.updating.to)} is recovered (the last check failed: ${msg})` };
+    return { action: "none", note: `self-update check failed: ${msg}` };
   }
 }
 
@@ -545,7 +558,13 @@ export function unrecoveredNote(su: SelfUpdateState, checkout = REPO_ROOT): stri
 
 /** While a recorded hold stands: the tick decision a dry run or `agentctl status` shows. Reads state only. */
 export function recordedHold(cfg: Pick<Config, "selfUpdate">, su: SelfUpdateState | undefined): string | null {
-  if (!cfg.selfUpdate || !su?.target) return null;
+  if (!cfg.selfUpdate) return null;
+  if (!su?.target) {
+    // A record kept while it was off (unrecovered): the next tick holds for it.
+    if (su?.failed?.rollbackError) return failedDecision(su.failed);
+    if (su?.updating) return `holding launches: self-update to ${short(su.updating.to)} was interrupted (held until you've checked the checkout and run \`agentctl self-update --clear\`)`;
+    return null;
+  }
   if (su.failed?.target === su.target && !pendingRetry(su.failed)) return failedDecision(su.failed);
   return `holding launches to update to ${short(su.target)} (since ${su.since?.slice(0, 16).replace("T", " ") ?? "?"} UTC)`;
 }
@@ -559,6 +578,10 @@ export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpda
     return { status: "ok", detail: "off (set \"selfUpdate\": true in ~/.agent-workflow/config.json to turn it on)" };
   }
   const when = utc;
+  if (su?.updating && !su.target)
+    return { status: "warn", detail: `an update to ${short(su.updating.to)} was interrupted (started ${when(su.updating.at)}) while selfUpdate was off; the next tick holds launches until you've checked the checkout and run \`agentctl self-update --clear\`` };
+  if (su?.failed?.rollbackError && !su.target)
+    return { status: "fail", detail: `${failedDecision(su.failed).replace(/^holding launches: /, "")}; ROLLBACK FAILED: ${su.failed.rollbackError}; launches held from the next tick` };
   if (su?.updating) return { status: "warn", detail: `updating to ${short(su.updating.to)} since ${when(su.updating.at)}; launches held` };
   if (su?.failed && su.target === su.failed.target && !pendingRetry(su.failed))
     return { status: "fail", detail: `${failedDecision(su.failed).replace(/^holding launches: /, "")}${su.failed.rollbackError ? `; ROLLBACK FAILED: ${su.failed.rollbackError}` : ""}; launches held since ${when(su.since)}` };
@@ -597,7 +620,14 @@ export function clearHold(su: SelfUpdateState | undefined, on = true): string {
     delete su.failed;
     return `released: ${short(t)} won't be retried; launches continue on the code the checkout holds now, and a newer commit on origin will be installed`;
   }
-  if (!su?.target) return "nothing to clear: no self-update is holding launches";
+  if (!su?.target) {
+    // A record kept while it was off (unrecovered), not yet turned into a hold by a tick since it's back on.
+    const left = unrecovered(su);
+    if (!left) return "nothing to clear: no self-update is holding launches";
+    delete su!.updating;
+    delete su!.failed;
+    return `removed the record of ${left.updating ? `the interrupted update to ${short(left.updating.to)}` : `the failed rollback of the update to ${short(left.failed!.target)}`}; the next tick checks the checkout as usual. Check that checkout before relying on it`;
+  }
   if (su.updating) return `an update to ${short(su.updating.to)} is running right now; try again after it finishes`;
   const t = su.target;
   const unresolved = su.failed?.rollbackError;

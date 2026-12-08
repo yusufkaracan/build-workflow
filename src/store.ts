@@ -279,22 +279,19 @@ export const TICK_LOCK_STALE_MS = 15 * 60_000;
  * release can't be undone by a tick that loaded the state before it.
  */
 export function tryTickLock(): boolean {
-  try {
-    mkdirSync(PATHS.tickLock);
-    return true;
-  } catch {
-    let age: number;
+  if (tryMkdir(PATHS.tickLock)) return true;
+  // The age check and the removal happen under the lock's recovery lock, so two processes that both found it stale
+  // can't both remove it: the second would remove the lock the first (or a tick) has just taken.
+  let removed = false;
+  underRecoverLock(PATHS.tickLock, () => {
     try {
-      age = Date.now() - statSync(PATHS.tickLock).mtimeMs;
-    } catch {
-      return false; // released between the two calls: the caller tries again later
-    }
-    if (age > TICK_LOCK_STALE_MS) {
-      rmdirSync(PATHS.tickLock);
-      return tryTickLock();
-    }
-    return false;
-  }
+      if (Date.now() - statSync(PATHS.tickLock).mtimeMs > TICK_LOCK_STALE_MS) {
+        rmdirSync(PATHS.tickLock);
+        removed = true;
+      }
+    } catch {} // gone already, or not removable: the caller tries again later
+  });
+  return removed && tryMkdir(PATHS.tickLock);
 }
 
 export function releaseTickLock() {

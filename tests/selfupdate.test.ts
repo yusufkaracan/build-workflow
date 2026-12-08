@@ -192,6 +192,46 @@ describe("self-update: when it does nothing", () => {
     expect(faults.map((x) => x.kind)).toEqual(["self-update"]);
   });
 
+  test("turned back on with a kept record: no rollback, launches held until --clear; status shows it before the next tick", async () => {
+    const at = "2026-12-03T09:00:00.000Z";
+    // An interrupted update kept while off: the owner may have fixed the checkout by hand at its commit.
+    const f = fake({ head: B, origin: B });
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: { updating: { from: A, to: B, at } } };
+    expect(describeSelfUpdate(ON, state.selfUpdate)).toMatchObject({ status: "warn", detail: expect.stringContaining("the next tick holds launches") });
+    expect(recordedHold(ON, state.selfUpdate)).toContain("was interrupted");
+    const r = await selfUpdateTick(ON, state, f.io);
+    expect(r).toMatchObject({ action: "hold", decision: expect.stringContaining("rollback to aaaaaaa didn't complete") });
+    expect(f.calls).toEqual([]);
+    expect(f.w.head).toBe(B);
+    expect(state.selfUpdate).toMatchObject({ target: B, failed: { target: B, from: A, step: "interrupted", rollbackError: expect.stringContaining("not rolled back") } });
+    expect(state.selfUpdate?.updating).toBeUndefined();
+    // It stays held, with no git, until the owner clears it; then the usual check runs.
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
+    expect(f.calls).toEqual([]);
+    expect(clearHold(state.selfUpdate)).toStartWith("released");
+    expect(await selfUpdateTick(ON, state, f.io)).toEqual({ action: "none", note: "live checkout is up to date" });
+
+    // A failed rollback kept while off: ✗ before the next tick, which holds again.
+    const broken = { target: B, from: A, step: "bun test", at, rollbackError: "HEAD is at bbbbbbb and wasn't reset" };
+    const g = fake({ head: B });
+    const kept: { selfUpdate?: SelfUpdateState } = { selfUpdate: { failed: broken } };
+    expect(describeSelfUpdate(ON, kept.selfUpdate).status).toBe("fail");
+    expect(recordedHold(ON, kept.selfUpdate)).toContain("rollback to aaaaaaa didn't complete");
+    expect(await selfUpdateTick(ON, kept, g.io)).toMatchObject({ action: "hold" });
+    expect(g.calls).toEqual([]);
+    expect(kept.selfUpdate).toMatchObject({ target: B, since: at });
+  });
+
+  test("turned back on, --clear before the next tick removes a kept record", () => {
+    const at = "2026-12-03T09:00:00.000Z";
+    const su: SelfUpdateState = { updating: { from: A, to: B, at }, checkedAt: at };
+    expect(clearHold(su)).toStartWith("removed the record of the interrupted update to bbbbbbb");
+    expect(su).toEqual({ checkedAt: at });
+    const failed: SelfUpdateState = { failed: { target: B, from: A, step: "bun test", at, rollbackError: "x" } };
+    expect(clearHold(failed)).toStartWith("removed the record of the failed rollback of the update to bbbbbbb");
+    expect(failed).toEqual({});
+  });
+
   test("--clear with selfUpdate off removes a kept record, and says so", () => {
     const at = "2026-12-03T09:00:00.000Z";
     const su: SelfUpdateState = { updating: { from: A, to: B, at } };
@@ -1337,6 +1377,9 @@ describe("self-update --clear and the tick lock", () => {
   test("selfUpdate off: a kept record is removed whole", () => {
     expect(out.off).toMatchObject({ ok: true, hasRecord: false });
     expect(out.off.message).toStartWith("removed the record of the interrupted update to bbbbbbb");
+  });
+  test("a fresh lock is never taken over", () => {
+    expect(out.fresh).toEqual({ taken: false, kept: true, recoverLeft: false });
   });
   test("the lock is let go when the work throws", () => {
     expect(out.throws).toEqual({ threw: true, lockGone: true });
