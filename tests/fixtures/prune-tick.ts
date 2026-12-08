@@ -32,10 +32,18 @@ job("20261001-0000-implement-a-1-runn", "running", 60, { finishedAt: undefined }
 const pass = { calls: 0 };
 // The T3 worktree prune is a stand-in too: it would otherwise scan this machine's real ~/.t3.
 const t3 = { calls: 0, order: [] as string[], deadlineInMs: [] as number[] };
+// So is the Claude keep-alive: it would otherwise read this machine's real ~/.claude and could start `claude`. It logs
+// into the prune's order list, so the test sees which ran first.
+const keep = { calls: 0, deadlineInMs: [] as number[] };
 const t3Prune = (tickDeadline: number) => {
   t3.calls++;
   t3.order.push(`prune after ${pass.calls} pass(es)`);
   t3.deadlineInMs.push(tickDeadline - Date.now());
+};
+const keepAlive = (tickDeadline: number) => {
+  keep.calls++;
+  t3.order.push(`keep-alive after ${pass.calls} pass(es)`);
+  keep.deadlineInMs.push(tickDeadline - Date.now());
 };
 const files = () => readdirSync(PATHS.jobs).sort();
 const logs = () => readdirSync(PATHS.logs).sort();
@@ -49,7 +57,7 @@ const attemptsBefore = failedAttempts(listJobs(), "o/a", 1);
 await tick({}, async () => {
   pass.calls++;
   return false;
-}, t3Prune);
+}, t3Prune, keepAlive);
 const paused = {
   files: files(),
   logs: logs(),
@@ -59,14 +67,16 @@ const paused = {
   attemptsAfter: failedAttempts(listJobs(), "o/a", 1),
   passCalls: pass.calls,
   t3: structuredClone(t3),
+  keep: structuredClone(keep),
 };
 
 // A dry run changes nothing.
 job("20261001-0000-implement-a-1-old3", "blocked", 50);
 writeFileSync(join(PATHS.logs, "pump.log"), "y".repeat(LOG_MAX_BYTES + 1));
 t3.calls = 0;
-await tick({ dryRun: true }, async () => false, t3Prune);
-const dryRun = { files: files(), logSize: statSync(join(PATHS.logs, "pump.log")).size, t3Calls: t3.calls };
+keep.calls = 0;
+await tick({ dryRun: true }, async () => false, t3Prune, keepAlive);
+const dryRun = { files: files(), logSize: statSync(join(PATHS.logs, "pump.log")).size, t3Calls: t3.calls, keepCalls: keep.calls };
 
 // Both steps fail: the jobs folder is read-only and pump.log.1 is a directory. Both are logged; the tick still runs its pass.
 rmSync(join(PATHS.logs, "pump.log.1"));
@@ -81,11 +91,13 @@ try {
     return false;
   }, () => {
     throw new Error("t3 scan exploded");
+  }, () => {
+    throw new Error("keep-alive exploded");
   });
 } catch (e) {
   threw = (e as Error).message;
 }
 chmodSync(PATHS.jobs, 0o700);
-const failing = { files: files(), passCalls: pass.calls, threw, log: pumpLog().split("\n").filter((l) => /prune|rotat/.test(l)), tickFailure: loadState().tickFailure ?? null };
+const failing = { files: files(), passCalls: pass.calls, threw, log: pumpLog().split("\n").filter((l) => /prune|rotat|keep-alive/.test(l)), tickFailure: loadState().tickFailure ?? null };
 
 console.log(JSON.stringify({ paused, dryRun, failing }));

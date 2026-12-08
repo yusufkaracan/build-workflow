@@ -58,6 +58,8 @@ describe("this machine's config", () => {
   test("can turn the pump's T3 worktree prune off; the repo's config.json leaves it on (unset)", () => {
     expect(readConfig(undefined, null, null).t3WorktreePrune).toBeUndefined();
     expect(readConfig(undefined, null, write({ t3WorktreePrune: false })).t3WorktreePrune).toBe(false);
+    expect(readConfig(undefined, null, null).claudeKeepAlive).toBeUndefined();
+    expect(readConfig(undefined, null, write({ claudeKeepAlive: false })).claudeKeepAlive).toBe(false);
   });
 
   test("overrides any config.json value, one level deep, under the owner's settings", () => {
@@ -84,6 +86,7 @@ describe("this machine's config", () => {
     expect(() => readConfig(undefined, null, write({ selfUpdate: 1 }))).toThrow(/"selfUpdate" must be true or false/);
     expect(() => readConfig(undefined, null, write({ t3WorktreePrune: "no" }))).toThrow(/"t3WorktreePrune" must be true or false/);
     expect(() => readConfig(undefined, null, write({ t3WorktreePrune: 0 }))).toThrow(/"t3WorktreePrune" must be true or false/);
+    expect(() => readConfig(undefined, null, write({ claudeKeepAlive: "off" }))).toThrow(/"claudeKeepAlive" must be true or false/);
   });
 });
 

@@ -89,6 +89,18 @@ describe("pipelineFaults", () => {
     const [f] = pipelineFaults({ ...healthy, quotaUnknownSince: minAgo(120), quotaDetail: "Claude quota reading is stale" });
     expect(f).toMatchObject({ kind: "quota-unknown", since: minAgo(120) });
     expect(f.detail).toStartWith("Unknown since 2026-12-03 07:00 UTC (Claude quota reading is stale)");
+    expect(f.action).toBe("Check that ai-quota-dashboard is running and its Claude reading is fresh");
+  });
+
+  test("quota-unknown: an expired Claude login is named in the detail, and the action says to run claude once (#112)", () => {
+    const quotaDetail = "Claude quota reading is stale: Login token expired. Run `claude` once and it will refresh.";
+    const [f] = pipelineFaults({ ...healthy, quotaUnknownSince: minAgo(120), quotaDetail });
+    expect(f.detail).toContain(`(${quotaDetail})`);
+    expect(f.action).toStartWith("Run `claude` once on this machine to refresh its login");
+    expect(f.action).toContain("claudeKeepAlive");
+    // Another error on the account keeps the dashboard action.
+    const [g] = pipelineFaults({ ...healthy, quotaUnknownSince: minAgo(120), quotaDetail: "Claude quota reading is stale: Rate-limited by the usage endpoint; will retry shortly." });
+    expect(g.action).toBe("Check that ai-quota-dashboard is running and its Claude reading is fresh");
   });
 
   test("repeated-stalls: 2 or more stalled jobs in the window, with ids, repos and reasons", () => {

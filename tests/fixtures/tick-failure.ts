@@ -68,7 +68,7 @@ async function step(pass: TickPass, opts: { dryRun?: boolean } = {}) {
   let threw: string | null = null;
   try {
     // No T3 worktree prune: the real one would scan this machine's ~/.t3.
-    await tick(opts, pass, () => {});
+    await tick(opts, pass, () => {}, () => {});
   } catch (e) {
     threw = e instanceof Error ? e.message : String(e);
   }

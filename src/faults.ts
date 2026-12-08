@@ -102,6 +102,9 @@ export function shellPath(path: string, home = homedir()): string {
 const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
 const ago = (ms: number) => (ms >= 120 * MIN ? `${Math.floor(ms / (60 * MIN))}h` : `${Math.floor(ms / MIN)} min`);
 /** Keep URLs (the quota feed's, a webhook's) out of what the digest and the dashboard show. */
+/** Whether an unknown quota reading's detail says the dashboard's Claude login expired (src/quota.ts assessQuota). */
+export const claudeLoginExpired = (detail: string | undefined) => !!detail && /^Claude .*: Login token expired/.test(detail);
+
 const clean = (s: string, max = 200) => s.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim().slice(0, max);
 
 export function pipelineFaults(inp: FaultInput): PipelineFault[] {
@@ -145,7 +148,9 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       kind: "quota-unknown",
       title: "The quota feed has been unknown for over an hour",
       detail: `Unknown since ${utc(inp.quotaUnknownSince!)}${inp.quotaDetail ? ` (${clean(inp.quotaDetail)})` : ""}; meanwhile the pump runs at most one worker and plans no new improvements`,
-      action: "Check that ai-quota-dashboard is running and its Claude reading is fresh",
+      action: claudeLoginExpired(inp.quotaDetail)
+        ? "Run `claude` once on this machine to refresh its login; while idle, the pump's Claude keep-alive does this on its own unless `claudeKeepAlive` is false (see pump.log)"
+        : "Check that ai-quota-dashboard is running and its Claude reading is fresh",
       since: inp.quotaUnknownSince!,
     });
   }

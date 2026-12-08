@@ -83,6 +83,11 @@ export type Config = {
    * sets it to false.
    */
   t3WorktreePrune?: boolean;
+  /**
+   * The pump's Claude keep-alive (src/keepalive.ts): while idle, one tiny Claude Code call when Claude's login is about
+   * to expire, so the quota dashboard's reading stays fresh. On unless this machine's config sets it to false.
+   */
+  claudeKeepAlive?: boolean;
   maxWorkers: number;
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
@@ -147,7 +152,7 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
     const bad = raw.contributorRepos.find((s) => !/^[\w.-]+\/[\w.-]+$/.test(s));
     if (bad !== undefined) throw new Error(`${path}: "contributorRepos" takes owner/repo slugs, not ${JSON.stringify(bad)}`);
   }
-  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
+  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune", "claudeKeepAlive"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
   return raw;
 }
 

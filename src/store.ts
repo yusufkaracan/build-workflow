@@ -5,6 +5,7 @@ import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
 import type { LiveCheckoutState } from "./livecheckout";
 import type { SelfUpdateState } from "./selfupdate";
+import type { KeepAliveState } from "./keepalive";
 import type { T3PruneState } from "./t3prune";
 
 export type JobMode = "task" | "plan" | "implement";
@@ -87,6 +88,8 @@ export type State = {
   tickFailure?: TickFailure;
   /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */
   t3Prune?: T3PruneState;
+  /** The pump's Claude keep-alive (src/keepalive.ts): its last try, and what came of it. */
+  claudeKeepAlive?: KeepAliveState;
   /** How the workers' Codex reviews (`agentctl review`, src/helpers.ts) have gone: the last success, and the current run of
    *  failures (src/faults.ts trackCodexReview). Written by workers, never by the pump. */
   codexReview?: CodexReviewState;

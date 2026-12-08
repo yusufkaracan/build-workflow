@@ -5,6 +5,7 @@ import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpe
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
+import { claudeKeepAliveTick } from "./keepalive";
 import { housekeep } from "./prune";
 import { T3_PRUNE_TICK_DEADLINE_MS, t3PruneTick } from "./t3prune";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
@@ -76,7 +77,15 @@ export type TickPass = (dryRun: boolean) => Promise<boolean>;
 /** The tick's throttled T3 worktree prune (src/t3prune.ts), given the time by which it must be done. Tests swap it out. */
 export type T3Prune = (tickDeadline: number) => unknown;
 
-export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tickOnce, t3Prune: T3Prune = (d) => t3PruneTick(undefined, d)) {
+/** The tick's Claude keep-alive (src/keepalive.ts), given the time by which it must be done. Tests swap it out. */
+export type KeepAlive = (tickDeadline: number) => unknown;
+
+export async function tick(
+  opts: { dryRun?: boolean } = {},
+  pass: TickPass = tickOnce,
+  t3Prune: T3Prune = (d) => t3PruneTick(undefined, d),
+  keepAlive: KeepAlive = (d) => claudeKeepAliveTick(undefined, d),
+) {
   ensureDirs();
   if (!acquireLock()) return log("tick: another tick is running; skipping");
   const tickStarted = Date.now();
@@ -103,6 +112,15 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
       throw e;
     }
   } finally {
+    // Claude's login, when it's about to expire and nothing runs (#112): under the lock and after the passes, so it
+    // never delays a launch, and before the prune, which fits itself into what is left of the tick. At most a minute,
+    // and at most hourly. claudeKeepAliveTick never throws; the guard keeps any stand-in honest.
+    if (!opts.dryRun)
+      try {
+        keepAlive(tickStarted + T3_PRUNE_TICK_DEADLINE_MS);
+      } catch (e) {
+        log(`claude keep-alive failed: ${tickErrorText(e)}`);
+      }
     // The dead T3 worktrees, at most every 6 hours, under the lock and after the passes (also when one threw), so a
     // self-update's time comes first and the prune gets what is left of the tick. t3PruneTick never throws; the
     // guard keeps any stand-in honest.

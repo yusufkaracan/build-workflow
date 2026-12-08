@@ -143,7 +143,7 @@ describe("the pump tick", () => {
   });
 
   test("runs the T3 worktree prune once, after the pass, even while paused, with the tick's 12-minute deadline", () => {
-    expect(out.paused.t3).toMatchObject({ calls: 1, order: ["prune after 1 pass(es)"] });
+    expect(out.paused.t3).toMatchObject({ calls: 1, order: ["keep-alive after 1 pass(es)", "prune after 1 pass(es)"] });
     expect(out.paused.t3.deadlineInMs[0]).toBeGreaterThan(11 * 60_000);
     expect(out.paused.t3.deadlineInMs[0]).toBeLessThanOrEqual(12 * 60_000);
   });
@@ -155,6 +155,21 @@ describe("the pump tick", () => {
 
   test("a dry run never runs the T3 worktree prune", () => {
     expect(out.dryRun.t3Calls).toBe(0);
+  });
+
+  test("calls the Claude keep-alive once, after the pass and before the prune, with the tick's 12-minute deadline; never on a dry run (#112)", () => {
+    // Whether it does anything while paused is its own call (tests/keepalive.test.ts): it stands down.
+    expect(out.paused.keep.calls).toBe(1);
+    expect(out.paused.keep.deadlineInMs[0]).toBeGreaterThan(11 * 60_000);
+    expect(out.paused.keep.deadlineInMs[0]).toBeLessThanOrEqual(12 * 60_000);
+    expect(out.dryRun.keepCalls).toBe(0);
+  });
+
+  test("a keep-alive that throws is logged, and the prune and the tick go on (#112)", () => {
+    expect(out.failing.log.some((l: string) => l.endsWith("claude keep-alive failed: keep-alive exploded"))).toBe(true);
+    expect(out.failing.log.some((l: string) => l.endsWith("t3-prune failed: t3 scan exploded"))).toBe(true);
+    expect(out.failing.threw).toBeNull();
+    expect(out.failing.tickFailure).toBeNull();
   });
 
   test("failures in either step are logged and don't stop the tick", () => {

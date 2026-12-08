@@ -10,6 +10,10 @@ import { join } from "node:path";
 
 const home = mkdtempSync(join(tmpdir(), "bw-test-"));
 process.env.AGENT_HOME = home;
+// The pump's Claude keep-alive reads Claude Code's login from $CLAUDE_CONFIG_DIR (src/keepalive.ts). Pointed at an empty
+// scratch folder, a test that reached the real keep-alive finds no login and does nothing, rather than reading this
+// machine's ~/.claude or starting `claude`. Tests inject their own credentials path and command runner.
+process.env.CLAUDE_CONFIG_DIR = join(home, "claude-config");
 // A hook in a preload is global: this runs once, after every test file. (process.on("exit") doesn't fire under bun test.)
 afterAll(() => {
   try {

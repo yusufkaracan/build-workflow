@@ -19,6 +19,8 @@ if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
 ensureDirs();
 /** The real T3 worktree prune would scan this machine's ~/.t3; ticks here run without it. */
 const NO_T3_PRUNE = () => {};
+// The Claude keep-alive is a stand-in too: it would otherwise read this machine's real ~/.claude and could start `claude`.
+const NO_KEEPALIVE = () => {};
 const URL_A = "https://hooks.example.test/secret-token-a";
 const URL_B = "https://hooks.example.test/secret-token-b";
 const cfg = readConfig(undefined, null, null);
@@ -157,14 +159,14 @@ const out: Record<string, unknown> = {};
     writeFileSync(PATHS.kick, new Date().toISOString());
     const r = await launchAll(cfg, state, [impl("o/a", 40)], quota, URL_B, repos, t.fake);
     return r.held >= 0;
-  }, NO_T3_PRUNE);
+  }, NO_T3_PRUNE, NO_KEEPALIVE);
   // The same kick after a pass without a webhook failure still refills the slot with another pass (up to 3).
   let okPasses = 0;
   await tick({}, async () => {
     okPasses++;
     writeFileSync(PATHS.kick, new Date().toISOString());
     return false;
-  }, NO_T3_PRUNE);
+  }, NO_T3_PRUNE, NO_KEEPALIVE);
   out.kickAfterRefusal = { passes, posts: t.posts, okPasses, lockLeft: existsSync(PATHS.tickLock) };
 }
 // 12. A task follow-up (the issue still has agent:review) adds agent:working and removes agent:review in one edit; a

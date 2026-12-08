@@ -21,6 +21,15 @@ export function runOk(cmd: string[], opts: { cwd?: string; input?: string; timeo
   return r.stdout;
 }
 
+/**
+ * Keep URLs and long output out of state.json, the digest and the dashboard: URLs become <url>, whitespace runs one
+ * space, and past `max` chars only the end is kept (where a command's error usually is).
+ */
+export const clean = (s: string, max = 300) => {
+  const t = s.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim();
+  return t.length > max ? `…${t.slice(-max)}` : t;
+};
+
 export function log(msg: string) {
   const line = `${new Date().toISOString()} ${msg}`;
   console.error(line);

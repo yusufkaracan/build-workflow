@@ -1,5 +1,6 @@
 import { proxyRoute } from "./cliproxy";
 import type { Config } from "./config";
+import { clean } from "./sh";
 
 export type QuotaState = "ample" | "normal" | "tight" | "exhausted" | "unknown";
 
@@ -22,7 +23,12 @@ export type Projection = {
 };
 
 type Window = { id: string; usedPct: number | null; resetsAt: number; windowSec: number | null };
-type Account = { provider: string; windows: Window[]; limitReached?: boolean; fetchedAt?: number };
+/** `error`: why the dashboard's last fetch for the account failed, e.g. "Login token expired. Run `claude` once and it will refresh."
+ *  It then serves the last good reading (stale), so `fetchedAt` is that reading's. */
+type Account = { provider: string; windows: Window[]; limitReached?: boolean; fetchedAt?: number; error?: unknown };
+
+/** How much of the dashboard's error on the Claude account an unknown reading's detail keeps. */
+export const CLAUDE_ERROR_MAX = 160;
 
 const HOUR = 3_600_000;
 
@@ -75,12 +81,16 @@ export function assessQuota(data: any, nowMs: number, cfg: Config, codexPool = f
 
   const unknown = (why: string): QuotaView => ({ state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview, geminiSkip, detail: why });
   if (!claude) return unknown("no Claude account in quota data");
-  if (claude.fetchedAt && nowMs - claude.fetchedAt > q.maxStaleMinutes * 60_000) return unknown("Claude quota reading is stale");
+  // The dashboard's own reason its Claude fetch failed (an expired login, say), so the quota-unknown fault, doctor,
+  // status, the digest and overview say what to do rather than only "stale". URLs out, and capped.
+  const claudeError = typeof claude.error === "string" ? clean(claude.error, CLAUDE_ERROR_MAX) : "";
+  const unknownClaude = (why: string) => unknown(claudeError ? `${why}: ${claudeError}` : why);
+  if (claude.fetchedAt && nowMs - claude.fetchedAt > q.maxStaleMinutes * 60_000) return unknownClaude("Claude quota reading is stale");
 
   const windows = Array.isArray(claude.windows) ? claude.windows : [];
   const week = windows.find((w) => w.id === "seven_day");
   if (!week || typeof week.usedPct !== "number" || !week.resetsAt || !week.windowSec)
-    return unknown("Claude weekly quota window missing");
+    return unknownClaude("Claude weekly quota window missing");
   // Any 5-hour window with a reading: the plan-wide five_hour, or a model-scoped one such as session_fable.
   const fiveUsed = windows
     .filter((w) => (w.id === "five_hour" || w.windowSec === 5 * 3600) && typeof w.usedPct === "number")

@@ -4,7 +4,7 @@ import { readConfig, REPO_ROOT } from "../src/config";
 import type { IssueRef } from "../src/github";
 import { reviewCommand } from "../src/helpers";
 import { render } from "../src/jobs";
-import { assessQuota, projectWeek } from "../src/quota";
+import { assessQuota, CLAUDE_ERROR_MAX, projectWeek } from "../src/quota";
 import { isLiveCheckout, isSelfRepo, parseSlug, selfOutOfScope, selfSlugs } from "../src/repos";
 import { selectLaunches, type SelectInput } from "../src/select";
 import { JOB_ID_RE, newJobId, slugify, type Job, type RepoInfo } from "../src/store";
@@ -121,6 +121,32 @@ describe("assessQuota", () => {
     const d = quotaData(5, 30, 80);
     d.accounts[0].fetchedAt = NOW - 5 * H;
     expect(assessQuota(d, NOW, cfg).state).toBe("unknown");
+    expect(assessQuota(d, NOW, cfg).detail).toBe("Claude quota reading is stale");
+  });
+  test("an unknown reading names the dashboard's error on the Claude account, cleaned (#112)", () => {
+    // The dashboard serves the last good reading, marked stale, with why its fetch failed.
+    const d = quotaData(5, 30, 80);
+    Object.assign(d.accounts[0], { fetchedAt: NOW - 5 * H, stale: true, error: "Login token expired. Run `claude` once and it will refresh." });
+    const v = assessQuota(d, NOW, cfg);
+    expect(v.state).toBe("unknown");
+    expect(v.detail).toBe("Claude quota reading is stale: Login token expired. Run `claude` once and it will refresh.");
+    // No last good reading at all: the windows are missing, and the error still says why.
+    const none = { accounts: [{ provider: "claude", fetchedAt: NOW, error: "Login token expired. Run `claude` once and it will refresh." }] };
+    expect(assessQuota(none, NOW, cfg).detail).toBe("Claude weekly quota window missing: Login token expired. Run `claude` once and it will refresh.");
+    // URLs out, whitespace folded, capped; a non-string error is left out.
+    Object.assign(d.accounts[0], { error: `Usage request failed (fetch https://api.example.com/x?token=abc failed\n${"x".repeat(400)}).` });
+    const long = assessQuota(d, NOW, cfg).detail;
+    expect(long).toStartWith("Claude quota reading is stale: …");
+    expect(long).not.toContain("https://");
+    expect(long).not.toContain("token=abc");
+    expect(long.length).toBeLessThanOrEqual("Claude quota reading is stale: ".length + 1 + CLAUDE_ERROR_MAX);
+    Object.assign(d.accounts[0], { error: { status: 401 } });
+    expect(assessQuota(d, NOW, cfg).detail).toBe("Claude quota reading is stale");
+  });
+  test("a fresh reading with an old error on the account is assessed as usual", () => {
+    const d = quotaData(5, 30, 80);
+    Object.assign(d.accounts[0], { error: "Rate-limited by the usage endpoint; will retry shortly." });
+    expect(assessQuota(d, NOW, cfg).state).not.toBe("unknown");
   });
 });
 

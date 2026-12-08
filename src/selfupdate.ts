@@ -4,7 +4,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { PATHS, REPO_ROOT, type Config } from "./config";
 import { OUTSIDE_CHECKS } from "./outsidechecks";
-import { killTree, log, memAvailableMb, type Result } from "./sh";
+import { clean, killTree, log, memAvailableMb, type Result } from "./sh";
 import { ACTIVE, listJobs } from "./store";
 
 export type SelfUpdateSkip = "dirty" | "diverged" | "branch";
@@ -102,11 +102,6 @@ export function steps(bun: string): { name: string; cmd: string[]; capMs: number
   ];
 }
 
-/** Keep URLs and long output out of state.json, the digest and the dashboard. */
-const clean = (s: string, max = 300) => {
-  const t = s.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim();
-  return t.length > max ? `…${t.slice(-max)}` : t;
-};
 /** What a failed command said: its ✗ lines if it printed any (doctor), otherwise the end of its output. */
 const failure = (r: Result) => {
   const out = `${r.stdout}\n${r.stderr}`;
