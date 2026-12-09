@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bucketByLabel, labelSearchCommand, searchOpenIssuesByLabels, type IssueRef } from "../src/github";
+import { bucketByLabel, commentChecked, editLabels, ensureLabels, LABELS, labelSearchCommand, searchOpenIssuesByLabels, type IssueRef } from "../src/github";
+import type { Result } from "../src/sh";
 
 const FIVE = ["agent:decision", "agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
 /** One search result row as `gh search issues --json` prints it. */
@@ -104,5 +105,77 @@ describe("searchOpenIssuesByLabels", () => {
       throw new Error("HTTP 403: You have exceeded a secondary rate limit");
     };
     expect(() => searchOpenIssuesByLabels("o", FIVE, false, fail)).toThrow("secondary rate limit");
+  });
+});
+
+/** A fake `gh` that answers each call with the next result, and records the calls. */
+function fakeGh(...answers: Partial<Result>[]) {
+  const calls: string[][] = [];
+  const exec = (cmd: string[]): Result => (calls.push(cmd), { code: 0, stdout: "", stderr: "", ...answers.shift() });
+  return { calls, exec };
+}
+// What gh 2.105 prints for a secondary rate limit, an expired token, and a label the repo doesn't have.
+const RATE_LIMIT = { code: 1, stderr: "HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again." };
+const BAD_TOKEN = { code: 1, stderr: "HTTP 401: Bad credentials (https://api.github.com/graphql)\nTry authenticating with:  gh auth login" };
+const notFound = (label: string) => ({ code: 1, stderr: `failed to update https://github.com/o/r/issues/5: '${label}' not found\nfailed to update 1 issue\n` });
+
+describe("editLabels", () => {
+  test("a remove-only edit that fails for any reason but a missing label throws, instead of passing for done", () => {
+    for (const fail of [RATE_LIMIT, BAD_TOKEN, { code: 1, stderr: "error connecting to api.github.com" }]) {
+      const gh = fakeGh(fail);
+      expect(() => editLabels("o/r", 5, [], ["agent:working"], gh.exec)).toThrow(`label edit on o/r#5 failed: ${fail.stderr.split("\n")[0]}`);
+      expect(gh.calls).toHaveLength(1);
+    }
+  });
+
+  test("a remove-only edit of a label the repo doesn't have returns normally; gh succeeds when only the issue lacks it", () => {
+    const gh = fakeGh(notFound("agent:working"));
+    editLabels("o/r", 5, [], ["agent:working"], gh.exec);
+    expect(gh.calls).toEqual([["gh", "issue", "edit", "5", "--repo", "o/r", "--remove-label", "agent:working"]]);
+    editLabels("o/r", 5, [], ["agent:working"], fakeGh({ code: 0 }).exec);
+  });
+
+  test("one missing label among several doesn't keep the others on the issue: the edit is retried without it", () => {
+    const gh = fakeGh(notFound("agent:ready"));
+    editLabels("o/r", 5, [], ["agent:working", "agent:ready"], gh.exec);
+    expect(gh.calls.map((c) => c.slice(6))).toEqual([["--remove-label", "agent:working", "--remove-label", "agent:ready"], ["--remove-label", "agent:working"]]);
+    // The retry's own failure still throws.
+    const failing = fakeGh(notFound("agent:ready"), RATE_LIMIT);
+    expect(() => editLabels("o/r", 5, [], ["agent:working", "agent:ready"], failing.exec)).toThrow("secondary rate limit");
+  });
+
+  test("an edit that adds a label throws on any failure, a missing label included, as before", () => {
+    expect(() => editLabels("o/r", 5, ["agent:working"], [], fakeGh(notFound("agent:working")).exec)).toThrow("'agent:working' not found");
+    expect(() => editLabels("o/r", 5, ["agent:needs-human"], ["agent:working"], fakeGh(notFound("agent:working")).exec)).toThrow("not found");
+    expect(() => editLabels("o/r", 5, ["agent:working"], [], fakeGh(RATE_LIMIT).exec)).toThrow("secondary rate limit");
+  });
+
+  test("a missing label that isn't one of the edit's own doesn't count as absent", () => {
+    expect(() => editLabels("o/r", 5, [], ["agent:working"], fakeGh(notFound("agent:other")).exec)).toThrow("'agent:other' not found");
+  });
+});
+
+describe("ensureLabels", () => {
+  test("creates (or, with --force, updates) every label and reports success as null", () => {
+    const gh = fakeGh();
+    expect(ensureLabels("o/r", gh.exec)).toBeNull();
+    expect(gh.calls.map((c) => c[3])).toEqual(Object.keys(LABELS));
+    for (const c of gh.calls) expect(c).toContain("--force");
+  });
+
+  test("reports the first failure, and stops there: what failed one call fails the rest", () => {
+    const gh = fakeGh({}, { code: 1, stderr: RATE_LIMIT.stderr + "\nmore detail" });
+    expect(ensureLabels("o/r", gh.exec)).toBe(`${Object.keys(LABELS)[1]}: ${RATE_LIMIT.stderr}`);
+    expect(gh.calls).toHaveLength(2);
+    expect(ensureLabels("o/r", fakeGh({ code: 1 }).exec)).toBe(`${Object.keys(LABELS)[0]}: gh exited 1`);
+  });
+});
+
+describe("commentChecked", () => {
+  test("posts the body on stdin, and throws when gh fails", () => {
+    const sent: { cmd: string[]; input: string }[] = [];
+    commentChecked("o/r", 5, "🤖 hi", (cmd, opts) => (sent.push({ cmd, input: opts.input }), { code: 0, stdout: "", stderr: "" }));
+    expect(sent).toEqual([{ cmd: ["gh", "issue", "comment", "5", "--repo", "o/r", "--body-file", "-"], input: "🤖 hi" }]);
+    expect(() => commentChecked("o/r", 5, "x", () => ({ code: 1, stdout: "", stderr: "HTTP 403: Resource not accessible\nmore" }))).toThrow("comment on o/r#5 failed: HTTP 403: Resource not accessible");
   });
 });

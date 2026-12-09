@@ -54,6 +54,21 @@ describe("CLI commands that change state.json", () => {
     expect(s.repos["o/r1"]).toEqual({ lastPlanIssue: calls, labelsVersion: LABELS_VERSION });
     expect(s.repos["o/other"]).toEqual({ cooldownUntil: "kept" });
   });
+  test("labels with a failing gh says which repo failed, exits non-zero and records no labelsVersion", () => {
+    const home = scratch("cli-labels");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ grindDir: scratch("cli-labels-repos"), owners: ["o"] }));
+    writeFileSync(join(home, "state.json"), JSON.stringify({ repos: { "o/r": { lastPlanIssue: 3 } }, plansByDay: {} }));
+    const bin = scratch("cli-labels-bin");
+    writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash\necho "HTTP 403: You have exceeded a secondary rate limit." >&2\nexit 1\n`);
+    chmodSync(join(bin, "gh"), 0o755);
+    const p = Bun.spawnSync([process.execPath, join(REPO_ROOT, "agentctl.ts"), "labels", "o/r"], {
+      env: { ...process.env, AGENT_HOME: home, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(p.exitCode).toBe(1);
+    expect(p.stderr.toString()).toContain(`labels failed: o/r: ${Object.keys(LABELS)[0]}: HTTP 403: You have exceeded a secondary rate limit.`);
+    expect(p.stdout.toString()).not.toContain("labels ok");
+    expect(JSON.parse(readFileSync(join(home, "state.json"), "utf8")).repos["o/r"]).toEqual({ lastPlanIssue: 3 });
+  });
   test("agentctl.ts saves state only through the locked helpers", () => {
     const lines = readFileSync(join(REPO_ROOT, "agentctl.ts"), "utf8").split("\n").filter((l) => l.includes("saveState("));
     expect(lines).toEqual([]);

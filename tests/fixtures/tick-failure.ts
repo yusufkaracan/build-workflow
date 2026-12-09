@@ -48,6 +48,8 @@ const io: TickIO = {
   pendingCounts: () => ({}),
   urgentPending: () => new Set<string>(),
   launchAll: async () => ({ launched: 0, held: -1 }),
+  editLabels: () => {},
+  comment: () => {},
 };
 const rateLimited: TickPass = (dryRun) => tickOnce(dryRun, io);
 const fine: TickPass = async () => false;

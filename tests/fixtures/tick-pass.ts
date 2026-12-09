@@ -53,6 +53,8 @@ type Scenario = {
   state?: State;
   paused?: boolean;
   jobs?: Job[];
+  /** Job record files written as they are, e.g. one that isn't valid JSON. */
+  rawJobFiles?: Record<string, string>;
   issues?: Record<string, IssueRef[]>;
   dryRun?: boolean;
 };
@@ -64,6 +66,7 @@ async function run(s: Scenario) {
   if (s.state) writeFileSync(PATHS.state, JSON.stringify(s.state));
   if (s.paused) writeFileSync(PATHS.paused, "now");
   for (const j of s.jobs ?? []) saveJob(j);
+  for (const [f, text] of Object.entries(s.rawJobFiles ?? {})) writeFileSync(join(PATHS.jobs, f), text);
   const stateBefore = existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null;
   const logBefore = logLines().length;
   const cfg = { ...baseCfg(), ...s.cfg };
@@ -73,6 +76,8 @@ async function run(s: Scenario) {
   const issueViews: string[] = [];
   const searches: { owner: string; labels: string[] }[] = [];
   const answersFrom: (IssueRef[] | null)[] = [];
+  const labelEdits: string[] = [];
+  const comments: string[] = [];
   const rec = <F extends (...a: any[]) => any>(name: string, f: F): F => ((...a: any[]) => (calls.push(name), f(...a))) as F;
   const defaults: TickIO = {
     loadConfig: () => cfg,
@@ -96,6 +101,8 @@ async function run(s: Scenario) {
     pendingCounts: () => ({}),
     urgentPending: () => new Set<string>(),
     launchAll: async (_cfg, _state, launches) => ({ launched: launches.length, held: -1 }),
+    editLabels: () => {},
+    comment: () => {},
   };
   const merged = { ...defaults, ...s.io };
   const io = Object.fromEntries(Object.entries(merged).map(([k, f]) => [k, rec(k, f as (...a: any[]) => any)])) as TickIO;
@@ -108,6 +115,10 @@ async function run(s: Scenario) {
   io.issueView = (r, n) => (issueViews.push(`${r}#${n}`), issueView(r, n));
   const syncLocal = io.syncLocalCheckout;
   io.syncLocalCheckout = (r, c, checkOnly) => (syncCalls.push({ repo: r.slug, checkOnly: !!checkOnly }), syncLocal(r, c, checkOnly));
+  const editLabels = io.editLabels;
+  io.editLabels = (r, n, add, remove = []) => (labelEdits.push(`${r}#${n} +${add.join(",")} -${remove.join(",")}`), editLabels(r, n, add, remove));
+  const comment = io.comment;
+  io.comment = (r, n, body) => (comments.push(`${r}#${n} ${body}`), comment(r, n, body));
   const launchAll = io.launchAll;
   io.launchAll = (c, st, launches, q, w, rs) => (launchCalls.push(launches), launchAll(c, st, launches, q, w, rs));
 
@@ -139,6 +150,8 @@ async function run(s: Scenario) {
     issueViews,
     searches,
     answersFrom,
+    labelEdits,
+    comments,
   };
 }
 
@@ -337,7 +350,7 @@ const launchIO: LaunchIO = {
   fetch: async () => new Response("{}", { status: 200 }),
   editLabels: () => {},
   ensureLabels: () => {
-    if (++ensured < 2) return;
+    if (++ensured < 2) return null;
     updateState((s) => {
       repoState(s, "o/b").lastPlanIssue = 42;
       repoState(s, "o/a").lastPlanIssue = 43;
@@ -471,6 +484,81 @@ out.roadmapRateLimited = { ...(await run({
       }),
   },
 })), roadmapEdits };
+
+// Self-heal of agent:working (#110). o/a#1 still carries it two days after its job failed with attempts left (the finish
+// couldn't remove it), so selection skipped it for good. o/b#2's job is running, o/a#3's ended 5 minutes ago (its finish
+// may still be cleaning up), o/c#4's is still launched, and o/x is a repo the pump doesn't work in: those keep theirs.
+// The edit is the one the lost cleanup meant: o/a#6 stalled on its last allowed attempt (maxAttempts 2), so it gets
+// agent:needs-human and a note; o/d#7 is a task that finished done with its old agent:ready (no agent:review), which
+// comes off too; o/d#8 is a handed-off task (agent:review) the owner re-approved, so its agent:ready stays.
+const endedJob = (id: string, repoSlug: string, n: number, status: Job["status"], minsAgo: number): Job => ({
+  ...runningJob(id, repoSlug), issue: n, status, createdAt: new Date(NOW - (minsAgo + 30) * 60_000).toISOString(), finishedAt: new Date(NOW - minsAgo * 60_000).toISOString(),
+});
+const working = (r: string, n: number, label = "agent:improvement") => issue(r, n, [label, "agent:working"], `2026-11-0${n}T00:00:00Z`);
+const healJobs = () => [
+  endedJob("20261206-0000-implement-a-1-fail", "o/a", 1, "failed", 2 * 24 * 60),
+  { ...runningJob("20261208-0000-implement-b-2-busy", "o/b"), issue: 2 },
+  endedJob("20261208-0000-implement-a-3-done", "o/a", 3, "done", 5),
+  { ...runningJob("20261208-0000-implement-c-4-lnch", "o/c"), issue: 4, status: "launched" as const },
+  endedJob("20261207-0000-implement-a-6-try1", "o/a", 6, "failed", 3 * 60),
+  endedJob("20261207-0100-implement-a-6-try2", "o/a", 6, "stalled", 60),
+  { ...endedJob("20261207-0200-task-d-7-done", "o/d", 7, "done", 60), mode: "task" as const },
+  { ...endedJob("20261207-0300-task-d-8-done", "o/d", 8, "done", 60), mode: "task" as const },
+];
+const healIssues = () => ({
+  "agent:improvement": [working("o/a", 1), working("o/b", 2), working("o/a", 3), working("o/c", 4), working("o/x", 5), working("o/a", 6)],
+  "agent:ready": [working("o/d", 7, "agent:ready"), issue("o/d", 8, ["agent:ready", "agent:review", "agent:working"], "2026-11-08T00:00:00Z")],
+  // The same issue in two buckets is cleared once.
+  "agent:stacked": [working("o/a", 1, "agent:stacked")],
+});
+const healIO: Partial<TickIO> = {
+  allRepos: () => [...REPOS, repo("o/c", "2026-11-30T00:00:00Z"), repo("o/d", "2026-11-29T00:00:00Z")],
+  fetchQuota: async () => quota({ maxWorkers: 5 }),
+  // The fresh read the heal makes before it removes a finished task's old agent:ready.
+  issueView: (r, n) => (r === "o/d" && n === 7 ? { state: "OPEN", labels: ["agent:ready", "agent:working"], title: "i7", url: "" } : null),
+};
+const healCfg = { maxWorkers: 5, maxAttempts: 2 };
+out.heal = await run({ cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });
+// The removal fails (gh rate-limited): logged, the pass goes on, and the issue stays skipped until a later tick clears it.
+out.healFails = await run({
+  cfg: healCfg,
+  jobs: healJobs(),
+  issues: healIssues(),
+  io: { ...healIO, editLabels: () => { throw new Error("label edit on o/a#1 failed: HTTP 403: You have exceeded a secondary rate limit"); } },
+});
+// The next tick: GitHub's search no longer shows the label, so selection picks the issue up again.
+out.healNextTick = await run({ cfg: healCfg, jobs: healJobs(), io: healIO, issues: { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z")] } });
+// Every slot busy: still cleared, before the pass ends.
+out.healBusy = await run({ ...busy, cfg: { ...healCfg, maxWorkers: 1 }, io: { ...healIO, ...lowMem.io }, jobs: [...busy.jobs, ...healJobs()], issues: healIssues() });
+// Since the search, the owner put o/d#7 back to agent:ready with agent:review (a follow-up request): its agent:ready stays,
+// and selection sees the fresh labels.
+out.healTaskRaced = await run({
+  cfg: healCfg, jobs: healJobs(), issues: healIssues(),
+  io: { ...healIO, issueView: (r, n) => (r === "o/d" && n === 7 ? { state: "OPEN", labels: ["agent:ready", "agent:review", "agent:working"], title: "i7", url: "" } : null) },
+});
+// Since the search, the owner removed o/d#7's agent:ready (and the stale agent:working is still on): only agent:working
+// comes off, and the pass doesn't launch the task from the search's agent:ready results.
+out.healTaskRevoked = await run({
+  cfg: healCfg, jobs: healJobs(), issues: healIssues(),
+  io: { ...healIO, issueView: (r, n) => (r === "o/d" && n === 7 ? { state: "OPEN", labels: ["agent:working"], title: "i7", url: "" } : null) },
+});
+// o/d#7 can't be read: it's left as it is until a later tick. The stop note on o/a#6 fails to post: logged.
+out.healTaskUnreadable = await run({
+  cfg: healCfg, jobs: healJobs(), issues: healIssues(),
+  io: { ...healIO, issueView: () => null, comment: () => { throw new Error("comment on o/a#6 failed: HTTP 403: Resource not accessible"); } },
+});
+// A job record that can't be read could be the running job of any issue: nothing is cleared this tick.
+out.healUnreadableJob = await run({ cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO, rawJobFiles: { "20261208-0000-implement-a-9-torn.json": '{"id": "20261208-0000-impl' } });
+// Per-label searches (a combined one came back full) saw o/a#1 differently: its decision result lacks the
+// agent:needs-human its improvement result has. Each result keeps its own labels after the heal, so it isn't launched.
+const seenLater = (labels: string[]) => issue("o/a", 1, ["agent:decision", "agent:improvement", "agent:working", ...labels], "2026-11-01T00:00:00Z");
+out.healSnapshots = await run({
+  cfg: healCfg, jobs: healJobs().slice(0, 1), io: healIO,
+  state: { repos: {}, plansByDay: {}, decisionSeen: { "o/a#1": "2026-11-01T00:00:00Z" } },
+  issues: { "agent:decision": [seenLater([])], "agent:improvement": [seenLater(["agent:needs-human"])] },
+});
+// A dry run changes nothing.
+out.healDryRun = await run({ dryRun: true, cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };
