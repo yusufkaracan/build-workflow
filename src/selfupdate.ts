@@ -3,9 +3,9 @@
 // doctor, and rolled back if any of them fails. Everything outside the decision comes in through SelfUpdateIO.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { PATHS, REPO_ROOT, type Config } from "./config";
-import { OUTSIDE_CHECKS } from "./outsidechecks";
+import { OUTSIDE_CHECKS, outsideChecksIn, type OutsideCheck } from "./outsidechecks";
 import { killTree, log, memAvailableMb, type Result } from "./sh";
-import { ACTIVE, listJobs } from "./store";
+import { ACTIVE, listJobs, loadState, updateState, withTickLock } from "./store";
 
 export type SelfUpdateSkip = "dirty" | "diverged" | "branch";
 
@@ -17,7 +17,10 @@ export type SelfUpdateState = {
   since?: string;
   /** An update in progress. Left behind only if the tick died mid-update; the next tick rolls it back. */
   updating?: { from: string; to: string; at: string };
-  /** The last update that failed and was rolled back. Its target isn't retried, unless it failed for an outside reason. */
+  /**
+   * The last update that failed and was rolled back. Its target isn't retried, unless it failed for an outside reason,
+   * or it failed MAX_TRANSIENT_ATTEMPTS times on doctor's outside checks only and those pass again (recheckable).
+   */
   failed?: FailedUpdate;
   /** An origin sha the owner released with `agentctl self-update --clear`: launches go on with the current code. */
   released?: string;
@@ -67,6 +70,16 @@ export type SelfUpdateIO = {
   now(): number;
   /** The bun executable the steps run with. */
   bun: string;
+  /**
+   * Of `labels`, the OUTSIDE_CHECKS failing right now, by doctor's own predicates. Only those are probed. Throws when
+   * it can't tell: then a due retry goes ahead and an exhausted hold stays, as before this existed.
+   */
+  outsideFailing(labels: OutsideCheck[]): Promise<OutsideCheck[]>;
+  /**
+   * state.json's `selfUpdate.released` as it is on disk now, not in the tick's copy. Read just before an update starts,
+   * so a release written after the tick loaded the state (by a `--clear` that didn't wait for the tick lock) still wins.
+   */
+  releasedOnDisk(): string | undefined;
 };
 
 /**
@@ -123,6 +136,22 @@ export const HEAVY_LOCK_MESSAGE = "agentctl heavy: gave up waiting";
 export const MAX_TRANSIENT_ATTEMPTS = 3;
 /** The wait before the next try after the 1st, 2nd, … failure for an outside reason. */
 export const RETRY_BACKOFF_MS = [30 * 60_000, 2 * 60 * 60_000];
+/**
+ * The files behind each of doctor's outside checks and the config they read (doctor.ts and outsidechecks.ts are behind
+ * all of them). When the target changes one, its doctor may test something else than the tick's probe (the
+ * rolled-back code) does, e.g. another quota feed or another way to match a refused webhook: then the probe can't
+ * tell, and a due retry goes ahead and an exhausted hold stays, as before the probe existed.
+ */
+export const OUTSIDE_PROBE_FILES: Record<OutsideCheck, string[]> = {
+  [OUTSIDE_CHECKS.gh]: [],
+  [OUTSIDE_CHECKS.webhook]: ["src/store.ts", "src/pump.ts", "src/config.ts"],
+  [OUTSIDE_CHECKS.quota]: ["config.json", "src/config.ts", "src/quota.ts", "src/cliproxy.ts"],
+  [OUTSIDE_CHECKS.timer]: [],
+};
+/** The files behind the given checks, in a stable order. */
+export const probeFiles = (checks: OutsideCheck[]) => ["src/doctor.ts", "src/outsidechecks.ts", ...new Set(checks.flatMap((c) => OUTSIDE_PROBE_FILES[c]))];
+/** The wait after the given number of failures in a row for an outside reason. */
+const backoffAfter = (attempts: number) => RETRY_BACKOFF_MS[Math.max(1, Math.min(attempts, RETRY_BACKOFF_MS.length)) - 1];
 
 /**
  * Why a failed verification step would likely pass on another try of the same sha, or null when it's a real failure
@@ -195,15 +224,39 @@ const utc = (iso?: string) => (iso ? `${iso.slice(0, 16).replace("T", " ")} UTC`
 /** A failure that's retried later rather than holding launches. */
 export const pendingRetry = (f: FailedUpdate | undefined): f is FailedUpdate & { transient: true } => !!f?.transient && !f.rollbackError;
 
-/** What a failure retried later says: the tick's note, `status`, doctor and the digest. */
-export const retryNote = (f: FailedUpdate) =>
-  `self-update to ${short(f.target)} failed at ${f.step} (${f.reason ?? "an outside reason"}); retrying at ${utc(f.retryAt)}, attempt ${(f.attempts ?? 1) + 1} of ${MAX_TRANSIENT_ATTEMPTS}; launches continue on ${short(f.from)}`;
+/** "quota dashboard reachable passes" / "gh is authenticated and webhook accepting launches pass". */
+const passAgain = (checks: string[]) => `${checks.join(" and ")} pass${checks.length > 1 ? "" : "es"} again`;
+
+/**
+ * What a failure retried later says: the tick's note, `status`, doctor and the digest. A retry for an outside check
+ * goes ahead only once that check passes: until then it's put off by a backoff step, without spending the attempt.
+ */
+export const retryNote = (f: FailedUpdate) => {
+  const checks = outsideChecksIn(f.reason);
+  return `self-update to ${short(f.target)} failed at ${f.step} (${f.reason ?? "an outside reason"}); retrying at ${utc(f.retryAt)}${checks.length ? ` once ${passAgain(checks)}` : ""}, attempt ${(f.attempts ?? 1) + 1} of ${MAX_TRANSIENT_ATTEMPTS}; launches continue on ${short(f.from)}`;
+};
+
+/**
+ * A hold left by MAX_TRANSIENT_ATTEMPTS failures in a row on doctor's outside checks only (a record older code wrote
+ * looks the same). Once those checks pass again, and the last backoff step has passed since the last try, the same
+ * target is tried once more as a fresh attempt.
+ */
+const recheckable = (f: FailedUpdate) => !f.rollbackError && !f.transient && (f.attempts ?? 0) >= MAX_TRANSIENT_ATTEMPTS && outsideChecksIn(f.reason).length > 0;
+/** The earliest a recheckable hold is tried again. */
+const recheckAt = (f: FailedUpdate) => Date.parse(f.at) + RETRY_BACKOFF_MS[RETRY_BACKOFF_MS.length - 1];
+
+/** For a hold that's tried again once its outside checks pass (recheckable): when, and on what. Else null. */
+export const recheckNote = (f: FailedUpdate) =>
+  recheckable(f) ? `tried again once ${passAgain(outsideChecksIn(f.reason))}, from ${utc(new Date(recheckAt(f)).toISOString())}` : null;
 
 /** The tick decision while a failed update holds launches. */
-const failedDecision = (f: FailedUpdate) =>
-  f.rollbackError
-    ? `holding launches: self-update to ${short(f.target)} failed at ${f.step}; rollback to ${short(f.from)} didn't complete (held until you've checked the checkout and run \`agentctl self-update --clear\`)`
-    : `holding launches: self-update to ${short(f.target)} failed at ${f.step}${f.attempts && f.attempts >= MAX_TRANSIENT_ATTEMPTS ? ` (${f.attempts} times in a row: ${f.reason ?? "an outside reason"})` : ""}; rolled back to ${short(f.from)} (a newer commit on origin is tried automatically; \`agentctl self-update --clear\` launches on the current code)`;
+const failedDecision = (f: FailedUpdate) => {
+  if (f.rollbackError)
+    return `holding launches: self-update to ${short(f.target)} failed at ${f.step}; rollback to ${short(f.from)} didn't complete (held until you've checked the checkout and run \`agentctl self-update --clear\`)`;
+  const recheck = recheckNote(f);
+  const again = recheck ? `${recheck}; ` : "";
+  return `holding launches: self-update to ${short(f.target)} failed at ${f.step}${f.attempts && f.attempts >= MAX_TRANSIENT_ATTEMPTS ? ` (${f.attempts} times in a row: ${f.reason ?? "an outside reason"})` : ""}; rolled back to ${short(f.from)} (${again}a newer commit on origin is tried automatically; \`agentctl self-update --clear\` launches on the current code)`;
+};
 
 /**
  * The self-update part of a tick. Call it under the tick lock, outside a dry run. It changes only state.selfUpdate,
@@ -211,8 +264,11 @@ const failedDecision = (f: FailedUpdate) =>
  */
 export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMemMb">, state: { selfUpdate?: SelfUpdateState }, io: SelfUpdateIO): Promise<SelfUpdateOutcome> {
   if (!cfg.selfUpdate) {
-    // Off means off: no git at all, and nothing recorded earlier holds launches.
-    delete state.selfUpdate;
+    // Off means off: no git at all, and nothing recorded earlier holds launches. Only a record that still needs the
+    // owner stays (an interrupted update, a rollback that didn't complete), without its hold, until they clear it.
+    const kept = unrecovered(state.selfUpdate);
+    if (kept) state.selfUpdate = kept;
+    else delete state.selfUpdate;
     return { action: "off" };
   }
   // The owner's pause wins: no fetch, no merge, and the recorded state stays as it is.
@@ -223,6 +279,22 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
     delete su.target;
     delete su.since;
   };
+  /** Of the outside checks `f` failed on, the ones still failing; [] when it named none; null when it can't tell. */
+  const stillFailing = async (f: FailedUpdate): Promise<OutsideCheck[] | null> => {
+    const named = outsideChecksIn(f.reason);
+    if (!named.length) return [];
+    try {
+      const same = await io.git(["diff", "--quiet", f.from, f.target, "--", ...probeFiles(named)], GIT_MS);
+      if (same.code !== 0) {
+        io.log(`self-update: ${short(f.target)} changes how ${named.join(", ")} ${named.length > 1 ? "are" : "is"} checked, so the running code can't tell whether ${named.length > 1 ? "they pass" : "it passes"} for it`);
+        return null;
+      }
+      return await io.outsideFailing(named);
+    } catch (e) {
+      io.log(`self-update: couldn't check ${named.join(", ")} (${clean((e as Error).message, 200)})`);
+      return null;
+    }
+  };
   const skip = (reason: SelfUpdateSkip, detail: string, target?: string): SelfUpdateOutcome => {
     releaseHold();
     if (su.skipped?.reason !== reason || su.skipped.target !== target) io.log(`self-update: ${detail}`);
@@ -231,6 +303,17 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
   };
 
   try {
+    if (su.updating && !su.target) {
+      // Kept while `selfUpdate` was off (unrecovered): the owner may have repaired the checkout by hand since, and a
+      // checkout they accepted at the update's commit looks the same as one the update left there. So no rollback now:
+      // hold until they've looked and run `agentctl self-update --clear`, as after a rollback that didn't complete.
+      const { from, to } = su.updating;
+      delete su.updating;
+      su.failed = { target: to, from, step: "interrupted", at: at(), detail: "the tick running the update stopped before it finished, and selfUpdate was off since", rollbackError: "not rolled back: it was interrupted while selfUpdate was off, so the checkout may have been changed by hand since" };
+      Object.assign(su, { target: to, since: su.failed.at });
+      io.log(`self-update to ${short(to)} was interrupted while selfUpdate was off; not rolled back; launches held until \`agentctl self-update --clear\``);
+      return { action: "hold", decision: failedDecision(su.failed) };
+    }
     if (su.updating) {
       const r = await recoverInterrupted(su, io, at);
       if (r) return r;
@@ -267,15 +350,33 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
     if (pendingRetry(su.failed) && su.failed.target === d.target) {
       // It failed for an outside reason. Until its retry is due, launch on the rolled-back code, which the rollback
       // proved works. Once it's due, the usual path below tries it again, and keeps the record for its attempt count.
-      const due = Date.parse(su.failed.retryAt ?? "");
+      const f = su.failed;
+      const due = Date.parse(f.retryAt ?? "");
       if (Number.isFinite(due) && io.now() < due) {
         releaseHold();
-        return { action: "none", note: retryNote(su.failed) };
+        return { action: "none", note: retryNote(f) };
+      }
+      // Due. While an outside check it failed on still fails, another try could only fail the same way: put it off by
+      // the current backoff step without spending the attempt, and launch on the rolled-back code meanwhile (#105).
+      const waiting = await stillFailing(f);
+      if (waiting?.length) {
+        f.retryAt = new Date(io.now() + backoffAfter(f.attempts ?? 1)).toISOString();
+        releaseHold();
+        io.log(`self-update: retry of ${short(f.target)} put off to ${utc(f.retryAt)}: ${waiting.join(", ")} still failing (attempt ${(f.attempts ?? 1) + 1} of ${MAX_TRANSIENT_ATTEMPTS} not spent); launches continue on ${short(f.from)}`);
+        return { action: "none", note: `${retryNote(f)} (put off: ${waiting.join(", ")} still failing)` };
       }
     } else if (su.failed?.target === d.target) {
-      // Not retried: the same sha would fail the same way. A newer sha, a manual pull or --clear ends this.
-      if (su.target !== d.target) Object.assign(su, { target: d.target, since: su.failed.at });
-      return { action: "hold", decision: failedDecision(su.failed) };
+      const f = su.failed;
+      if (recheckable(f) && io.now() >= recheckAt(f) && (await stillFailing(f))?.length === 0) {
+        // The outside checks it failed on pass again: try once more, as a fresh attempt with the usual retries (#105).
+        // The record stays until the update replaces it, so a tick that waits for idle, memory or a clean checkout
+        // below checks again next time rather than starting the update on a stale reading.
+        io.log(`self-update: ${passAgain(outsideChecksIn(f.reason))}; trying ${short(f.target)} once more after ${f.attempts} failures in a row for that outside reason`);
+      } else {
+        // Not retried: the same sha would fail the same way. A newer sha, a manual pull or --clear ends this.
+        if (su.target !== d.target) Object.assign(su, { target: d.target, since: f.at });
+        return { action: "hold", decision: failedDecision(f) };
+      }
     } else delete su.failed;
     delete su.released;
     if (d.dirty) return skip("dirty", `live checkout has uncommitted changes; update to ${short(d.target)} skipped`, d.target);
@@ -288,12 +389,22 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
     if (active > 0) return { action: "hold", decision: `holding launches to update to ${short(d.target)} (waiting for ${active} active job(s) to finish)` };
     const mem = io.freeMemMb();
     if (mem < cfg.minFreeMemMb) return { action: "hold", decision: `holding launches to update to ${short(d.target)} (waiting for free memory: ${mem} MB < ${cfg.minFreeMemMb})` };
+    // The owner may have released this sha after this tick loaded the state (a `--clear` from code that doesn't take
+    // the tick lock, or one that took it over as stale): theirs wins, and the tick's save keeps it.
+    if (io.releasedOnDisk() === d.target) {
+      su.released = d.target;
+      releaseHold();
+      io.log(`self-update: ${short(d.target)} was released by the owner while this tick ran; not updating`);
+      return { action: "none", note: `update to ${short(d.target)} released by the owner; running the current code` };
+    }
     return await update(su, d.head, d.target, io, at);
   } catch (e) {
     const msg = clean((e as Error).message, 200);
     io.log(`self-update check failed: ${msg}`);
     // Something unexpected (git broken, no origin): keep an existing hold rather than launch half-checked.
-    return su.target ? { action: "hold", decision: `holding launches to update to ${short(su.target)} (the last check failed: ${msg})` } : { action: "none", note: `self-update check failed: ${msg}` };
+    if (su.target) return { action: "hold", decision: `holding launches to update to ${short(su.target)} (the last check failed: ${msg})` };
+    if (su.updating) return { action: "hold", decision: `holding launches until the interrupted update to ${short(su.updating.to)} is recovered (the last check failed: ${msg})` };
+    return { action: "none", note: `self-update check failed: ${msg}` };
   }
 }
 
@@ -323,7 +434,7 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
     // A rollback that didn't complete is never retried: nothing about the checkout counts as checked any more.
     const attempts = (pendingRetry(su.failed) && su.failed.target === target ? (su.failed.attempts ?? 1) : 0) + 1;
     if (reason && !rollbackError && attempts < MAX_TRANSIENT_ATTEMPTS) {
-      const retryAt = new Date(io.now() + RETRY_BACKOFF_MS[Math.min(attempts, RETRY_BACKOFF_MS.length) - 1]).toISOString();
+      const retryAt = new Date(io.now() + backoffAfter(attempts)).toISOString();
       su.failed = { target, from, step, at: at(), detail, transient: true, reason, attempts, retryAt };
       delete su.target;
       delete su.since;
@@ -427,17 +538,50 @@ async function recoverInterrupted(su: SelfUpdateState, io: SelfUpdateIO, at: () 
   return { action: "hold", decision: failedDecision(su.failed) };
 }
 
+/**
+ * Of a self-update record, the part that still needs the owner once `selfUpdate` is off: an update that was interrupted
+ * (the checkout may be half-updated, or hold node_modules from the other bun.lock), or a failure whose rollback didn't
+ * complete. Never its hold (`target`, `since`). Undefined when there's nothing of the kind.
+ */
+export function unrecovered(su: SelfUpdateState | undefined): SelfUpdateState | undefined {
+  if (!su?.updating && !su?.failed?.rollbackError) return undefined;
+  return { ...(su.updating ? { updating: su.updating } : {}), ...(su.failed?.rollbackError ? { failed: su.failed } : {}) };
+}
+
+/** What an unrecovered record (see unrecovered) says while `selfUpdate` is off, ending in what the owner should do. */
+export function unrecoveredNote(su: SelfUpdateState, checkout = REPO_ROOT): string {
+  const what = su.updating
+    ? `an update to ${short(su.updating.to)} was interrupted (started ${utc(su.updating.at)}), so the checkout may be half-updated`
+    : `the self-update to ${short(su.failed!.target)} failed at ${su.failed!.step}, and its rollback to ${short(su.failed!.from)} didn't complete: ${clean(su.failed!.rollbackError!, 160)}`;
+  return `off, but ${what}; check ${checkout} and run \`agentctl self-update --clear\``;
+}
+
 /** While a recorded hold stands: the tick decision a dry run or `agentctl status` shows. Reads state only. */
 export function recordedHold(cfg: Pick<Config, "selfUpdate">, su: SelfUpdateState | undefined): string | null {
-  if (!cfg.selfUpdate || !su?.target) return null;
+  if (!cfg.selfUpdate) return null;
+  if (!su?.target) {
+    // A record kept while it was off (unrecovered): the next tick holds for it.
+    if (su?.failed?.rollbackError) return failedDecision(su.failed);
+    if (su?.updating) return `holding launches: self-update to ${short(su.updating.to)} was interrupted (held until you've checked the checkout and run \`agentctl self-update --clear\`)`;
+    return null;
+  }
   if (su.failed?.target === su.target && !pendingRetry(su.failed)) return failedDecision(su.failed);
   return `holding launches to update to ${short(su.target)} (since ${su.since?.slice(0, 16).replace("T", " ") ?? "?"} UTC)`;
 }
 
 /** One line for `agentctl doctor` and `agentctl status`: ok when off or up to date, warn while held or skipped, fail after a failed update that still holds. */
-export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpdateState | undefined): { status: "ok" | "warn" | "fail"; detail: string } {
-  if (!cfg.selfUpdate) return { status: "ok", detail: "off (set \"selfUpdate\": true in ~/.agent-workflow/config.json to turn it on)" };
+export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpdateState | undefined, checkout = REPO_ROOT): { status: "ok" | "warn" | "fail"; detail: string } {
+  if (!cfg.selfUpdate) {
+    // Never fail: nothing is held while it's off, and doctor runs as a self-update's own check.
+    const left = unrecovered(su);
+    if (left) return { status: "warn", detail: unrecoveredNote(left, checkout) };
+    return { status: "ok", detail: "off (set \"selfUpdate\": true in ~/.agent-workflow/config.json to turn it on)" };
+  }
   const when = utc;
+  if (su?.updating && !su.target)
+    return { status: "warn", detail: `an update to ${short(su.updating.to)} was interrupted (started ${when(su.updating.at)}) while selfUpdate was off; the next tick holds launches until you've checked the checkout and run \`agentctl self-update --clear\`` };
+  if (su?.failed?.rollbackError && !su.target)
+    return { status: "fail", detail: `${failedDecision(su.failed).replace(/^holding launches: /, "")}; ROLLBACK FAILED: ${su.failed.rollbackError}; launches held from the next tick` };
   if (su?.updating) return { status: "warn", detail: `updating to ${short(su.updating.to)} since ${when(su.updating.at)}; launches held` };
   if (su?.failed && su.target === su.failed.target && !pendingRetry(su.failed))
     return { status: "fail", detail: `${failedDecision(su.failed).replace(/^holding launches: /, "")}${su.failed.rollbackError ? `; ROLLBACK FAILED: ${su.failed.rollbackError}` : ""}; launches held since ${when(su.since)}` };
@@ -454,16 +598,40 @@ export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpda
   return { status: "ok", detail: su?.checkedAt ? `on; up to date as of ${when(su.checkedAt)}${last}` : "on; not checked yet (the next tick does)" };
 }
 
-/** `agentctl self-update --clear`: release the hold so launches go on with the current code. Returns what it did. */
-export function clearHold(su: SelfUpdateState | undefined): string {
-  if (!su?.target && pendingRetry(su?.failed)) {
+/**
+ * `agentctl self-update --clear`: release the hold so launches go on with the current code. Returns what it did. With
+ * `selfUpdate` off (`on` false) nothing holds launches: it empties the record, which then holds at most what still
+ * needed the owner (unrecovered); the caller drops the empty record.
+ */
+export function clearHold(su: SelfUpdateState | undefined, on = true, now = Date.now()): string {
+  // An `updating` this young may belong to a tick still verifying it (one run by hand isn't stopped at 15 min, so its
+  // tick lock can be taken over as stale): never erase that tick's only record of unfinished work.
+  if (su?.updating && !su.target && now - Date.parse(su.updating.at) < LIVE_UPDATE_MS)
+    return `an update to ${short(su.updating.to)} started at ${utc(su.updating.at)} may still be running; try again after ${utc(new Date(Date.parse(su.updating.at) + LIVE_UPDATE_MS).toISOString())}`;
+  if (!on) {
+    const left = unrecovered(su);
+    for (const k of Object.keys(su ?? {}) as (keyof SelfUpdateState)[]) delete su![k];
+    if (!left) return "nothing to clear: selfUpdate is off, so no self-update holds launches";
+    const what = left.updating ? `the interrupted update to ${short(left.updating.to)}` : `the failed rollback of the update to ${short(left.failed!.target)}`;
+    return `removed the record of ${what}; selfUpdate is off, so nothing is held or retried. Check that checkout before relying on it`;
+  }
+  // A retry pending, or an exhausted hold whose recheck passed but whose update a dirty checkout skipped: launches
+  // already go on, and the record would still be tried later.
+  if (!su?.target && su?.failed && (pendingRetry(su.failed) || recheckable(su.failed))) {
     // Launches already go on; the owner doesn't want this sha tried again.
     const t = su.failed.target;
     su.released = t;
     delete su.failed;
     return `released: ${short(t)} won't be retried; launches continue on the code the checkout holds now, and a newer commit on origin will be installed`;
   }
-  if (!su?.target) return "nothing to clear: no self-update is holding launches";
+  if (!su?.target) {
+    // A record kept while it was off (unrecovered), not yet turned into a hold by a tick since it's back on.
+    const left = unrecovered(su);
+    if (!left) return "nothing to clear: no self-update is holding launches";
+    delete su!.updating;
+    delete su!.failed;
+    return `removed the record of ${left.updating ? `the interrupted update to ${short(left.updating.to)}` : `the failed rollback of the update to ${short(left.failed!.target)}`}; the next tick checks the checkout as usual. Check that checkout before relying on it`;
+  }
   if (su.updating) return `an update to ${short(su.updating.to)} is running right now; try again after it finishes`;
   const t = su.target;
   const unresolved = su.failed?.rollbackError;
@@ -477,10 +645,42 @@ export function clearHold(su: SelfUpdateState | undefined): string {
 }
 
 /**
- * The real IO, for the checkout at `root`. `persist` comes from the tick, which owns state.json's write: it saves
- * the tick's copy of the state at once and keeps the tick's own later save from undoing it.
+ * The longest an update can still be running after it recorded `updating`: its time budget, a rollback's reinstall
+ * (4 min) and some slack. Before that, `--clear` leaves a targetless `updating` alone.
  */
-export function realSelfUpdateIO(persist: (su: SelfUpdateState) => void, root = REPO_ROOT): SelfUpdateIO {
+export const LIVE_UPDATE_MS = UPDATE_BUDGET_MS + 9 * 60_000;
+
+/** How long `agentctl self-update --clear` waits for a running tick to let go of the tick lock. */
+export const CLEAR_WAIT_MS = 30_000;
+
+/**
+ * `agentctl self-update --clear`, under the tick lock: a tick that loaded the state before the release would otherwise
+ * decide (and update, and save) from its stale copy. When a tick still holds the lock after `waitMs`, changes nothing.
+ */
+export async function clearSelfUpdate(cfg: Pick<Config, "selfUpdate">, waitMs = CLEAR_WAIT_MS): Promise<{ ok: boolean; message: string }> {
+  const r = await withTickLock(() => {
+    let msg = "";
+    updateState((s) => {
+      msg = clearHold(s.selfUpdate, !!cfg.selfUpdate);
+      if (s.selfUpdate && !Object.keys(s.selfUpdate).length) delete s.selfUpdate;
+    });
+    return msg;
+  }, waitMs);
+  return r.ran ? { ok: true, message: r.value } : { ok: false, message: "a tick is running right now; try again in a minute (nothing was changed)" };
+}
+
+/**
+ * The real IO, for the checkout at `root`. `persist` comes from the tick, which owns state.json's write: it saves
+ * the tick's copy of the state at once and keeps the tick's own later save from undoing it. `outsideFailing` comes
+ * from the tick too (doctor's predicates over its state and quota reader); without it, it can't tell.
+ */
+export function realSelfUpdateIO(
+  persist: (su: SelfUpdateState) => void,
+  root = REPO_ROOT,
+  outsideFailing: SelfUpdateIO["outsideFailing"] = async () => {
+    throw new Error("outside checks not wired in");
+  },
+): SelfUpdateIO {
   const spawn = async (cmd: string[], timeoutMs: number): Promise<Result> => {
     const p = Bun.spawn(cmd, { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
     // Not GNU timeout: `agentctl heavy` runs its own, which leaves the outer one's process group, so killing that
@@ -508,5 +708,7 @@ export function realSelfUpdateIO(persist: (su: SelfUpdateState) => void, root = 
     log,
     now: () => Date.now(),
     bun: process.execPath,
+    outsideFailing,
+    releasedOnDisk: () => loadState().selfUpdate?.released,
   };
 }
