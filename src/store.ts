@@ -561,8 +561,9 @@ export const viewedOk = (r: RepoInfo) => r.eligible || VIEWED_REASON.test(r.reas
  * it, which is reconciled with the other scan's entry whichever was saved first:
  *  - its GitHub fields come from the freshest successful view of the two (the later `viewedAt`), so a fallback copied
  *    from an older list can't overwrite a view another scan just made;
- *  - its streak starts at the earliest failure either scan recorded after that view (a failure before it belongs to an
- *    earlier streak the view ended), else at `winner`'s own scan; `winner`'s error is kept.
+ *  - its streak starts at the earliest failure either scan saw after that view: its recorded `lookupFailedSince`, or,
+ *    when that predates the view (an earlier streak the view ended), the scan's own start, when it failed then;
+ *    `winner`'s error is kept.
  */
 function mergeLookupFailures(winner: RepoCache, loser: RepoCache) {
   if (!Array.isArray(winner?.repos) || !Array.isArray(loser?.repos) || typeof winner.at !== "string") return;
@@ -573,7 +574,10 @@ function mergeLookupFailures(winner: RepoCache, loser: RepoCache) {
     if (!o) return r;
     const fresher = viewedOk(o) && (o.viewedAt ?? "") > (r.viewedAt ?? "");
     const view = fresher ? o.viewedAt! : (r.viewedAt ?? "");
-    const starts = [r.lookupFailedSince, o.lookupFailedSince].filter((t): t is string => !!t && t > view).sort();
+    // A scan whose view failed failed at its own start too: that counts when its recorded streak predates the view.
+    const firstAfter = (since: string | undefined, at: unknown) =>
+      !since ? undefined : since > view ? since : typeof at === "string" && at > view ? at : undefined;
+    const starts = [firstAfter(r.lookupFailedSince, winner.at), firstAfter(o.lookupFailedSince, loser.at)].filter((t): t is string => !!t).sort();
     const data = fresher ? { ...structuredClone(o), localPath: r.localPath, hasWorkflows: r.hasWorkflows } : r;
     return { ...data, lookupFailedSince: starts[0] ?? winner.at, lookupError: r.lookupError };
   });

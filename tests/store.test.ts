@@ -82,6 +82,13 @@ describe("applying a reader's changes onto a newer state", () => {
       expect(apply(base, a, apply(base, c, scan("T5", repo({ viewedAt: "T5" }))))).toEqual(c);
     });
 
+    test("counts a scan's own failure after the view even when the streak it carries predates it, in either order", () => {
+      // B viewed fine at T5; A carried a T0 streak from an older list and failed at T6; C failed at T7 from B's list.
+      const a = scan("T6", failing("T0", "eA", { viewedAt: "T-1" }));
+      const c = scan("T7", failing("T7", "eC", { viewedAt: "T5" }));
+      expect(bothOrders(a, c)).toEqual(scan("T7", failing("T6", "eC", { viewedAt: "T5" })));
+    });
+
     test("leaves a scan without failures, and a cleared failure, as they are", () => {
       const ours = scan("T3", repo({ viewedAt: "T3" }));
       expect(apply(base, ours, scan("T2", failing("T2", "e2")))).toEqual(ours);
