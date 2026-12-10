@@ -133,13 +133,18 @@ export const umbrellaInfo = (p: any): UmbrellaInfo => ({
   checks: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
 });
 
-/** The agent:review issues whose agent PR the overview looks up (taskPrQuery): every review hit but queued follow-ups. */
-export function reviewTargets(cfg: Config, gh: Record<string, any> | null): { repo: string; issue: number }[] {
+/**
+ * The agent:review issues whose agent PR the overview looks up (taskPrQuery): the review hits in the overview's repos
+ * (`inScope`), minus excluded repos and queued follow-ups, so nothing is read for a repo the overview doesn't show.
+ */
+export function reviewTargets(cfg: Config, gh: Record<string, any> | null, inScope: string[]): { repo: string; issue: number }[] {
+  const scope = new Set(inScope.map(lc));
   const seen = new Map<string, { repo: string; issue: number }>();
   searchScopes(cfg).forEach((_, j) => {
     for (const n of gh?.[`review${j}`]?.nodes ?? []) {
       const repo = n?.repository?.nameWithOwner;
       if (!repo || typeof n.number !== "number" || queuedFollowUp(labelsOf(n))) continue;
+      if (!scope.has(lc(repo)) || isExcluded(cfg, repo)) continue;
       seen.set(`${lc(repo)}#${n.number}`, { repo, issue: n.number });
     }
   });
@@ -368,7 +373,7 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   }
   // The review issues' agent PRs, in one more call. If it fails, those items stay plain.
   let taskPrs: Record<string, TaskPrInfo> = {};
-  const targets = reviewTargets(cfg, gh);
+  const targets = reviewTargets(cfg, gh, repos.map((r) => r.slug));
   if (targets.length) {
     try {
       const r = graphql(taskPrQuery(targets));

@@ -171,19 +171,20 @@ describe("buildOverview", () => {
 
   describe("review attention from the review issues' agent PRs (#115)", () => {
     const node = (n: number, state: string, isCrossRepository = false) => ({ number: n, url: `https://github.com/o/a/pull/${n}`, state, isCrossRepository });
-    const reviewGh = { ...gh, review0: search(hit("o/a", 16, "agent:review"), hit("o/a", 15, "agent:ready", "agent:review"), hit("o/gone", 3, "agent:review")) };
-    const reviewOf = (taskPrs?: Record<string, TaskPrInfo>) => buildOverview(input({ gh: reviewGh, taskPrs })).attention.filter((a) => a.kind === "review");
+    const reviewGh = { ...gh, review0: search(hit("o/a", 16, "agent:review"), hit("o/a", 15, "agent:ready", "agent:review"), hit("o/gone", 3, "agent:review"), hit("o/other", 4, "agent:review"), hit("o/b", 5, "agent:review")) };
+    const reviewOf = (taskPrs?: Record<string, TaskPrInfo>) => buildOverview(input({ gh: reviewGh, taskPrs })).attention.filter((a) => a.kind === "review" && a.repo === "o/a");
     const plain: Attention = { kind: "review", repo: "o/a", number: 16, url: "https://github.com/o/a/issues/16", title: "i16", action: "Review and merge the agent's PR for this issue" };
     const pr = (n: number, state: TaskPrInfo["state"]): TaskPrInfo => ({ number: n, url: `https://github.com/o/a/pull/${n}`, state });
 
-    test("the targets are the review hits minus queued follow-ups; the query asks for each one's task branch by exact head", () => {
-      const targets = reviewTargets(cfg, reviewGh);
-      expect(targets).toEqual([{ repo: "o/a", issue: 16 }, { repo: "o/gone", issue: 3 }]);
-      expect(reviewTargets(cfg, null)).toEqual([]);
+    test("the targets are the in-scope review hits minus excluded repos and queued follow-ups; the query asks for each one's task branch by exact head", () => {
+      // o/gone is excluded (even if listed), o/other isn't one of the overview's repos, #15 is a queued follow-up.
+      const targets = reviewTargets(cfg, reviewGh, ["o/a", "O/B", "o/gone"]);
+      expect(targets).toEqual([{ repo: "o/a", issue: 16 }, { repo: "o/b", issue: 5 }]);
+      expect(reviewTargets(cfg, null, ["o/a"])).toEqual([]);
       expect(taskPrQuery(targets)).toBe([
         "query {",
         '  t0: repository(owner: "o", name: "a") { pullRequests(headRefName: "agent/task-16", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { number url state isCrossRepository } } }',
-        '  t1: repository(owner: "o", name: "gone") { pullRequests(headRefName: "agent/task-3", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { number url state isCrossRepository } } }',
+        '  t1: repository(owner: "o", name: "b") { pullRequests(headRefName: "agent/task-5", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { number url state isCrossRepository } } }',
         "}",
       ].join("\n"));
     });
