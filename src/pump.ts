@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
-import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
+import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
@@ -17,7 +17,7 @@ import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
-  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
+  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, listJobsStrict, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
   saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
@@ -137,6 +137,9 @@ export type TickIO = {
   pendingCounts: typeof pendingCounts;
   urgentPending: typeof urgentPending;
   launchAll: (cfg: Config, state: State, launches: Launch[], quota: QuotaView, webhook: string, repos: RepoInfo[]) => Promise<{ launched: number; held: number }>;
+  editLabels: typeof editLabels;
+  /** Posts an issue comment, throwing when it fails. */
+  comment: (repo: string, n: number, body: string) => void;
 };
 
 export const realTickIO: TickIO = {
@@ -159,6 +162,8 @@ export const realTickIO: TickIO = {
   pendingCounts,
   urgentPending,
   launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
+  editLabels,
+  comment: (repo, n, body) => commentChecked(repo, n, body),
 };
 
 /**
@@ -352,6 +357,9 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   }
 
   const jobs = listJobs();
+  // After the reaper, and before the slot checks, so it also runs while every worker is busy. Only with this pass's own
+  // search: a dry run has none yet, and a failed one is thrown below.
+  if (!dryRun && labeled) healWorking(io, cfg, state, labeled, now);
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
   const quota = await readQuota();
   const projection = projectWeek(quota, now);
@@ -446,6 +454,119 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   return held >= 0;
 }
 
+/** How long after a job on an issue ended the heal leaves the issue's agent:working alone: its finish may still be cleaning up. */
+export const HEAL_GRACE_MS = 10 * 60_000;
+
+/** The label edit that clears one stale agent:working, as its last job's own cleanup would have made it. */
+export type WorkingHeal = { issue: IssueRef; add: string[]; remove: string[]; capped?: { jobId: string; fails: number } };
+
+/**
+ * The issues among `issues` (in the `repos` slugs) that carry agent:working while no job is working on them: none
+ * launched or running for that repo and issue, and none that ended within HEAL_GRACE_MS. Each issue once, with the edit
+ * the issue's last job's cleanup (finish() or the reaper) would have made, so a failed one is made good, not undone:
+ *  - its last job failed or stalled at the attempt cap: agent:needs-human goes on as agent:working comes off, so the
+ *    cap still stops the issue until the owner removes agent:needs-human;
+ *  - its last job was a task that finished done, and the issue has agent:ready without agent:review: that is the old
+ *    approval (finish() clears it), not the owner's new request, so it comes off too;
+ *  - otherwise only agent:working comes off.
+ */
+export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], now: number, maxAttempts: number): WorkingHeal[] {
+  const key = (repo: string, n: number) => `${repo.toLowerCase()}#${n}`;
+  const inScope = new Set(repos.map((r) => r.toLowerCase()));
+  const busy = new Set<string>();
+  const last = new Map<string, Job>();
+  for (const j of jobs) {
+    if (!j.issue) continue;
+    const k = key(j.repo, j.issue);
+    const ended = Date.parse(j.finishedAt ?? j.heartbeatAt ?? j.startedAt ?? j.createdAt);
+    if (ACTIVE.includes(j.status) || !(now - ended >= HEAL_GRACE_MS)) busy.add(k);
+    const prev = last.get(k);
+    if (!prev || prev.createdAt < j.createdAt) last.set(k, j);
+  }
+  const seen = new Set<string>();
+  const heals: WorkingHeal[] = [];
+  for (const i of issues) {
+    const k = key(i.repo, i.number);
+    if (seen.has(k) || !i.labels.includes("agent:working") || !inScope.has(i.repo.toLowerCase()) || busy.has(k)) continue;
+    seen.add(k);
+    const j = last.get(k);
+    const fails = j ? failedAttempts(jobs, j.repo, i.number) : 0;
+    if (j && (j.status === "stalled" || (j.status === "failed" && !j.launchFailed)) && fails >= maxAttempts)
+      heals.push({ issue: i, add: i.labels.includes("agent:needs-human") ? [] : ["agent:needs-human"], remove: ["agent:working"], capped: { jobId: j.id, fails } });
+    else if (j?.mode === "task" && j.status === "done" && i.labels.includes("agent:ready") && !i.labels.includes("agent:review"))
+      heals.push({ issue: i, add: [], remove: ["agent:working", "agent:ready"] });
+    else heals.push({ issue: i, add: [], remove: ["agent:working"] });
+  }
+  return heals;
+}
+
+/**
+ * Clears agent:working from the issues in the pass's search results that no job is working on (staleWorking), in the
+ * repos the pump works in. finish(), the reaper and a failed launch each remove it once, and a failed removal there
+ * was only logged, while selection skips an issue carrying it: so one gh blip left the issue (and, for an improvement,
+ * its repo's plan turns) frozen. The edit is the one that cleanup meant to make (see staleWorking); one that puts the
+ * attempt cap's agent:needs-human on also posts the note the lost cleanup would have. The pass's results get the same
+ * edit, so selection sees the issue as GitHub now does. A failed edit is logged and tried again next tick; nothing here
+ * fails the pass.
+ */
+function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "issueView">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, now: number) {
+  try {
+    // Every job record, read strictly: listJobs() leaves out one it can't read, and a running job left out would look
+    // like no job at all. Then nothing is cleared this tick.
+    let jobs: Job[];
+    try {
+      jobs = listJobsStrict();
+    } catch (e) {
+      log(`stale agent:working check skipped: ${tickErrorText(e)}`);
+      return;
+    }
+    const repos = io.allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug);
+    for (const h of staleWorking([...labeled.values()].flat(), jobs, repos, now, cfg.maxAttempts)) {
+      const { repo, number } = h.issue;
+      const ref = `${repo}#${number}`;
+      // The search may be minutes old, and agent:ready with agent:review is the owner's new request: decide on a fresh
+      // read, as finish() does. Unreadable, nothing changes until a later tick, so the old approval can't launch.
+      let fresh: string[] | undefined;
+      if (h.remove.includes("agent:ready")) {
+        try {
+          fresh = io.issueView(repo, number)?.labels;
+        } catch {}
+        if (!fresh) {
+          log(`couldn't read ${ref} to clear its stale agent:working; trying again next tick`);
+          continue;
+        }
+        if (!fresh.includes("agent:ready") || fresh.includes("agent:review")) h.remove = ["agent:working"];
+      }
+      try {
+        io.editLabels(repo, number, h.add, h.remove);
+      } catch (e) {
+        log(`couldn't clear stale agent:working on ${ref}: ${tickErrorText(e)}`);
+        continue;
+      }
+      // The edit, made on the pass's results too: on the fresh read when there was one, else on each result's own labels
+      // (per-label searches can see an issue differently). The issue leaves the bucket of every label it no longer has
+      // (an old agent:ready the edit removed, or one the owner removed since the search), since selection launches from
+      // the buckets.
+      const same = (x: IssueRef) => x.repo.toLowerCase() === repo.toLowerCase() && x.number === number;
+      const edited = (labels: string[]) => [...labels.filter((l) => !h.remove.includes(l)), ...h.add];
+      for (const [label, found] of labeled) {
+        if (!edited(fresh ?? [label]).includes(label)) labeled.set(label, found.filter((x) => !same(x)));
+        for (const x of found) if (same(x)) x.labels = edited(fresh ?? x.labels);
+      }
+      const also = [...h.add.map((l) => `added ${l}`), ...h.remove.filter((l) => l !== "agent:working").map((l) => `removed ${l}`)];
+      log(`cleared stale agent:working on ${ref} (no active job${also.length ? `; ${also.join(", ")}` : ""})`);
+      if (h.capped && h.add.length)
+        try {
+          io.comment(repo, number, `🤖 Agent job \`${h.capped.jobId}\` was attempt ${h.capped.fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying; marking this issue then failed, so it is marked now. Remove \`agent:needs-human\` to let it try again.`);
+        } catch (e) {
+          log(`stop note on ${ref} failed: ${tickErrorText(e)}`);
+        }
+    }
+  } catch (e) {
+    log(`stale agent:working check failed: ${tickErrorText(e)}`);
+  }
+}
+
 /** What launching talks to outside the pump: the webhook POST and GitHub labels. Tests swap these out. */
 export type LaunchIO = {
   fetch: (url: string, init: RequestInit) => Promise<Response>;
@@ -501,7 +622,7 @@ function neverSent(e: unknown): boolean {
  * - webhook-refused: the webhook answered with an HTTP error, or the connection was refused: no thread started.
  * - webhook-unsure: no answer after the POST went out (timeout, dropped connection). T3 may have started the thread,
  *   so the job stays launched and the reaper settles it.
- * - failed: something went wrong before the POST, e.g. a label edit.
+ * - failed: something went wrong before the POST, e.g. a label edit, or the repo's label setup (not an attempt).
  */
 export type LaunchResult = "launched" | "webhook-refused" | "webhook-unsure" | "failed";
 
@@ -509,9 +630,12 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   const repo = repos.find((r) => r.slug === l.repo)!;
   const rs = repoState(state, repo.slug);
   const now = new Date().toISOString();
+  // The repo's labels, set up once per LABELS_VERSION. Recorded only once every label is in place: a setup that failed
+  // (a gh blip) is retried by the next launch here, rather than leaving the repo without the labels every launch adds.
+  let setupFailed: string | null = null;
   if (rs.labelsVersion !== LABELS_VERSION) {
-    io.ensureLabels(repo.slug);
-    rs.labelsVersion = LABELS_VERSION;
+    setupFailed = io.ensureLabels(repo.slug);
+    if (!setupFailed) rs.labelsVersion = LABELS_VERSION;
   }
   const prior = l.issue ? failedAttempts(listJobs(), repo.slug, l.issue) : 0;
   const job: Job = {
@@ -529,6 +653,14 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     createdAt: now,
     notes: [`${now} launched: ${l.reason}${l.title ? ` — ${l.title}` : ""}`],
   };
+  if (setupFailed) {
+    // Failed in its first save, so nothing (a crash, the reaper) can take it for a launched attempt. No label was
+    // edited and nothing was POSTed; the next launch in this repo sets the labels up again.
+    const msg = `label setup on ${repo.slug} failed: ${scrubUrls(setupFailed, webhook)}`;
+    saveJob({ ...job, status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true });
+    log(`launch of ${job.id} failed: ${msg}`);
+    return "failed";
+  }
   saveJob(job);
   // A launch that may have started a thread uses up the repo's plan turn and a slot of the daily plan cap.
   const takePlanTurn = () => {
@@ -536,10 +668,11 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     rs.lastPlannedAt = now;
     state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
   };
-  // No thread started: fail the job and free its issue. A refused launch isn't an attempt (failedAttempts skips it).
-  const fail = (msg: string, refused: boolean): LaunchResult => {
+  // No thread started: fail the job and free its issue. A launch the webhook refused isn't an attempt (launchFailed:
+  // failedAttempts skips it).
+  const fail = (msg: string, why: "refused" | "attempt"): LaunchResult => {
     // Only the fields it changes, applied to the fresh record.
-    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(refused ? { launchFailed: true } : {}) };
+    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(why !== "attempt" ? { launchFailed: true } : {}) };
     Object.assign(job, failed);
     updateJob(job.id, (j) => void Object.assign(j, failed));
     try {
@@ -548,7 +681,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
       log(`launch of ${job.id}: label cleanup failed: ${(e2 as Error).message}`);
     }
     log(`launch of ${job.id} failed: ${msg}`);
-    return refused ? "webhook-refused" : "failed";
+    return why === "refused" ? "webhook-refused" : "failed";
   };
 
   let res: Response;
@@ -556,7 +689,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     // A follow-up clears agent:review in the same edit, so the digest stops listing the issue as waiting for the owner.
     if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"], l.followUp ? ["agent:review"] : []);
   } catch (e) {
-    return fail(scrubUrls((e as Error).message, webhook), false);
+    return fail(scrubUrls((e as Error).message, webhook), "attempt");
   }
   try {
     res = await io.fetch(webhook, {
@@ -568,7 +701,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   } catch (e) {
     const msg = scrubUrls((e as Error).message, webhook);
     recordWebhookFailure(state, webhook, null, msg);
-    if (neverSent(e)) return fail(msg, true);
+    if (neverSent(e)) return fail(msg, "refused");
     // The POST may have reached T3, and its worker may already have claimed the job with `job brief`. Leave the job
     // and its label as they are: if no thread started, the reaper's launch timeout fails it as an ordinary attempt.
     takePlanTurn();
@@ -579,7 +712,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   if (!res.ok) {
     const reason = webhookReason(await res.text().catch(() => ""));
     recordWebhookFailure(state, webhook, res.status, reason);
-    return fail(`webhook HTTP ${res.status}${reason ? `: ${reason}` : ""}`, true);
+    return fail(`webhook HTTP ${res.status}${reason ? `: ${reason}` : ""}`, "refused");
   }
   takePlanTurn();
   delete state.webhookError;

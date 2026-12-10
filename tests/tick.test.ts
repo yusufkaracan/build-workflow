@@ -23,6 +23,8 @@ type Out = {
   answerViews?: string[];
   log: string[];
   roadmapEdits?: string[];
+  labelEdits: string[];
+  comments: string[];
 };
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
@@ -494,6 +496,91 @@ describe("tick: a pass that throws", () => {
 });
 
 // When tick() takes a kick to have come: kickedAt reads a KICK file at a path it's given, so this one is in a temp folder.
+describe("tickOnce: clearing a stale agent:working (#110)", () => {
+  const CLEARED = "cleared stale agent:working on o/a#1 (no active job)";
+  const EDITS = ["o/a#1 + -agent:working", "o/a#6 +agent:needs-human -agent:working", "o/d#7 + -agent:working,agent:ready", "o/d#8 + -agent:working"];
+  test("clears it, once each, from the issues no job is working on, after the reaper, and logs it", () => {
+    const o = out.heal;
+    expect([...o.labelEdits].sort()).toEqual(EDITS);
+    expect(o.log).toContain(CLEARED);
+    expect(o.calls.indexOf("editLabels")).toBeGreaterThan(o.calls.indexOf("reap"));
+    expect(o.calls.lastIndexOf("editLabels")).toBeLessThan(o.calls.indexOf("fetchQuota"));
+  });
+  test("leaves it on an issue with a running or launched job, one whose job ended within the grace window, and in a repo the pump doesn't work in", () => {
+    for (const ref of ["o/b#2", "o/a#3", "o/c#4", "o/x#5"]) expect(out.heal.labelEdits.filter((e) => e.startsWith(`${ref} `))).toEqual([]);
+  });
+  test("makes the edit the lost cleanup meant: the attempt cap's agent:needs-human with its note, a finished task's old agent:ready", () => {
+    const o = out.heal;
+    expect(o.log).toContain("cleared stale agent:working on o/a#6 (no active job; added agent:needs-human)");
+    expect(o.log).toContain("cleared stale agent:working on o/d#7 (no active job; removed agent:ready)");
+    expect(o.comments).toEqual([expect.stringMatching(/^o\/a#6 🤖 Agent job `20261207-0100-implement-a-6-try2` was attempt 2 of 2, so the pipeline has stopped retrying.*Remove `agent:needs-human`/)]);
+  });
+  test("selection then picks up what is free again, and not what the cap stopped or the old approval was", () => {
+    // o/a#6 carries agent:needs-human, o/d#7 lost its agent:ready; o/d#8 is the owner's follow-up request.
+    expect(out.heal.launches).toEqual([[
+      expect.objectContaining({ mode: "task", repo: "o/d", issue: 8, followUp: true }),
+      expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 }),
+    ]]);
+    // And on a later tick, when GitHub's search no longer shows the label.
+    expect(out.healNextTick.launches).toEqual([[expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 })]]);
+    expect(out.healNextTick.labelEdits).toEqual([]);
+  });
+  test("a failed removal is logged, doesn't fail or end the pass, and the issue stays skipped until a later tick clears it", () => {
+    const o = out.healFails;
+    expect(o.threw).toBeNull();
+    expect([...o.labelEdits].sort()).toEqual(EDITS);
+    expect(o.log).toContain("couldn't clear stale agent:working on o/a#1: label edit on o/a#1 failed: HTTP 403: You have exceeded a secondary rate limit");
+    expect(o.log).not.toContain(CLEARED);
+    expect(o.comments).toEqual([]);
+    expect(o.status!.decision).toStartWith("nothing to launch");
+    expect(o.launches).toEqual([[]]);
+  });
+  test("runs while every slot is busy too", () => {
+    expect(out.healBusy.status!.decision).toBe("all worker slots busy");
+    expect([...out.healBusy.labelEdits].sort()).toEqual(EDITS);
+  });
+  test("a finished task's agent:ready comes off only if a fresh read still shows the old approval", () => {
+    expect(out.heal.issueViews).toEqual(["o/d#7"]);
+    const raced = out.healTaskRaced;
+    expect([...raced.labelEdits].sort()).toEqual(EDITS.map((e) => (e.startsWith("o/d#7 ") ? "o/d#7 + -agent:working" : e)));
+    // The owner's follow-up request, as GitHub now has it (the older of the two follow-ups in o/d).
+    expect(raced.launches).toEqual([[
+      expect.objectContaining({ mode: "task", repo: "o/d", issue: 7, followUp: true }),
+      expect.objectContaining({ mode: "implement", repo: "o/a", issue: 1 }),
+    ]]);
+  });
+  test("a finished task whose agent:ready the owner removed since the search isn't launched from the search's results", () => {
+    const o = out.healTaskRevoked;
+    expect([...o.labelEdits].sort()).toEqual(EDITS.map((e) => (e.startsWith("o/d#7 ") ? "o/d#7 + -agent:working" : e)));
+    expect(o.launches[0]!.map((l) => `${l.repo}#${l.issue}`)).toEqual(["o/d#8", "o/a#1"]);
+  });
+  test("an unreadable issue is left for a later tick, and a stop note that fails to post is logged", () => {
+    const o = out.healTaskUnreadable;
+    expect(o.threw).toBeNull();
+    expect([...o.labelEdits].sort()).toEqual(EDITS.filter((e) => !e.startsWith("o/d#7 ")));
+    expect(o.log).toContain("couldn't read o/d#7 to clear its stale agent:working; trying again next tick");
+    expect(o.log).toContain("stop note on o/a#6 failed: comment on o/a#6 failed: HTTP 403: Resource not accessible");
+    expect(o.launches[0]!.map((l) => `${l.repo}#${l.issue}`)).toEqual(["o/d#8", "o/a#1"]);
+  });
+  test("a job record that can't be read stops the heal for the tick: it could be a running job's", () => {
+    const o = out.healUnreadableJob;
+    expect(o.threw).toBeNull();
+    expect(o.labelEdits).toEqual([]);
+    expect(o.log.some((l) => l.startsWith("stale agent:working check skipped: job record 20261208-0000-implement-a-9-torn.json isn't valid JSON"))).toBe(true);
+  });
+  test("each search result keeps its own labels through the heal, so one that saw agent:needs-human isn't launched", () => {
+    const o = out.healSnapshots;
+    expect(o.labelEdits).toEqual(["o/a#1 + -agent:working"]);
+    expect(o.searches).toHaveLength(1);
+    expect(o.launches).toEqual([[]]);
+  });
+  test("a dry run changes nothing", () => {
+    expect(out.healDryRun.labelEdits).toEqual([]);
+    expect(out.healDryRun.comments).toEqual([]);
+    expect(out.healDryRun.printed!.launches).toEqual([]);
+  });
+});
+
 describe("kickedAt", () => {
   const dir = mkdtempSync(join(tmpdir(), "kicked-at-test-"));
   const kickFile = (name: string, text: string, mtime: Date) => {
