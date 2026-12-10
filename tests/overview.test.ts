@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { ownerAttention, type Attention } from "../src/attention";
 import { readConfig, REPO_ROOT } from "../src/config";
 import type { Decision } from "../src/decisions";
-import type { IssueRef } from "../src/github";
-import { buildOverview, issueState, jobView, overviewQuery, type OverviewInput } from "../src/overview";
+import type { IssueRef, TaskPrInfo } from "../src/github";
+import { buildOverview, issueState, jobView, overviewQuery, reviewTargets, taskPrQuery, taskPrsFrom, type OverviewInput } from "../src/overview";
 import { webhookBanner } from "../src/digest";
 import { issueSearchCommand } from "../src/github";
 import type { PipelineFault } from "../src/faults";
@@ -169,46 +169,63 @@ describe("buildOverview", () => {
     expect(Object.keys(a.issues).sort()).toEqual(Object.keys(plain.repos[0].issues).sort());
   });
 
-  describe("review attention from the task PRs in the repo block (#115)", () => {
-    const done = (n: number, head: string, state: string) => ({ number: n, url: `https://github.com/o/a/pull/${n}`, state, headRefName: head });
-    const withReview = (r0: Record<string, any>) => buildOverview(input({ gh: { ...gh, r0: { ...gh.r0, ...r0 }, review0: search(hit("o/a", 16, "agent:review"), hit("o/a", 15, "agent:ready", "agent:review")) } }));
-    const reviewOf = (o: ReturnType<typeof buildOverview>) => o.attention.filter((a) => a.kind === "review");
+  describe("review attention from the review issues' agent PRs (#115)", () => {
+    const node = (n: number, state: string, isCrossRepository = false) => ({ number: n, url: `https://github.com/o/a/pull/${n}`, state, isCrossRepository });
+    const reviewGh = { ...gh, review0: search(hit("o/a", 16, "agent:review"), hit("o/a", 15, "agent:ready", "agent:review"), hit("o/gone", 3, "agent:review")) };
+    const reviewOf = (taskPrs?: Record<string, TaskPrInfo>) => buildOverview(input({ gh: reviewGh, taskPrs })).attention.filter((a) => a.kind === "review");
     const plain: Attention = { kind: "review", repo: "o/a", number: 16, url: "https://github.com/o/a/issues/16", title: "i16", action: "Review and merge the agent's PR for this issue" };
+    const pr = (n: number, state: TaskPrInfo["state"]): TaskPrInfo => ({ number: n, url: `https://github.com/o/a/pull/${n}`, state });
 
-    test("the query asks each repo for its recently closed and merged PRs with their heads", () => {
-      expect(overviewQuery(["o/a"], ["o"], "agent/improvements", iso(0))).toContain("donePrs: pullRequests(states: [CLOSED, MERGED], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url state headRefName } }");
+    test("the targets are the review hits minus queued follow-ups; the query asks for each one's task branch by exact head", () => {
+      const targets = reviewTargets(cfg, reviewGh);
+      expect(targets).toEqual([{ repo: "o/a", issue: 16 }, { repo: "o/gone", issue: 3 }]);
+      expect(reviewTargets(cfg, null)).toEqual([]);
+      expect(taskPrQuery(targets)).toBe([
+        "query {",
+        '  t0: repository(owner: "o", name: "a") { pullRequests(headRefName: "agent/task-16", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url state isCrossRepository } } }',
+        '  t1: repository(owner: "o", name: "gone") { pullRequests(headRefName: "agent/task-3", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url state isCrossRepository } } }',
+        "}",
+      ].join("\n"));
+    });
+
+    test("the answer: an open PR wins, else the newest; fork PRs and targets GitHub didn't answer for are left out", () => {
+      const targets = [{ repo: "O/A", issue: 16 }, { repo: "o/a", issue: 17 }, { repo: "o/a", issue: 18 }, { repo: "o/a", issue: 19 }];
+      const data = {
+        t0: { pullRequests: { nodes: [node(40, "MERGED"), node(31, "CLOSED"), node(25, "OPEN")] } },
+        t1: { pullRequests: { nodes: [node(41, "OPEN", true), node(30, "CLOSED")] } },
+        t2: null,
+        t3: { pullRequests: { nodes: [] } },
+      };
+      expect(taskPrsFrom(targets, data)).toEqual({ "o/a#16": pr(25, "OPEN"), "o/a#17": pr(30, "CLOSED") });
+      expect(taskPrsFrom(targets, null)).toEqual({});
     });
 
     test("closed: the closed-PR detail and action; merged: close the issue", () => {
-      const closed = reviewOf(withReview({ donePrs: { nodes: [done(30, "agent/task-15", "CLOSED"), done(31, "agent/task-16", "CLOSED"), done(25, "agent/task-16", "MERGED")] } }));
-      expect(closed).toEqual([{
-        ...plain, pr: { number: 31, url: "https://github.com/o/a/pull/31", state: "CLOSED" }, detail: "Its agent PR #31 was closed without merging",
+      expect(reviewOf({ "o/a#16": pr(31, "CLOSED") })).toEqual([{
+        ...plain, pr: pr(31, "CLOSED"), detail: "Its agent PR #31 was closed without merging",
         action: "Close the issue if you don't want it, or comment what to change and add agent:ready again for another attempt",
       }]);
-      const merged = reviewOf(withReview({ donePrs: { nodes: [done(31, "agent/task-16", "MERGED")] } }));
-      expect(merged).toEqual([{ ...plain, pr: { number: 31, url: "https://github.com/o/a/pull/31", state: "MERGED" }, detail: "Its agent PR #31 was merged", action: "Close the issue (the PR didn't close it)" }]);
-      expect(withReview({ donePrs: { nodes: [done(31, "agent/task-16", "MERGED")] } }).repos[0].attention.find((a) => a.kind === "review")?.detail).toBe("Its agent PR #31 was merged");
+      expect(reviewOf({ "o/a#16": pr(31, "MERGED") })).toEqual([{ ...plain, pr: pr(31, "MERGED"), detail: "Its agent PR #31 was merged", action: "Close the issue (the PR didn't close it)" }]);
+      expect(buildOverview(input({ gh: reviewGh, taskPrs: { "o/a#16": pr(31, "MERGED") } })).repos[0].attention.find((a) => a.kind === "review")?.detail).toBe("Its agent PR #31 was merged");
     });
 
-    test("open: the open PR wins over an older closed one and rides along; the action is unchanged", () => {
-      const o = withReview({ openPrs: { totalCount: 4, nodes: [...gh.r0.openPrs.nodes, pr(33, "agent/task-16")] }, donePrs: { nodes: [done(31, "agent/task-16", "CLOSED")] } });
-      expect(reviewOf(o)).toEqual([{ ...plain, pr: { number: 33, url: "https://github.com/o/a/pull/33", state: "OPEN" } }]);
+    test("open: the PR rides along and the action is unchanged", () => {
+      expect(reviewOf({ "o/a#16": pr(33, "OPEN") })).toEqual([{ ...plain, pr: pr(33, "OPEN") }]);
     });
 
-    test("no PR, no donePrs field, or open PRs cut off: exactly today's item", () => {
-      expect(reviewOf(withReview({}))).toEqual([plain]);
-      expect(reviewOf(withReview({ donePrs: { nodes: [done(31, "agent/task-160", "CLOSED"), done(32, "agent/task-1", "CLOSED")] } }))).toEqual([plain]);
-      // 60 open PRs, 3 fetched: an open agent/task-16 PR may be among the rest, so a closed one isn't reported.
-      expect(reviewOf(withReview({ openPrs: { ...gh.r0.openPrs, totalCount: 60 }, donePrs: { nodes: [done(31, "agent/task-16", "CLOSED")] } }))).toEqual([plain]);
+    test("no PR found, or no lookup (the second call failed): exactly today's item", () => {
+      expect(reviewOf({})).toEqual([plain]);
+      expect(reviewOf(undefined)).toEqual([plain]);
+      expect(reviewOf({ "o/a#17": pr(31, "CLOSED") })).toEqual([plain]);
     });
 
     test("the JSON only gains fields: same keys at the top and per repo, same attention kinds", () => {
-      const o = withReview({ donePrs: { nodes: [done(31, "agent/task-16", "CLOSED")] } });
-      const before = buildOverview(input({ gh: { ...gh, review0: search(hit("o/a", 16, "agent:review")) } }));
-      expect(Object.keys(o).sort()).toEqual(Object.keys(before).sort());
-      expect(Object.keys(o.repos[0]).sort()).toEqual(Object.keys(before.repos[0]).sort());
-      const [now, then] = [reviewOf(o)[0], reviewOf(before)[0]];
-      for (const k of Object.keys(then)) if (k !== "action") expect((now as any)[k]).toEqual((then as any)[k]);
+      const now = buildOverview(input({ gh: reviewGh, taskPrs: { "o/a#16": pr(31, "CLOSED") } }));
+      const then = buildOverview(input({ gh: reviewGh }));
+      expect(Object.keys(now).sort()).toEqual(Object.keys(then).sort());
+      expect(Object.keys(now.repos[0]).sort()).toEqual(Object.keys(then.repos[0]).sort());
+      const [a, b] = [now.attention.find((x) => x.kind === "review")!, then.attention.find((x) => x.kind === "review")!];
+      for (const k of Object.keys(b)) if (k !== "action") expect((a as any)[k]).toEqual((b as any)[k]);
     });
   });
 

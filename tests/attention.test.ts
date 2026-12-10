@@ -61,10 +61,11 @@ describe("review attention from the issue's agent PR (#115)", () => {
 
 describe("pickTaskPr", () => {
   const p = (number: number, state: string) => ({ number, url: `u${number}`, state });
-  test("an open PR wins; otherwise the newest; unknown states are ignored; none is undefined", () => {
+  test("an open PR wins; otherwise the newest; unknown states and fork PRs are ignored; none is undefined", () => {
     expect(pickTaskPr([p(9, "CLOSED"), p(4, "OPEN"), p(7, "MERGED")])).toEqual({ number: 4, url: "u4", state: "OPEN" });
     expect(pickTaskPr([p(3, "CLOSED"), p(9, "MERGED"), p(7, "CLOSED")])).toEqual({ number: 9, url: "u9", state: "MERGED" });
     expect(pickTaskPr([p(3, "DRAFT")])).toBeUndefined();
+    expect(pickTaskPr([{ ...p(9, "OPEN"), isCrossRepository: true }, { ...p(4, "CLOSED"), isCrossRepository: false }])).toEqual({ number: 4, url: "u4", state: "CLOSED" });
     expect(pickTaskPr([])).toBeUndefined();
   });
 });

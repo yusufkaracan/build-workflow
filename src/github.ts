@@ -190,20 +190,25 @@ export const taskBranch = (issue: number) => `agent/task-${issue}`;
 
 /**
  * The PR to report for an issue from the PRs found on its task branch: an open one if there is one (that's the one
- * waiting), else the newest. Nodes without a known state are ignored.
+ * waiting), else the newest. PRs from a fork (isCrossRepository) aren't the agent's, whatever their branch is called,
+ * and nodes without a known state are ignored.
  */
-export function pickTaskPr(prs: { number: number; url: string; state: string }[]): TaskPrInfo | undefined {
-  const known = prs.filter((p): p is TaskPrInfo => typeof p?.number === "number" && ["OPEN", "CLOSED", "MERGED"].includes(p.state));
+export function pickTaskPr(prs: { number: number; url: string; state: string; isCrossRepository?: boolean }[]): TaskPrInfo | undefined {
+  const known = prs.filter((p) => typeof p?.number === "number" && !p.isCrossRepository && ["OPEN", "CLOSED", "MERGED"].includes(p.state)) as TaskPrInfo[];
   const pr = known.sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number)[0];
   return pr ? { number: pr.number, url: pr.url, state: pr.state } : undefined;
 }
 
+/** How long the digest waits for one review issue's PR lookup before showing the plain item. */
+export const TASK_PR_TIMEOUT_MS = 20_000;
+
 /**
  * The newest agent PR for task issue `issue` (head agent/task-<issue>, any state; pickTaskPr), for the digest's review
- * items. undefined when there is none, and when gh fails: the caller then shows the plain item.
+ * items. undefined when there is none, and when gh fails or takes longer than TASK_PR_TIMEOUT_MS: the caller then
+ * shows the plain item.
  */
-export function taskPr(repo: string, issue: number, exec: (cmd: string[]) => Result = run): TaskPrInfo | undefined {
-  const r = exec(["gh", "pr", "list", "--repo", repo, "--head", taskBranch(issue), "--state", "all", "--json", "number,url,state", "--limit", "10"]);
+export function taskPr(repo: string, issue: number, exec: (cmd: string[]) => Result = (cmd) => run(cmd, { timeoutMs: TASK_PR_TIMEOUT_MS })): TaskPrInfo | undefined {
+  const r = exec(["gh", "pr", "list", "--repo", repo, "--head", taskBranch(issue), "--state", "all", "--json", "number,url,state,isCrossRepository", "--limit", "10"]);
   if (r.code !== 0) return undefined;
   try {
     const prs = JSON.parse(r.stdout);

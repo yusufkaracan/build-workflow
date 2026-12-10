@@ -182,9 +182,9 @@ describe("commentChecked", () => {
 
 describe("taskPr (the digest's lookup for a review issue's agent PR, #115)", () => {
   test("asks gh for every PR from agent/task-<n>, any state, and reports the open one or else the newest", () => {
-    const gh = fakeGh({ stdout: JSON.stringify([{ number: 113, url: "https://github.com/o/r/pull/113", state: "CLOSED" }, { number: 90, url: "u90", state: "MERGED" }]) });
-    expect(taskPr("o/r", 112, gh.exec)).toEqual({ number: 113, url: "https://github.com/o/r/pull/113", state: "CLOSED" });
-    expect(gh.calls).toEqual([["gh", "pr", "list", "--repo", "o/r", "--head", "agent/task-112", "--state", "all", "--json", "number,url,state", "--limit", "10"]]);
+    const gh = fakeGh({ stdout: JSON.stringify([{ number: 120, url: "u120", state: "OPEN", isCrossRepository: true }, { number: 113, url: "https://github.com/o/r/pull/113", state: "CLOSED", isCrossRepository: false }, { number: 90, url: "u90", state: "MERGED", isCrossRepository: false }]) });
+    expect(taskPr("o/r", 112, gh.exec)).toEqual({ number: 113, url: "https://github.com/o/r/pull/113", state: "CLOSED" }); // #120 is a fork's branch of the same name
+    expect(gh.calls).toEqual([["gh", "pr", "list", "--repo", "o/r", "--head", "agent/task-112", "--state", "all", "--json", "number,url,state,isCrossRepository", "--limit", "10"]]);
   });
 
   test("none, a failing gh, or output that isn't a list: undefined, so the item stays as it is", () => {
@@ -192,5 +192,7 @@ describe("taskPr (the digest's lookup for a review issue's agent PR, #115)", () 
     for (const fail of [RATE_LIMIT, BAD_TOKEN, { code: 1, stderr: "error connecting to api.github.com" }]) expect(taskPr("o/r", 5, fakeGh(fail).exec)).toBeUndefined();
     expect(taskPr("o/r", 5, fakeGh({ stdout: "not json" }).exec)).toBeUndefined();
     expect(taskPr("o/r", 5, fakeGh({ stdout: "{}" }).exec)).toBeUndefined();
+    expect(taskPr("o/r", 5, fakeGh({ code: 124 }).exec)).toBeUndefined(); // what run() returns when the timeout kills gh
+
   });
 });

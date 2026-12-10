@@ -13,7 +13,8 @@ import { ACTIVE, activeWebhookError, listJobs, loadState, readJson, type Job, ty
 /**
  * `agentctl overview --json`: the whole pipeline per in-scope repo, for the quota dashboard.
  * Read-only: it never writes state.json, decisions.json, decisions-index.json or job records, and never
- * edits GitHub. All GitHub data comes from one batched GraphQL call. "Needs you" is `ownerAttention`,
+ * edits GitHub. All GitHub data comes from one batched GraphQL call, plus one more for the agent PRs of agent:review
+ * issues when there are any. "Needs you" is `ownerAttention`,
  * the same function the digest renders, fed from the same label searches.
  */
 
@@ -34,7 +35,6 @@ export function overviewQuery(repos: string[], scopes: string[], stackBranch: st
     umbrellas: pullRequests(headRefName: ${q(stackBranch)}, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number title url state isDraft createdAt mergedAt closedAt mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }
     stackMerged: pullRequests(baseRefName: ${q(stackBranch)}, states: MERGED, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title url mergedAt headRefName } }
     merged: pullRequests(states: MERGED, first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title url mergedAt baseRefName headRefName } }
-    donePrs: pullRequests(states: [CLOSED, MERGED], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url state headRefName } }
     openIssues: issues(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { totalCount nodes { number title url createdAt updatedAt labels(first: 20) { nodes { name } } } }
     closedIssues: issues(states: CLOSED, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}, filterBy: {since: ${q(since)}}) { nodes { number title url closedAt stateReason labels(first: 20) { nodes { name } } } }
   }`;
@@ -110,6 +110,8 @@ export type OverviewInput = {
   webhookError?: WebhookError | null;
   /** pipelineFaults(), not filtered by repo scope: they're about the pipeline, not a repo. */
   pipelineFaults?: PipelineFault[];
+  /** The review issues' agent PRs (taskPrsFrom), keyed `<repo lowercased>#<issue>`. Missing ones get the plain review item. */
+  taskPrs?: Record<string, TaskPrInfo>;
 };
 
 // ---------------------------------------------------------------- building it
@@ -131,19 +133,40 @@ export const umbrellaInfo = (p: any): UmbrellaInfo => ({
   checks: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
 });
 
+/** The agent:review issues whose agent PR the overview looks up (taskPrQuery): every review hit but queued follow-ups. */
+export function reviewTargets(cfg: Config, gh: Record<string, any> | null): { repo: string; issue: number }[] {
+  const seen = new Map<string, { repo: string; issue: number }>();
+  searchScopes(cfg).forEach((_, j) => {
+    for (const n of gh?.[`review${j}`]?.nodes ?? []) {
+      const repo = n?.repository?.nameWithOwner;
+      if (!repo || typeof n.number !== "number" || queuedFollowUp(labelsOf(n))) continue;
+      seen.set(`${lc(repo)}#${n.number}`, { repo, issue: n.number });
+    }
+  });
+  return [...seen.values()];
+}
+
 /**
- * The newest agent PR for task issue `n` from a repo's block: its open PRs plus its recently closed or merged ones
- * (donePrs). undefined when the block is missing, and when only a closed or merged PR was seen but the open PRs were
- * cut off: an open one might be among those not fetched, so it is left to the plain review item.
+ * The second GraphQL call (#115): every PR from each review issue's task branch, by exact head name (t0, t1, …), so
+ * the newest one is found however many other PRs the repo has. Only made when there are review issues.
  */
-export function taskPrFrom(block: any, n: number): TaskPrInfo | undefined {
-  if (!block) return undefined;
-  const head = taskBranch(n);
-  const open = (block.openPrs?.nodes ?? []).filter((p: any) => p?.headRefName === head).map((p: any) => ({ ...p, state: "OPEN" }));
-  const done = (block.donePrs?.nodes ?? []).filter((p: any) => p?.headRefName === head);
-  const pr = pickTaskPr([...open, ...done]);
-  const openCut = (block.openPrs?.totalCount ?? 0) > (block.openPrs?.nodes?.length ?? 0);
-  return pr && pr.state !== "OPEN" && openCut ? undefined : pr;
+export function taskPrQuery(targets: { repo: string; issue: number }[]): string {
+  const blocks = targets.map(({ repo, issue }, i) => {
+    const [owner, name] = repo.split("/");
+    return `t${i}: repository(owner: ${q(owner)}, name: ${q(name)}) { pullRequests(headRefName: ${q(taskBranch(issue))}, first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url state isCrossRepository } } }`;
+  });
+  return `query {\n  ${blocks.join("\n  ")}\n}`;
+}
+
+/** taskPrQuery's answer as `<repo lowercased>#<issue>` → the PR to report (pickTaskPr). A target GitHub didn't answer for is left out. */
+export function taskPrsFrom(targets: { repo: string; issue: number }[], data: Record<string, any> | null): Record<string, TaskPrInfo> {
+  const out: Record<string, TaskPrInfo> = {};
+  targets.forEach(({ repo, issue }, i) => {
+    const nodes = data?.[`t${i}`]?.pullRequests?.nodes;
+    const pr = Array.isArray(nodes) ? pickTaskPr(nodes) : undefined;
+    if (pr) out[`${lc(repo)}#${issue}`] = pr;
+  });
+  return out;
 }
 
 export function jobView(j: Job, cfg: Config, now: number): JobView {
@@ -196,7 +219,7 @@ export function buildOverview(inp: OverviewInput): Overview {
         const open = (blockOf(repo)?.umbrellas?.nodes ?? []).find((p: any) => p.state === "OPEN");
         return open ? umbrellaInfo(open) : undefined;
       },
-      taskPrFor: (repo, n) => taskPrFrom(blockOf(repo), n),
+      taskPrFor: (repo, n) => inp.taskPrs?.[`${lc(repo)}#${n}`],
       excluded: (repo) => isExcluded(cfg, repo), stackCap: cfg.maxStackedPerRepo, now,
     })
     // Without GitHub only the local part of the digest's list is known.
@@ -338,9 +361,17 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   } catch (e) {
     ghErrors = [{ message: (e as Error).message }];
   }
+  // The review issues' agent PRs, in one more call. If it fails, those items stay plain.
+  let taskPrs: Record<string, TaskPrInfo> = {};
+  const targets = reviewTargets(cfg, gh);
+  if (targets.length) {
+    try {
+      taskPrs = taskPrsFrom(targets, graphql(taskPrQuery(targets)).data);
+    } catch {}
+  }
   const jobs = listJobs();
   return buildOverview({
-    cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs, state,
+    cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs, state, taskPrs,
     pending: Object.fromEntries(Object.entries(pendingDecisions()).filter(([r]) => !isExcluded(cfg, r))),
     paused: existsSync(PATHS.paused), configured: !!webhook, webhookError: activeWebhookError(stored, webhook), ciBlocked: recentCiBlocked(readCiBlocked(), now),
     pipelineFaults: faultsFrom(readJson<Record<string, any>>(PATHS.status, {}), stored, jobs, now),
