@@ -3,7 +3,7 @@ import { PATHS, searchScopes, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
-import { openUmbrella, searchOpenIssues, type IssueRef } from "./github";
+import { openUmbrella, searchOpenIssues, taskPr, type IssueRef } from "./github";
 import { readCiBlocked, recentCiBlocked } from "./prwait";
 import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
@@ -28,6 +28,17 @@ export function faultLines(faults: PipelineFault[]): string[] {
 export function stuckLines(items: Attention[]): string[] {
   return items.filter((a) => a.stuck?.length).map((a) =>
     `- **${a.repo}**: ${a.url ? `[umbrella PR #${a.number}](${a.url})` : "the stack"} is stuck: ${a.detail}. ${a.action}.`);
+}
+
+/**
+ * The digest's line for a review attention item: the agent PR waiting (linked when known), or, when it was closed or
+ * merged (`detail` set), what became of it and what to do with the issue instead.
+ */
+export function reviewLine(a: Attention): string {
+  const head = `- [${a.repo}#${a.number}](${a.url}) ${a.title}`;
+  const pr = a.pr ? `[PR #${a.pr.number}](${a.pr.url})` : "";
+  if (a.detail) return `${head} — ${a.pr ? a.detail.replace(`PR #${a.pr.number}`, pr) : a.detail}. ${a.action}.`;
+  return `${head} — agent ${pr || "PR"} waiting for you`;
 }
 
 const finishedMs = (j: Job) => Date.parse(j.finishedAt ?? "") || 0;
@@ -103,6 +114,8 @@ export type DigestIO = {
   readWebhook: typeof readWebhook;
   isPaused: () => boolean;
   openUmbrella: typeof openUmbrella;
+  /** The newest agent PR for an agent:review issue; undefined when none, or when gh fails. One call per review issue. */
+  taskPr: (repo: string, issue: number) => ReturnType<typeof taskPr>;
   readCiBlocked: typeof readCiBlocked;
   freshRepoStates: typeof freshRepoStates;
 };
@@ -120,6 +133,7 @@ export const realDigestIO: DigestIO = {
   readWebhook,
   isPaused: () => existsSync(PATHS.paused),
   openUmbrella,
+  taskPr: (repo, issue) => taskPr(repo, issue),
   readCiBlocked,
   freshRepoStates,
 };
@@ -151,6 +165,7 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
     needs, review, stacked, decisions, repoStates: io.freshRepoStates(state.repos, state.repoCache?.repos ?? [], cfg, new Date(now)),
     ciBlocked: recentCiBlocked(io.readCiBlocked(), now),
     umbrellaFor: (repo) => io.openUmbrella(repo, cfg.stackBranch),
+    taskPrFor: (repo, issue) => io.taskPr(repo, issue),
     excluded: (repo) => isExcluded(cfg, repo),
     stackCap: cfg.maxStackedPerRepo,
     now,
@@ -158,7 +173,7 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
   const stuck = of("umbrella").filter((a) => a.stuck);
   const needsYou = [...of("needs-human"), ...of("local-checkout"), ...of("ci-blocked")];
-  const faults = faultsFrom(status, state, jobs, now, hours);
+  const faults = faultsFrom(status, state, jobs, now, hours, (repo) => isExcluded(cfg, repo));
   out.push(`## ⚠️ Needs you (${faults.length + needsYou.length + stuck.length})`, ...faultLines(faults));
   for (const a of needsYou) {
     out.push(a.kind === "needs-human"
@@ -180,7 +195,7 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
 
   out.push(`## 👀 Ready for your review`);
   for (const a of of("umbrella")) out.push(a.url ? `- **${a.repo}**: [${a.title}](${a.url}) — merge to land them` : `- **${a.repo}**: ${a.title} (umbrella PR not open yet)`);
-  for (const a of of("review")) out.push(`- [${a.repo}#${a.number}](${a.url}) ${a.title} — agent PR waiting for you`);
+  for (const a of of("review")) out.push(reviewLine(a));
   if (!of("umbrella").length && !of("review").length) out.push("- nothing");
   out.push("");
 

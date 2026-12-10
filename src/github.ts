@@ -182,6 +182,55 @@ export function openUmbrella(repo: string, head: string): { number: number; url:
   return pr ? { number: pr.number, url: pr.url, createdAt: pr.createdAt, mergeable: pr.mergeable, checks: rollupState(pr.statusCheckRollup) } : undefined;
 }
 
+/** The newest agent PR for a task issue (head `agent/task-<n>`), as GitHub reports it. */
+export type TaskPrInfo = { number: number; url: string; state: "OPEN" | "CLOSED" | "MERGED" };
+
+/** The branch a task job pushes its PR from. */
+export const taskBranch = (issue: number) => `agent/task-${issue}`;
+
+/**
+ * The PR to report for an issue from the PRs found on its task branch: an open one if there is one (that's the one
+ * waiting), else the newest. PRs from a fork (isCrossRepository) aren't the agent's, whatever their branch is called,
+ * and nodes without a known state are ignored.
+ */
+export function pickTaskPr(prs: { number: number; url: string; state: string; isCrossRepository?: boolean }[]): TaskPrInfo | undefined {
+  const known = prs.filter((p) => typeof p?.number === "number" && !p.isCrossRepository && ["OPEN", "CLOSED", "MERGED"].includes(p.state)) as TaskPrInfo[];
+  const pr = known.sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number)[0];
+  return pr ? { number: pr.number, url: pr.url, state: pr.state } : undefined;
+}
+
+/** How long the digest waits for one review issue's PR lookup before showing the plain item. */
+export const TASK_PR_TIMEOUT_MS = 20_000;
+
+/** How many PRs one task branch's lookup reads. */
+export const TASK_PR_LIMIT = 10;
+
+/**
+ * pickTaskPr for a lookup that may have been cut off: when it returned fewer PRs than the branch has (`total`), an
+ * open one may be among those not read, so a closed or merged pick is withheld (undefined: the plain item).
+ */
+export function pickTaskPrFrom(prs: Parameters<typeof pickTaskPr>[0], total: number): TaskPrInfo | undefined {
+  const pr = pickTaskPr(prs);
+  return pr && pr.state !== "OPEN" && total > prs.length ? undefined : pr;
+}
+
+/**
+ * The newest agent PR for task issue `issue` (head agent/task-<issue>, any state; pickTaskPr), for the digest's review
+ * items. undefined when there is none, when gh fails or takes longer than TASK_PR_TIMEOUT_MS, and when the branch has
+ * more PRs than were read and none of them open (pickTaskPrFrom): the caller then shows the plain item.
+ */
+export function taskPr(repo: string, issue: number, exec: (cmd: string[]) => Result = (cmd) => run(cmd, { timeoutMs: TASK_PR_TIMEOUT_MS })): TaskPrInfo | undefined {
+  const r = exec(["gh", "pr", "list", "--repo", repo, "--head", taskBranch(issue), "--state", "all", "--json", "number,url,state,isCrossRepository", "--limit", String(TASK_PR_LIMIT + 1)]);
+  if (r.code !== 0) return undefined;
+  try {
+    const prs = JSON.parse(r.stdout);
+    // One more than we read tells us whether there are more than TASK_PR_LIMIT.
+    return Array.isArray(prs) ? pickTaskPrFrom(prs.slice(0, TASK_PR_LIMIT), prs.length) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function prView(repo: string, n: number): PrInfo & { mergeable: string } {
   return JSON.parse(
     runOk(["gh", "pr", "view", String(n), "--repo", repo, "--json", "number,url,state,headRefOid,baseRefName,headRefName,mergeable"]),

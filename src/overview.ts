@@ -3,7 +3,7 @@ import { PATHS, searchScopes, type Config } from "./config";
 import { localHolds, ownerAttention, queuedFollowUp, type Attention, type UmbrellaInfo } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
-import { graphql, type IssueRef } from "./github";
+import { graphql, pickTaskPrFrom, taskBranch, TASK_PR_LIMIT, type GraphqlResult, type IssueRef, type TaskPrInfo } from "./github";
 import { freshRepoStates } from "./localsync";
 import { readCiBlocked, recentCiBlocked, type CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
@@ -13,7 +13,8 @@ import { ACTIVE, activeWebhookError, listJobs, loadState, readJson, type Job, ty
 /**
  * `agentctl overview --json`: the whole pipeline per in-scope repo, for the quota dashboard.
  * Read-only: it never writes state.json, decisions.json, decisions-index.json or job records, and never
- * edits GitHub. All GitHub data comes from one batched GraphQL call. "Needs you" is `ownerAttention`,
+ * edits GitHub. All GitHub data comes from one batched GraphQL call, plus one more for the agent PRs of agent:review
+ * issues when there are any. "Needs you" is `ownerAttention`,
  * the same function the digest renders, fed from the same label searches.
  */
 
@@ -109,6 +110,8 @@ export type OverviewInput = {
   webhookError?: WebhookError | null;
   /** pipelineFaults(), not filtered by repo scope: they're about the pipeline, not a repo. */
   pipelineFaults?: PipelineFault[];
+  /** The review issues' agent PRs (taskPrsFrom), keyed `<repo lowercased>#<issue>`. Missing ones get the plain review item. */
+  taskPrs?: Record<string, TaskPrInfo>;
 };
 
 // ---------------------------------------------------------------- building it
@@ -129,6 +132,52 @@ export const umbrellaInfo = (p: any): UmbrellaInfo => ({
   number: p.number, url: p.url, createdAt: p.createdAt, mergeable: p.mergeable,
   checks: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
 });
+
+/**
+ * The agent:review issues whose agent PR the overview looks up (taskPrQuery): the review hits in the overview's repos
+ * (`inScope`), minus excluded repos and queued follow-ups, so nothing is read for a repo the overview doesn't show.
+ */
+export function reviewTargets(cfg: Config, gh: Record<string, any> | null, inScope: string[]): { repo: string; issue: number }[] {
+  const scope = new Set(inScope.map(lc));
+  const seen = new Map<string, { repo: string; issue: number }>();
+  searchScopes(cfg).forEach((_, j) => {
+    for (const n of gh?.[`review${j}`]?.nodes ?? []) {
+      const repo = n?.repository?.nameWithOwner;
+      if (!repo || typeof n.number !== "number" || queuedFollowUp(labelsOf(n))) continue;
+      if (!scope.has(lc(repo)) || isExcluded(cfg, repo)) continue;
+      seen.set(`${lc(repo)}#${n.number}`, { repo, issue: n.number });
+    }
+  });
+  return [...seen.values()];
+}
+
+/**
+ * The second GraphQL call (#115): every PR from each review issue's task branch, by exact head name (t0, t1, …), so
+ * the newest one is found however many other PRs the repo has. Only made when there are review issues.
+ */
+export function taskPrQuery(targets: { repo: string; issue: number }[]): string {
+  const blocks = targets.map(({ repo, issue }, i) => {
+    const [owner, name] = repo.split("/");
+    return `t${i}: repository(owner: ${q(owner)}, name: ${q(name)}) { pullRequests(headRefName: ${q(taskBranch(issue))}, first: ${TASK_PR_LIMIT}, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { number url state isCrossRepository } } }`;
+  });
+  return `query {\n  ${blocks.join("\n  ")}\n}`;
+}
+
+/**
+ * taskPrQuery's answer as `<repo lowercased>#<issue>` → the PR to report (pickTaskPrFrom). A target GitHub didn't
+ * answer for, or reported an error on, is left out, so it gets the plain item.
+ */
+export function taskPrsFrom(targets: { repo: string; issue: number }[], data: Record<string, any> | null, errors: GraphqlResult["errors"] = []): Record<string, TaskPrInfo> {
+  const out: Record<string, TaskPrInfo> = {};
+  const failed = new Set(errors.map((e) => e.path?.[0]));
+  targets.forEach(({ repo, issue }, i) => {
+    const prs = data?.[`t${i}`]?.pullRequests;
+    const nodes = prs?.nodes;
+    const pr = Array.isArray(nodes) && !failed.has(`t${i}`) ? pickTaskPrFrom(nodes, prs.totalCount ?? nodes.length) : undefined;
+    if (pr) out[`${lc(repo)}#${issue}`] = pr;
+  });
+  return out;
+}
 
 export function jobView(j: Job, cfg: Config, now: number): JobView {
   const beat = Date.parse(j.heartbeatAt ?? j.startedAt ?? j.createdAt);
@@ -180,6 +229,7 @@ export function buildOverview(inp: OverviewInput): Overview {
         const open = (blockOf(repo)?.umbrellas?.nodes ?? []).find((p: any) => p.state === "OPEN");
         return open ? umbrellaInfo(open) : undefined;
       },
+      taskPrFor: (repo, n) => inp.taskPrs?.[`${lc(repo)}#${n}`],
       excluded: (repo) => isExcluded(cfg, repo), stackCap: cfg.maxStackedPerRepo, now,
     })
     // Without GitHub only the local part of the digest's list is known.
@@ -321,11 +371,20 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   } catch (e) {
     ghErrors = [{ message: (e as Error).message }];
   }
+  // The review issues' agent PRs, in one more call. If it fails, those items stay plain.
+  let taskPrs: Record<string, TaskPrInfo> = {};
+  const targets = reviewTargets(cfg, gh, repos.map((r) => r.slug));
+  if (targets.length) {
+    try {
+      const r = graphql(taskPrQuery(targets));
+      taskPrs = taskPrsFrom(targets, r.data, r.errors);
+    } catch {}
+  }
   const jobs = listJobs();
   return buildOverview({
-    cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs, state,
+    cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs, state, taskPrs,
     pending: Object.fromEntries(Object.entries(pendingDecisions()).filter(([r]) => !isExcluded(cfg, r))),
     paused: existsSync(PATHS.paused), configured: !!webhook, webhookError: activeWebhookError(stored, webhook), ciBlocked: recentCiBlocked(readCiBlocked(), now),
-    pipelineFaults: faultsFrom(readJson<Record<string, any>>(PATHS.status, {}), stored, jobs, now),
+    pipelineFaults: faultsFrom(readJson<Record<string, any>>(PATHS.status, {}), stored, jobs, now, undefined, (repo) => isExcluded(cfg, repo)),
   });
 }

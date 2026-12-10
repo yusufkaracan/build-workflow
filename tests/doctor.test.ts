@@ -344,6 +344,7 @@ describe("doctor: pipeline faults and repos on hold", () => {
     "decision-unrecorded": { loadState: () => ({ decisionFailures: { "octo/app#9": { since: minsAgo(45), lastAt: minsAgo(15), count: 2, error: "gh issue close 9 failed (1): HTTP 502" } } }) },
     "codex-review-failing": { loadState: () => ({ codexReview: { failure: { since: minsAgo(300), lastAt: minsAgo(20), count: 2, exit: 1, viaProxy: true, error: "stream error: error sending request for url (<url>)" } } }) },
     "live-checkout-behind": { loadState: () => ({ liveCheckout: { checkedAt: minsAgo(10), path: "/srv/build-workflow", branch: "main", defaultBranch: "main", head: "a".repeat(40), target: "b".repeat(40), behind: 10, dirty: false, behindSince: minsAgo(25 * 60) } }) },
+    "repo-lookup-failing": { loadState: () => ({ repoCache: { at: minsAgo(5), repos: [{ slug: "octo/app", localPath: "/grind/app", defaultBranch: "master", hasWorkflows: false, pushedAt: "", eligible: true, lookupFailedSince: minsAgo(90), lookupError: "HTTP 502: Bad Gateway" }] } }) },
     "tick-failing": { loadState: () => ({ tickFailure: { since: minsAgo(25), lastAt: minsAgo(5), count: 3, error: "gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit" } }) },
   };
   /** The faults the digest and overview compute from the same inputs. */

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bucketByLabel, commentChecked, editLabels, ensureLabels, LABELS, labelSearchCommand, searchOpenIssuesByLabels, type IssueRef } from "../src/github";
+import { bucketByLabel, commentChecked, editLabels, ensureLabels, LABELS, labelSearchCommand, searchOpenIssuesByLabels, taskPr, type IssueRef } from "../src/github";
 import type { Result } from "../src/sh";
 
 const FIVE = ["agent:decision", "agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
@@ -177,5 +177,31 @@ describe("commentChecked", () => {
     commentChecked("o/r", 5, "🤖 hi", (cmd, opts) => (sent.push({ cmd, input: opts.input }), { code: 0, stdout: "", stderr: "" }));
     expect(sent).toEqual([{ cmd: ["gh", "issue", "comment", "5", "--repo", "o/r", "--body-file", "-"], input: "🤖 hi" }]);
     expect(() => commentChecked("o/r", 5, "x", () => ({ code: 1, stdout: "", stderr: "HTTP 403: Resource not accessible\nmore" }))).toThrow("comment on o/r#5 failed: HTTP 403: Resource not accessible");
+  });
+});
+
+describe("taskPr (the digest's lookup for a review issue's agent PR, #115)", () => {
+  test("asks gh for every PR from agent/task-<n>, any state, and reports the open one or else the newest", () => {
+    const gh = fakeGh({ stdout: JSON.stringify([{ number: 120, url: "u120", state: "OPEN", isCrossRepository: true }, { number: 113, url: "https://github.com/o/r/pull/113", state: "CLOSED", isCrossRepository: false }, { number: 90, url: "u90", state: "MERGED", isCrossRepository: false }]) });
+    expect(taskPr("o/r", 112, gh.exec)).toEqual({ number: 113, url: "https://github.com/o/r/pull/113", state: "CLOSED" }); // #120 is a fork's branch of the same name
+    expect(gh.calls).toEqual([["gh", "pr", "list", "--repo", "o/r", "--head", "agent/task-112", "--state", "all", "--json", "number,url,state,isCrossRepository", "--limit", "11"]]);
+  });
+
+  test("none, a failing gh, or output that isn't a list: undefined, so the item stays as it is", () => {
+    expect(taskPr("o/r", 5, fakeGh({ stdout: "[]" }).exec)).toBeUndefined();
+    for (const fail of [RATE_LIMIT, BAD_TOKEN, { code: 1, stderr: "error connecting to api.github.com" }]) expect(taskPr("o/r", 5, fakeGh(fail).exec)).toBeUndefined();
+    expect(taskPr("o/r", 5, fakeGh({ stdout: "not json" }).exec)).toBeUndefined();
+    expect(taskPr("o/r", 5, fakeGh({ stdout: "{}" }).exec)).toBeUndefined();
+    expect(taskPr("o/r", 5, fakeGh({ code: 124 }).exec)).toBeUndefined(); // what run() returns when the timeout kills gh
+  });
+
+  test("more PRs on the branch than read (11 returned for a limit of 10): a closed or merged pick is withheld, an open one isn't", () => {
+    const many = (open: boolean) => JSON.stringify(Array.from({ length: 11 }, (_, i) => ({ number: 100 - i, url: `u${100 - i}`, state: open && i === 3 ? "OPEN" : "CLOSED", isCrossRepository: false })));
+    expect(taskPr("o/r", 5, fakeGh({ stdout: many(false) }).exec)).toBeUndefined();
+    expect(taskPr("o/r", 5, fakeGh({ stdout: many(true) }).exec)).toEqual({ number: 97, url: "u97", state: "OPEN" });
+    // Exactly 10: the whole branch was read, so the newest closed one is reported.
+    const ten = JSON.stringify(Array.from({ length: 10 }, (_, i) => ({ number: 100 - i, url: `u${100 - i}`, state: "CLOSED", isCrossRepository: false })));
+    expect(taskPr("o/r", 5, fakeGh({ stdout: ten }).exec)).toEqual({ number: 100, url: "u100", state: "CLOSED" });
+
   });
 });

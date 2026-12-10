@@ -95,6 +95,17 @@ describe("agentctl status: faults and holds", () => {
     ]);
   });
 
+  test("localSignals: a repo whose gh repo view keeps failing lists repo-lookup-failing under faults, with the gh commands", () => {
+    const repoCache = { at: minsAgo(5), repos: [{ slug: "octo/app", localPath: "/grind/app", defaultBranch: "master", hasWorkflows: false, pushedAt: "", eligible: true, lookupFailedSince: minsAgo(70), lookupError: "HTTP 502" }] };
+    const { faults } = localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {}, repoCache } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW });
+    expect(signalLines(sig({ faults }))).toEqual([
+      "faults:",
+      "  GitHub lookups of octo/app keep failing — Run `gh auth status`, then `gh repo view octo/app` to see the error",
+    ]);
+    const excluded = localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {}, repoCache } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW, excluded: (r) => r === "octo/app" });
+    expect(excluded.faults).toEqual([]);
+  });
+
   test("localSignals: failing ticks list tick-failing under faults, not pump-not-ticking", () => {
     const tickFailure = { since: minsAgo(50), lastAt: minsAgo(5), count: 5, error: "gh: HTTP 401: Bad credentials" };
     const { faults } = localSignals({ status: () => ({ at: minsAgo(50) }), state: { repos: {}, tickFailure } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW });
