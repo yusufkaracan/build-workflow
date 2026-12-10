@@ -385,6 +385,6 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
     cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs, state, taskPrs,
     pending: Object.fromEntries(Object.entries(pendingDecisions()).filter(([r]) => !isExcluded(cfg, r))),
     paused: existsSync(PATHS.paused), configured: !!webhook, webhookError: activeWebhookError(stored, webhook), ciBlocked: recentCiBlocked(readCiBlocked(), now),
-    pipelineFaults: faultsFrom(readJson<Record<string, any>>(PATHS.status, {}), stored, jobs, now),
+    pipelineFaults: faultsFrom(readJson<Record<string, any>>(PATHS.status, {}), stored, jobs, now, undefined, (repo) => isExcluded(cfg, repo)),
   });
 }

@@ -11,7 +11,7 @@ import type { Job, State } from "./store";
 export type LocalInputs = {
   /** status.json, as read. */
   status: () => Record<string, any>;
-  state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout"> & { repos?: State["repos"] };
+  state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache"> & { repos?: State["repos"] };
   jobs: () => Job[];
   /** ci-blocked.json, as read: recentCiBlocked picks what still counts. */
   ciBlocked: () => CiBlocked;
@@ -39,7 +39,7 @@ const message = (e: unknown) => (e as Error)?.message ?? String(e);
 export function localSignals(inp: LocalInputs): LocalSignals {
   const out: LocalSignals = { faults: [], holds: [], holdErrors: [] };
   try {
-    out.faults = faultsFrom(inp.status(), inp.state, inp.jobs(), inp.now).filter((f) => f.kind !== "self-update");
+    out.faults = faultsFrom(inp.status(), inp.state, inp.jobs(), inp.now, undefined, inp.excluded).filter((f) => f.kind !== "self-update");
   } catch (e) {
     out.faultError = `couldn't read the pipeline's state (${message(e)})`;
   }
