@@ -62,6 +62,14 @@ export type RepoInfo = {
   pushedAt: string;
   eligible: boolean;
   reason?: string;
+  /**
+   * Set while `gh repo view` keeps failing for this repo (src/repos.ts discoverRepos): the ISO time of the first failure
+   * in the current streak, kept across scans and cleared by a successful view. The rest of the entry is then the last
+   * good one (or the ineligible placeholder, if the repo was never viewed successfully).
+   */
+  lookupFailedSince?: string;
+  /** The last failed `gh repo view`'s error (its first line, credentials redacted), while `lookupFailedSince` is set. */
+  lookupError?: string;
 };
 
 export type State = {

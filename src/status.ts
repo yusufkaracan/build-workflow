@@ -11,7 +11,7 @@ import type { Job, State } from "./store";
 export type LocalInputs = {
   /** status.json, as read. */
   status: () => Record<string, any>;
-  state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout"> & { repos?: State["repos"] };
+  state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache"> & { repos?: State["repos"] };
   jobs: () => Job[];
   /** ci-blocked.json, as read: recentCiBlocked picks what still counts. */
   ciBlocked: () => CiBlocked;

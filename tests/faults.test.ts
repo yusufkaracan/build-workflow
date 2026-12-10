@@ -313,6 +313,14 @@ describe("faultsFrom (what the digest and overview feed it)", () => {
     expect(faultsFrom({ at: minAgo(5) }, { codexReview }, [], NOW).map((x) => x.kind)).toEqual(["codex-review-failing"]);
     expect(faultsFrom({ at: minAgo(5) }, { codexReview: { lastOkAt: minAgo(1) } }, [], NOW)).toEqual([]);
   });
+  test("reads state's repoCache: a repo whose gh repo view has failed for an hour", () => {
+    const repo = { slug: "o/a", localPath: "/g/a", defaultBranch: "master", hasWorkflows: false, pushedAt: "", eligible: true, lookupFailedSince: minAgo(61), lookupError: "HTTP 502" };
+    const [f] = faultsFrom({ at: minAgo(5) }, { repoCache: { at: minAgo(5), repos: [repo] } }, [], NOW);
+    expect(f).toMatchObject({ kind: "repo-lookup-failing", severity: "warn" });
+    // The digest marks it as a warning, like the other warn faults.
+    expect(faultLines([f])[0]).toStartWith("- ⚠️ **Pipeline: GitHub lookups of o/a keep failing.** o/a since");
+    expect(faultsFrom({ at: minAgo(5) }, { repoCache: { at: minAgo(5), repos: [{ ...repo, lookupFailedSince: minAgo(59) }] } }, [], NOW)).toEqual([]);
+  });
   test("reads state's stuckWorktrees", () => {
     const stuck: StuckWorktree[] = [{ path: "/x/j1", jobId: "j1", error: "EACCES", since: minAgo(90) }];
     expect(faultsFrom({ at: minAgo(5) }, { stuckWorktrees: stuck }, [], NOW).map((x) => x.kind)).toEqual(["leftover-worktrees"]);

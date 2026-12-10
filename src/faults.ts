@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename } from "node:path";
 import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveCheckoutState } from "./livecheckout";
 import { pendingRetry, recheckNote, retryNote, short, type SelfUpdateState } from "./selfupdate";
-import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./store";
+import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWorktree, TickFailure } from "./store";
 
 /**
  * Faults of the pipeline itself, as opposed to the per-repo "Needs you" items in `src/attention.ts`.
@@ -24,9 +24,11 @@ import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, Ti
  *                      retired model, an expired Codex login), so no cross-provider review happens; a success clears it
  *  - live-checkout-behind: with self-update off, the checkout the pipeline runs from has been behind its origin's default
  *                      branch for LIVE_CHECKOUT_BEHIND_HOURS, so merged code isn't running; a pull clears it
+ *  - repo-lookup-failing: `gh repo view` has failed for a repo for REPO_LOOKUP_FAILING_MINUTES (src/repos.ts keeps its
+ *                      last good entry meanwhile, or none if it never had one); a warning, a successful view clears it
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -65,6 +67,8 @@ export const DECISION_FAILURES_THRESHOLD = 2;
 export const DECISION_FAILURE_MINUTES = 30;
 /** This many Codex reviews in a row must have failed before it's a fault: reviews are infrequent, and one can fail on its own. */
 export const CODEX_REVIEW_FAILURES_THRESHOLD = 2;
+/** A repo's `gh repo view` must have kept failing this long before it's a fault: the scan retries every ~10 min. */
+export const REPO_LOOKUP_FAILING_MINUTES = 60;
 
 export type FaultInput = {
   now: number;
@@ -94,6 +98,8 @@ export type FaultInput = {
   codexReviewFailure?: CodexReviewFailure;
   /** state.json's `liveCheckout` (src/livecheckout.ts). The pump drops it while `selfUpdate` is on. */
   liveCheckout?: LiveCheckoutState;
+  /** state.json's `repoCache.repos` (src/repos.ts): entries with `lookupFailedSince` are failing their `gh repo view`. */
+  repos?: RepoInfo[];
 };
 
 const MIN = 60_000;
@@ -290,6 +296,24 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       since: lc.behindSince!,
     });
   }
+
+  const failing = (inp.repos ?? [])
+    .filter((r) => r.lookupFailedSince && Number.isFinite(Date.parse(r.lookupFailedSince)) && now - Date.parse(r.lookupFailedSince) >= REPO_LOOKUP_FAILING_MINUTES * MIN)
+    .sort((a, b) => a.lookupFailedSince!.localeCompare(b.lookupFailedSince!));
+  if (failing.length) {
+    const kept = (r: RepoInfo) => (r.eligible
+      ? "its last good entry is kept"
+      : r.reason?.startsWith("gh repo view failed") ? "never looked up successfully, so it gets no jobs" : `its last entry is kept: ${clean(r.reason ?? "", 60)}`);
+    out.push({
+      kind: "repo-lookup-failing",
+      title: failing.length === 1 ? `GitHub lookups of ${failing[0].slug} keep failing` : `GitHub lookups of ${failing.length} repos keep failing`,
+      detail: failing.slice(0, 5).map((r) => `${r.slug} since ${utc(r.lookupFailedSince!)} (${kept(r)}): ${clean(r.lookupError ?? "", 120) || "no error recorded"}`).join("; ")
+        + `${failing.length > 5 ? `; and ${failing.length - 5} more` : ""}; the pump retries every ~${PUMP_INTERVAL_MINUTES} min`,
+      action: `Run \`gh auth status\`, then \`gh repo view ${shq(failing[0].slug)}\` to see the error`,
+      since: failing[0].lookupFailedSince!,
+      severity: "warn",
+    });
+  }
   return out;
 }
 
@@ -430,7 +454,7 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
 export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
 
 /** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
@@ -442,6 +466,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     decisionFailures: state.decisionFailures,
     codexReviewFailure: state.codexReview?.failure,
     liveCheckout: state.liveCheckout,
+    repos: state.repoCache?.repos,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }
