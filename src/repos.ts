@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { ownedOrContributed, REPO_ROOT, type Config } from "./config";
 import { firstErrorLine } from "./faults";
 import { run, type Result } from "./sh";
-import type { RepoInfo, State } from "./store";
+import { viewedOk, type RepoInfo, type State } from "./store";
 
 const CACHE_MS = 6 * 3_600_000;
 /** The cache life while any repo's `gh repo view` is failing: about one pump tick. */
@@ -80,11 +80,6 @@ export type DiscoverOpts = {
   view?: RepoView;
   now?: number;
 };
-
-/** The reasons an entry gets from a successful `gh repo view` (the rest come before the view, or from a failed one). */
-const VIEWED_REASON = /^(?:archived|issues are disabled|permission .*)$/;
-/** Whether an entry came from a successful `gh repo view`: only those are worth keeping when a later view fails. */
-const viewedOk = (r: RepoInfo) => r.eligible || VIEWED_REASON.test(r.reason ?? "");
 
 /**
  * Repos cloned in grindDir whose origin the owner controls, checked against GitHub. When `gh repo view` fails for one

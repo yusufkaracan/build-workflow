@@ -39,7 +39,7 @@ const message = (e: unknown) => (e as Error)?.message ?? String(e);
 export function localSignals(inp: LocalInputs): LocalSignals {
   const out: LocalSignals = { faults: [], holds: [], holdErrors: [] };
   try {
-    out.faults = faultsFrom(inp.status(), inp.state, inp.jobs(), inp.now).filter((f) => f.kind !== "self-update");
+    out.faults = faultsFrom(inp.status(), inp.state, inp.jobs(), inp.now, undefined, inp.excluded).filter((f) => f.kind !== "self-update");
   } catch (e) {
     out.faultError = `couldn't read the pipeline's state (${message(e)})`;
   }

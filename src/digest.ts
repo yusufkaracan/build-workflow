@@ -173,7 +173,7 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
   const stuck = of("umbrella").filter((a) => a.stuck);
   const needsYou = [...of("needs-human"), ...of("local-checkout"), ...of("ci-blocked")];
-  const faults = faultsFrom(status, state, jobs, now, hours);
+  const faults = faultsFrom(status, state, jobs, now, hours, (repo) => isExcluded(cfg, repo));
   out.push(`## ⚠️ Needs you (${faults.length + needsYou.length + stuck.length})`, ...faultLines(faults));
   for (const a of needsYou) {
     out.push(a.kind === "needs-human"

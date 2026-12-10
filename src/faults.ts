@@ -453,8 +453,12 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
 /** One line for a fault in `doctor` and `status`: `<title> — <action>`. */
 export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
 
-/** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+/**
+ * pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this.
+ * `excluded` (the config's exclude list) keeps repos out of scope now out of the repo-lookup fault, even before the
+ * cached repo list catches up.
+ */
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
@@ -466,7 +470,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     decisionFailures: state.decisionFailures,
     codexReviewFailure: state.codexReview?.failure,
     liveCheckout: state.liveCheckout,
-    repos: state.repoCache?.repos,
+    repos: excluded ? state.repoCache?.repos.filter((r) => !excluded(r.slug)) : state.repoCache?.repos,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }

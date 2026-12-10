@@ -45,6 +45,36 @@ describe("applying a reader's changes onto a newer state", () => {
     const target = { repoCache: { at: "3", repos: [{ slug: "a", eligible: false }] }, repos: { a: { localSync: { status: "in-sync", detail: "ok", at: "3" } } } };
     expect(apply(base, current, target)).toEqual(target);
   });
+  describe("a repo whose gh repo view failed in the kept scan", () => {
+    const repo = (over: object = {}) => ({ slug: "o/a", localPath: "/g/a", defaultBranch: "master", hasWorkflows: false, pushedAt: "", eligible: true, ...over });
+    const failing = (since: string, over: object = {}) => repo({ lookupFailedSince: since, lookupError: `502 at ${since}`, ...over });
+    const base = { repoCache: { at: "1", repos: [repo()] } };
+
+    test("keeps the streak's earlier start that another writer saved, and this scan's error", () => {
+      const saved = { repoCache: { at: "2", repos: [failing("T2")] } };
+      const ours = { repoCache: { at: "3", repos: [failing("T3")] } };
+      expect(apply(base, ours, saved)).toEqual({ repoCache: { at: "3", repos: [failing("T3", { lookupFailedSince: "T2" })] } });
+      // And the other way round: the saved scan is newer and kept, but our earlier failure starts the streak.
+      expect(apply(base, { repoCache: { at: "2", repos: [failing("T2")] } }, { repoCache: { at: "3", repos: [failing("T3")] } }))
+        .toEqual({ repoCache: { at: "3", repos: [failing("T3", { lookupFailedSince: "T2" })] } });
+    });
+
+    test("takes a newer successful view another writer saved over the entry it kept from an older scan", () => {
+      // Another writer's view found the repo archived after this scan loaded the list; this scan's view then failed.
+      const saved = { repoCache: { at: "2", repos: [repo({ eligible: false, reason: "archived", pushedAt: "P2" })] } };
+      const ours = { repoCache: { at: "3", repos: [failing("T3")] } };
+      expect(apply(base, ours, saved)).toEqual({ repoCache: { at: "3", repos: [failing("T3", { eligible: false, reason: "archived", pushedAt: "P2" })] } });
+      // An entry that never reached the view (excluded meanwhile) isn't a view to take.
+      const excluded = { repoCache: { at: "2", repos: [repo({ eligible: false, reason: "excluded in config", defaultBranch: "main" })] } };
+      expect(apply(base, ours, excluded)).toEqual(ours);
+    });
+
+    test("leaves a scan without failures, and a cleared failure, as they are", () => {
+      const saved = { repoCache: { at: "2", repos: [failing("T2")] } };
+      const ours = { repoCache: { at: "3", repos: [repo()] } };
+      expect(apply(base, ours, saved)).toEqual(ours);
+    });
+  });
   test("changes nothing when the reader changed nothing", () => {
     const s = { repos: { a: { lastPlannedAt: "1" } }, plansByDay: {} };
     expect(apply(s, structuredClone(s), { repos: {}, plansByDay: { d: 3 } })).toEqual({ repos: {}, plansByDay: { d: 3 } });

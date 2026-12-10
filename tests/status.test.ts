@@ -102,6 +102,8 @@ describe("agentctl status: faults and holds", () => {
       "faults:",
       "  GitHub lookups of octo/app keep failing — Run `gh auth status`, then `gh repo view octo/app` to see the error",
     ]);
+    const excluded = localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {}, repoCache } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW, excluded: (r) => r === "octo/app" });
+    expect(excluded.faults).toEqual([]);
   });
 
   test("localSignals: failing ticks list tick-failing under faults, not pump-not-ticking", () => {

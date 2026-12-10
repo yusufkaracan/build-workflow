@@ -320,6 +320,8 @@ describe("faultsFrom (what the digest and overview feed it)", () => {
     // The digest marks it as a warning, like the other warn faults.
     expect(faultLines([f])[0]).toStartWith("- ⚠️ **Pipeline: GitHub lookups of o/a keep failing.** o/a since");
     expect(faultsFrom({ at: minAgo(5) }, { repoCache: { at: minAgo(5), repos: [{ ...repo, lookupFailedSince: minAgo(59) }] } }, [], NOW)).toEqual([]);
+    // A repo the config excludes now isn't named, even before the cached list catches up.
+    expect(faultsFrom({ at: minAgo(5) }, { repoCache: { at: minAgo(5), repos: [repo] } }, [], NOW, undefined, (r) => r === "o/a")).toEqual([]);
   });
   test("reads state's stuckWorktrees", () => {
     const stuck: StuckWorktree[] = [{ path: "/x/j1", jobId: "j1", error: "EACCES", since: minAgo(90) }];
