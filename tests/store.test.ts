@@ -46,33 +46,45 @@ describe("applying a reader's changes onto a newer state", () => {
     expect(apply(base, current, target)).toEqual(target);
   });
   describe("a repo whose gh repo view failed in the kept scan", () => {
-    const repo = (over: object = {}) => ({ slug: "o/a", localPath: "/g/a", defaultBranch: "master", hasWorkflows: false, pushedAt: "", eligible: true, ...over });
-    const failing = (since: string, over: object = {}) => repo({ lookupFailedSince: since, lookupError: `502 at ${since}`, ...over });
-    const base = { repoCache: { at: "1", repos: [repo()] } };
+    // Times are "T<n>": a scan started at Tn views or fails at Tn.
+    const repo = (over: object = {}) => ({ slug: "o/a", localPath: "/g/a", defaultBranch: "master", hasWorkflows: false, pushedAt: "", eligible: true, viewedAt: "T1", ...over });
+    const failing = (since: string, err: string, over: object = {}) => repo({ lookupFailedSince: since, lookupError: err, ...over });
+    const scan = (at: string, r: object) => ({ repoCache: { at, repos: [r] } });
+    const base = scan("T1", repo());
+    /** The state on disk once both scans are saved, in either order: the result must not depend on it. */
+    const bothOrders = (a: ReturnType<typeof scan>, b: ReturnType<typeof scan>) => {
+      const ab = apply(base, b, apply(base, a, base));
+      const ba = apply(base, a, apply(base, b, base));
+      expect(ab).toEqual(ba);
+      return ab;
+    };
 
-    test("keeps the streak's earlier start that another writer saved, and this scan's error", () => {
-      const saved = { repoCache: { at: "2", repos: [failing("T2")] } };
-      const ours = { repoCache: { at: "3", repos: [failing("T3")] } };
-      expect(apply(base, ours, saved)).toEqual({ repoCache: { at: "3", repos: [failing("T3", { lookupFailedSince: "T2" })] } });
-      // And the other way round: the saved scan is newer and kept, but our earlier failure starts the streak.
-      expect(apply(base, { repoCache: { at: "2", repos: [failing("T2")] } }, { repoCache: { at: "3", repos: [failing("T3")] } }))
-        .toEqual({ repoCache: { at: "3", repos: [failing("T3", { lookupFailedSince: "T2" })] } });
+    test("keeps the streak's earlier start that the other scan recorded, and the later scan's error", () => {
+      expect(bothOrders(scan("T2", failing("T2", "e2")), scan("T3", failing("T3", "e3")))).toEqual(scan("T3", failing("T2", "e3")));
     });
 
-    test("takes a newer successful view another writer saved over the entry it kept from an older scan", () => {
-      // Another writer's view found the repo archived after this scan loaded the list; this scan's view then failed.
-      const saved = { repoCache: { at: "2", repos: [repo({ eligible: false, reason: "archived", pushedAt: "P2" })] } };
-      const ours = { repoCache: { at: "3", repos: [failing("T3")] } };
-      expect(apply(base, ours, saved)).toEqual({ repoCache: { at: "3", repos: [failing("T3", { eligible: false, reason: "archived", pushedAt: "P2" })] } });
+    test("takes the freshest successful view over an entry kept from an older list, in either save order", () => {
+      // T2's view found the repo archived; T3 started from the T1 list, its view failed, and it kept T1's eligible entry.
+      const archived = repo({ eligible: false, reason: "archived", pushedAt: "P2", viewedAt: "T2" });
+      expect(bothOrders(scan("T2", archived), scan("T3", failing("T3", "e3"))))
+        .toEqual(scan("T3", failing("T3", "e3", { eligible: false, reason: "archived", pushedAt: "P2", viewedAt: "T2" })));
       // An entry that never reached the view (excluded meanwhile) isn't a view to take.
-      const excluded = { repoCache: { at: "2", repos: [repo({ eligible: false, reason: "excluded in config", defaultBranch: "main" })] } };
-      expect(apply(base, ours, excluded)).toEqual(ours);
+      const excluded = repo({ eligible: false, reason: "excluded in config", defaultBranch: "main", viewedAt: undefined });
+      expect(apply(base, scan("T3", failing("T3", "e3")), scan("T2", excluded))).toEqual(scan("T3", failing("T3", "e3")));
+    });
+
+    test("doesn't join a failure from before a successful view to a streak after it", () => {
+      // A inherited an 11:00-style streak (T0) and saves late; B viewed fine at T5; C failed at T6 from B's list.
+      const a = scan("T4", failing("T0", "eA", { viewedAt: "T-1" }));
+      const c = scan("T6", failing("T6", "eC", { viewedAt: "T5" }));
+      expect(apply(base, a, c)).toEqual(c);
+      // The same with B saved in between and A last.
+      expect(apply(base, a, apply(base, c, scan("T5", repo({ viewedAt: "T5" }))))).toEqual(c);
     });
 
     test("leaves a scan without failures, and a cleared failure, as they are", () => {
-      const saved = { repoCache: { at: "2", repos: [failing("T2")] } };
-      const ours = { repoCache: { at: "3", repos: [repo()] } };
-      expect(apply(base, ours, saved)).toEqual(ours);
+      const ours = scan("T3", repo({ viewedAt: "T3" }));
+      expect(apply(base, ours, scan("T2", failing("T2", "e2")))).toEqual(ours);
     });
   });
   test("changes nothing when the reader changed nothing", () => {

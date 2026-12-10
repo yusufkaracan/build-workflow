@@ -83,7 +83,7 @@ export type DiscoverOpts = {
 
 /**
  * Repos cloned in grindDir whose origin the owner controls, checked against GitHub. When `gh repo view` fails for one
- * (a network blip, a GitHub 5xx, a rate limit), the repo keeps its last good entry from `opts.prev`, marked with
+ * (a network blip, a GitHub 5xx, a rate limit), the repo keeps its last good entry from `opts.prev` (with its `viewedAt`), marked with
  * `lookupFailedSince` (kept from the streak's first failure) and `lookupError`; never viewed successfully, it gets an
  * ineligible placeholder with the same marks. A successful view drops them.
  */
@@ -138,6 +138,7 @@ export function discoverRepos(cfg: Config, opts: DiscoverOpts = {}): RepoInfo[] 
       hasWorkflows: existsSync(join(localPath, ".github", "workflows")),
       pushedAt: j.pushedAt ?? "",
       eligible: true,
+      viewedAt: nowIso,
     };
     if (j.isArchived) Object.assign(info, { eligible: false, reason: "archived" });
     else if (!j.hasIssuesEnabled) Object.assign(info, { eligible: false, reason: "issues are disabled" });

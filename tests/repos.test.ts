@@ -56,8 +56,10 @@ describe("discoverRepos: a failed gh repo view", () => {
     expect(app.lookupError).not.toContain("https://"); // URLs stripped, like other recorded errors
     expect(bySlug(failed, "octo/lib").lookupFailedSince).toBeUndefined(); // the other repo is untouched
 
+    expect(app.viewedAt).toBe(iso(T0)); // the view its fields come from
+
     const again = discoverRepos(cfg, { prev: failed, view: fakeView().view, now: T0 + 20 * MIN });
-    expect(bySlug(again, "octo/app")).toEqual(bySlug(good, "octo/app"));
+    expect(bySlug(again, "octo/app")).toEqual({ ...bySlug(good, "octo/app"), viewedAt: iso(T0 + 20 * MIN) });
   });
 
   test("keeps the streak's first failure time across failing scans", () => {
@@ -72,6 +74,7 @@ describe("discoverRepos: a failed gh repo view", () => {
     const app = bySlug(first, "octo/app");
     expect(app).toMatchObject({ eligible: false, defaultBranch: "main", lookupFailedSince: iso(T0) });
     expect(app.reason).toStartWith("gh repo view failed: HTTP 502");
+    expect(app.viewedAt).toBeUndefined();
     // Failing again keeps the placeholder (it isn't a good entry to keep) and the streak's start.
     const second = discoverRepos(cfg, { prev: first, view: fakeView({ "octo/app": "fail" }).view, now: T0 + 10 * MIN });
     expect(bySlug(second, "octo/app")).toMatchObject({ eligible: false, lookupFailedSince: iso(T0) });

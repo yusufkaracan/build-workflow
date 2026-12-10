@@ -70,6 +70,11 @@ export type RepoInfo = {
   lookupFailedSince?: string;
   /** The last failed `gh repo view`'s error (its first line, credentials redacted), while `lookupFailedSince` is set. */
   lookupError?: string;
+  /**
+   * When the scan whose successful `gh repo view` this entry's GitHub fields come from started (ISO). Kept along with
+   * the entry while later views fail; absent on entries that never reached a successful view.
+   */
+  viewedAt?: string;
 };
 
 export type State = {
@@ -532,11 +537,11 @@ export function applyChanges(base: Record<string, unknown>, current: Record<stri
       applyChanges(b ?? {}, c, target[k] as Record<string, unknown>, [...path, k]);
     } else if (c === undefined) delete target[k];
     else if (isWholeValue([...path, k]) && isNewer(target[k], c)) {
-      if (path.length === 0 && k === "repoCache") mergeLookupFailures(target[k] as RepoCache, c as RepoCache, false);
+      if (path.length === 0 && k === "repoCache") mergeLookupFailures(target[k] as RepoCache, c as RepoCache);
     } else {
       const kept = target[k];
       target[k] = structuredClone(c);
-      if (path.length === 0 && k === "repoCache" && isRecord(kept)) mergeLookupFailures(target[k] as RepoCache, kept as RepoCache, true);
+      if (path.length === 0 && k === "repoCache" && isRecord(kept)) mergeLookupFailures(target[k] as RepoCache, kept as RepoCache);
     }
   }
 }
@@ -552,22 +557,25 @@ const VIEWED_REASON = /^(?:archived|issues are disabled|permission .*)$/;
 export const viewedOk = (r: RepoInfo) => r.eligible || VIEWED_REASON.test(r.reason ?? "");
 
 /**
- * Of two repo scans, `winner` (the later-started one) is saved whole, but for a repo whose `gh repo view` failed in
- * it: the failure streak keeps the earlier `lookupFailedSince` the other scan recorded, and, when the other scan is the
- * one already saved (`loserSaved`), a successful view in it replaces the entry `winner` kept from an older scan, keeping
- * the failure marks. That saved scan is at least as new as the one `winner` started from, so its view is too.
+ * Of two repo scans, `winner` (the later-started one) is saved whole, except for a repo whose `gh repo view` failed in
+ * it, which is reconciled with the other scan's entry whichever was saved first:
+ *  - its GitHub fields come from the freshest successful view of the two (the later `viewedAt`), so a fallback copied
+ *    from an older list can't overwrite a view another scan just made;
+ *  - its streak starts at the earliest failure either scan recorded after that view (a failure before it belongs to an
+ *    earlier streak the view ended), else at `winner`'s own scan; `winner`'s error is kept.
  */
-function mergeLookupFailures(winner: RepoCache, loser: RepoCache, loserSaved: boolean) {
-  if (!Array.isArray(winner?.repos) || !Array.isArray(loser?.repos)) return;
+function mergeLookupFailures(winner: RepoCache, loser: RepoCache) {
+  if (!Array.isArray(winner?.repos) || !Array.isArray(loser?.repos) || typeof winner.at !== "string") return;
   const key = (r: RepoInfo) => `${String(r?.slug ?? "").toLowerCase()}\0${r?.localPath}`;
   const other = new Map(loser.repos.map((r) => [key(r), r]));
   winner.repos = winner.repos.map((r) => {
     const o = r.lookupFailedSince ? other.get(key(r)) : undefined;
     if (!o) return r;
-    if (o.lookupFailedSince) return o.lookupFailedSince < r.lookupFailedSince! ? { ...r, lookupFailedSince: o.lookupFailedSince } : r;
-    if (!loserSaved || !viewedOk(o)) return r;
-    const { lookupFailedSince, lookupError } = r;
-    return { ...structuredClone(o), localPath: r.localPath, hasWorkflows: r.hasWorkflows, lookupFailedSince, lookupError };
+    const fresher = viewedOk(o) && (o.viewedAt ?? "") > (r.viewedAt ?? "");
+    const view = fresher ? o.viewedAt! : (r.viewedAt ?? "");
+    const starts = [r.lookupFailedSince, o.lookupFailedSince].filter((t): t is string => !!t && t > view).sort();
+    const data = fresher ? { ...structuredClone(o), localPath: r.localPath, hasWorkflows: r.hasWorkflows } : r;
+    return { ...data, lookupFailedSince: starts[0] ?? winner.at, lookupError: r.lookupError };
   });
 }
 
