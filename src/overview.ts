@@ -3,7 +3,7 @@ import { PATHS, searchScopes, type Config } from "./config";
 import { localHolds, ownerAttention, queuedFollowUp, type Attention, type UmbrellaInfo } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
-import { graphql, pickTaskPr, taskBranch, type IssueRef, type TaskPrInfo } from "./github";
+import { graphql, pickTaskPrFrom, taskBranch, TASK_PR_LIMIT, type GraphqlResult, type IssueRef, type TaskPrInfo } from "./github";
 import { freshRepoStates } from "./localsync";
 import { readCiBlocked, recentCiBlocked, type CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
@@ -153,17 +153,22 @@ export function reviewTargets(cfg: Config, gh: Record<string, any> | null): { re
 export function taskPrQuery(targets: { repo: string; issue: number }[]): string {
   const blocks = targets.map(({ repo, issue }, i) => {
     const [owner, name] = repo.split("/");
-    return `t${i}: repository(owner: ${q(owner)}, name: ${q(name)}) { pullRequests(headRefName: ${q(taskBranch(issue))}, first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url state isCrossRepository } } }`;
+    return `t${i}: repository(owner: ${q(owner)}, name: ${q(name)}) { pullRequests(headRefName: ${q(taskBranch(issue))}, first: ${TASK_PR_LIMIT}, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { number url state isCrossRepository } } }`;
   });
   return `query {\n  ${blocks.join("\n  ")}\n}`;
 }
 
-/** taskPrQuery's answer as `<repo lowercased>#<issue>` → the PR to report (pickTaskPr). A target GitHub didn't answer for is left out. */
-export function taskPrsFrom(targets: { repo: string; issue: number }[], data: Record<string, any> | null): Record<string, TaskPrInfo> {
+/**
+ * taskPrQuery's answer as `<repo lowercased>#<issue>` → the PR to report (pickTaskPrFrom). A target GitHub didn't
+ * answer for, or reported an error on, is left out, so it gets the plain item.
+ */
+export function taskPrsFrom(targets: { repo: string; issue: number }[], data: Record<string, any> | null, errors: GraphqlResult["errors"] = []): Record<string, TaskPrInfo> {
   const out: Record<string, TaskPrInfo> = {};
+  const failed = new Set(errors.map((e) => e.path?.[0]));
   targets.forEach(({ repo, issue }, i) => {
-    const nodes = data?.[`t${i}`]?.pullRequests?.nodes;
-    const pr = Array.isArray(nodes) ? pickTaskPr(nodes) : undefined;
+    const prs = data?.[`t${i}`]?.pullRequests;
+    const nodes = prs?.nodes;
+    const pr = Array.isArray(nodes) && !failed.has(`t${i}`) ? pickTaskPrFrom(nodes, prs.totalCount ?? nodes.length) : undefined;
     if (pr) out[`${lc(repo)}#${issue}`] = pr;
   });
   return out;
@@ -366,7 +371,8 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   const targets = reviewTargets(cfg, gh);
   if (targets.length) {
     try {
-      taskPrs = taskPrsFrom(targets, graphql(taskPrQuery(targets)).data);
+      const r = graphql(taskPrQuery(targets));
+      taskPrs = taskPrsFrom(targets, r.data, r.errors);
     } catch {}
   }
   const jobs = listJobs();

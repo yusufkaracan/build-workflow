@@ -182,8 +182,8 @@ describe("buildOverview", () => {
       expect(reviewTargets(cfg, null)).toEqual([]);
       expect(taskPrQuery(targets)).toBe([
         "query {",
-        '  t0: repository(owner: "o", name: "a") { pullRequests(headRefName: "agent/task-16", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url state isCrossRepository } } }',
-        '  t1: repository(owner: "o", name: "gone") { pullRequests(headRefName: "agent/task-3", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url state isCrossRepository } } }',
+        '  t0: repository(owner: "o", name: "a") { pullRequests(headRefName: "agent/task-16", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { number url state isCrossRepository } } }',
+        '  t1: repository(owner: "o", name: "gone") { pullRequests(headRefName: "agent/task-3", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { number url state isCrossRepository } } }',
         "}",
       ].join("\n"));
     });
@@ -198,6 +198,17 @@ describe("buildOverview", () => {
       };
       expect(taskPrsFrom(targets, data)).toEqual({ "o/a#16": pr(25, "OPEN"), "o/a#17": pr(30, "CLOSED") });
       expect(taskPrsFrom(targets, null)).toEqual({});
+    });
+
+    test("a cut-off answer or an error on a target withholds a closed or merged PR; an open one still counts", () => {
+      const targets = [{ repo: "o/a", issue: 16 }, { repo: "o/a", issue: 17 }, { repo: "o/a", issue: 18 }];
+      const data = {
+        t0: { pullRequests: { totalCount: 12, nodes: [node(40, "CLOSED")] } }, // 11 more not read: an open one may be among them
+        t1: { pullRequests: { totalCount: 12, nodes: [node(41, "OPEN")] } },
+        t2: { pullRequests: { totalCount: 1, nodes: [node(42, "MERGED")] } },
+      };
+      expect(taskPrsFrom(targets, data)).toEqual({ "o/a#17": pr(41, "OPEN"), "o/a#18": pr(42, "MERGED") });
+      expect(taskPrsFrom(targets, data, [{ message: "boom", path: ["t2", "pullRequests"] }])).toEqual({ "o/a#17": pr(41, "OPEN") });
     });
 
     test("closed: the closed-PR detail and action; merged: close the issue", () => {
