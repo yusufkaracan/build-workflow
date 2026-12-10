@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ownerAttention } from "../src/attention";
+import { ownerAttention, type Attention } from "../src/attention";
 import { readConfig, REPO_ROOT } from "../src/config";
 import type { Decision } from "../src/decisions";
 import type { IssueRef } from "../src/github";
@@ -167,6 +167,49 @@ describe("buildOverview", () => {
     expect(Object.keys(o).sort()).toEqual(Object.keys(plain).sort());
     expect(Object.keys(a).sort()).toEqual(Object.keys(plain.repos[0]).sort());
     expect(Object.keys(a.issues).sort()).toEqual(Object.keys(plain.repos[0].issues).sort());
+  });
+
+  describe("review attention from the task PRs in the repo block (#115)", () => {
+    const done = (n: number, head: string, state: string) => ({ number: n, url: `https://github.com/o/a/pull/${n}`, state, headRefName: head });
+    const withReview = (r0: Record<string, any>) => buildOverview(input({ gh: { ...gh, r0: { ...gh.r0, ...r0 }, review0: search(hit("o/a", 16, "agent:review"), hit("o/a", 15, "agent:ready", "agent:review")) } }));
+    const reviewOf = (o: ReturnType<typeof buildOverview>) => o.attention.filter((a) => a.kind === "review");
+    const plain: Attention = { kind: "review", repo: "o/a", number: 16, url: "https://github.com/o/a/issues/16", title: "i16", action: "Review and merge the agent's PR for this issue" };
+
+    test("the query asks each repo for its recently closed and merged PRs with their heads", () => {
+      expect(overviewQuery(["o/a"], ["o"], "agent/improvements", iso(0))).toContain("donePrs: pullRequests(states: [CLOSED, MERGED], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url state headRefName } }");
+    });
+
+    test("closed: the closed-PR detail and action; merged: close the issue", () => {
+      const closed = reviewOf(withReview({ donePrs: { nodes: [done(30, "agent/task-15", "CLOSED"), done(31, "agent/task-16", "CLOSED"), done(25, "agent/task-16", "MERGED")] } }));
+      expect(closed).toEqual([{
+        ...plain, pr: { number: 31, url: "https://github.com/o/a/pull/31", state: "CLOSED" }, detail: "Its agent PR #31 was closed without merging",
+        action: "Close the issue if you don't want it, or comment what to change and add agent:ready again for another attempt",
+      }]);
+      const merged = reviewOf(withReview({ donePrs: { nodes: [done(31, "agent/task-16", "MERGED")] } }));
+      expect(merged).toEqual([{ ...plain, pr: { number: 31, url: "https://github.com/o/a/pull/31", state: "MERGED" }, detail: "Its agent PR #31 was merged", action: "Close the issue (the PR didn't close it)" }]);
+      expect(withReview({ donePrs: { nodes: [done(31, "agent/task-16", "MERGED")] } }).repos[0].attention.find((a) => a.kind === "review")?.detail).toBe("Its agent PR #31 was merged");
+    });
+
+    test("open: the open PR wins over an older closed one and rides along; the action is unchanged", () => {
+      const o = withReview({ openPrs: { totalCount: 4, nodes: [...gh.r0.openPrs.nodes, pr(33, "agent/task-16")] }, donePrs: { nodes: [done(31, "agent/task-16", "CLOSED")] } });
+      expect(reviewOf(o)).toEqual([{ ...plain, pr: { number: 33, url: "https://github.com/o/a/pull/33", state: "OPEN" } }]);
+    });
+
+    test("no PR, no donePrs field, or open PRs cut off: exactly today's item", () => {
+      expect(reviewOf(withReview({}))).toEqual([plain]);
+      expect(reviewOf(withReview({ donePrs: { nodes: [done(31, "agent/task-160", "CLOSED"), done(32, "agent/task-1", "CLOSED")] } }))).toEqual([plain]);
+      // 60 open PRs, 3 fetched: an open agent/task-16 PR may be among the rest, so a closed one isn't reported.
+      expect(reviewOf(withReview({ openPrs: { ...gh.r0.openPrs, totalCount: 60 }, donePrs: { nodes: [done(31, "agent/task-16", "CLOSED")] } }))).toEqual([plain]);
+    });
+
+    test("the JSON only gains fields: same keys at the top and per repo, same attention kinds", () => {
+      const o = withReview({ donePrs: { nodes: [done(31, "agent/task-16", "CLOSED")] } });
+      const before = buildOverview(input({ gh: { ...gh, review0: search(hit("o/a", 16, "agent:review")) } }));
+      expect(Object.keys(o).sort()).toEqual(Object.keys(before).sort());
+      expect(Object.keys(o.repos[0]).sort()).toEqual(Object.keys(before.repos[0]).sort());
+      const [now, then] = [reviewOf(o)[0], reviewOf(before)[0]];
+      for (const k of Object.keys(then)) if (k !== "action") expect((now as any)[k]).toEqual((then as any)[k]);
+    });
   });
 
   test("per repo: umbrella first, what's stacked since the last merged umbrella, the queue, and links between issues, jobs and PRs", () => {

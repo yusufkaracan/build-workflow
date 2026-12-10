@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readConfig, type Config } from "../src/config";
 import type { Decision, Recorded } from "../src/decisions";
 import { digest, type DigestIO } from "../src/digest";
-import type { IssueRef } from "../src/github";
+import type { IssueRef, TaskPrInfo } from "../src/github";
 import type { CiBlocked } from "../src/prwait";
 import { describeProjection, projectWeek, type QuotaView } from "../src/quota";
 import { webhookHash, type Job, type State } from "../src/store";
@@ -39,13 +39,15 @@ type Scenario = {
   webhook?: string | null;
   paused?: boolean;
   umbrellas?: Record<string, { number: number; url: string }>;
+  /** Agent PRs by "repo#issue"; "fail" is a gh call that failed (taskPr returns undefined then). */
+  taskPrs?: Record<string, TaskPrInfo | "fail">;
   ciBlocked?: CiBlocked;
   quota?: QuotaView;
 };
 
 /** Every DigestIO member faked from the scenario, recording what was called; nothing falls through to the real IO. */
 function fakeIO(s: Scenario) {
-  const calls: { search: string[]; saved?: Decision[]; quotaNow?: number; freshNow?: string } = { search: [] };
+  const calls: { search: string[]; saved?: Decision[]; quotaNow?: number; freshNow?: string; taskPr: string[] } = { search: [], taskPr: [] };
   const io: DigestIO = {
     now: () => NOW,
     listJobs: () => s.jobs ?? [],
@@ -62,6 +64,11 @@ function fakeIO(s: Scenario) {
     readWebhook: () => (s.webhook === undefined ? URL : s.webhook),
     isPaused: () => !!s.paused,
     openUmbrella: (repo) => s.umbrellas?.[repo] as ReturnType<DigestIO["openUmbrella"]>,
+    taskPr: (repo, n) => {
+      calls.taskPr.push(`${repo}#${n}`);
+      const pr = s.taskPrs?.[`${repo}#${n}`];
+      return pr === "fail" ? undefined : pr;
+    },
     readCiBlocked: () => s.ciBlocked ?? {},
     freshRepoStates: (states, _repos, _cfg, now) => ((calls.freshNow = now?.toISOString()), states),
   };
@@ -274,6 +281,49 @@ describe("digest: Ready for your review leaves out queued follow-ups", () => {
       "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — agent PR waiting for you",
       "",
     ]);
+  });
+});
+
+describe("digest: a review issue whose agent PR was closed or merged (#115)", () => {
+  const review = (n: number) => ({ issues: { "p agent:review": [issue("p/r", n, "agent:review")] } });
+  const pr = (number: number, state: TaskPrInfo["state"]): TaskPrInfo => ({ number, url: `https://github.test/p/r/pull/${number}`, state });
+
+  test("closed without merging: says so, links the PR, and says what to do with the issue instead of review and merge", async () => {
+    const { lines, calls } = await run({ ...review(40), taskPrs: { "p/r#40": pr(41, "CLOSED") } });
+    expect(section(lines, "👀 Ready for your review")).toEqual([
+      "## 👀 Ready for your review",
+      "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — Its agent [PR #41](https://github.test/p/r/pull/41) was closed without merging. Close the issue if you don't want it, or comment what to change and add agent:ready again for another attempt.",
+      "",
+    ]);
+    expect(calls.taskPr).toEqual(["p/r#40"]);
+  });
+
+  test("merged with the issue still open: says so and asks to close the issue", async () => {
+    const { lines } = await run({ ...review(40), taskPrs: { "p/r#40": pr(41, "MERGED") } });
+    expect(section(lines, "👀 Ready for your review")[1]).toBe(
+      "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — Its agent [PR #41](https://github.test/p/r/pull/41) was merged. Close the issue (the PR didn't close it).");
+  });
+
+  test("open: the line links the PR itself", async () => {
+    const { lines } = await run({ ...review(40), taskPrs: { "p/r#40": pr(41, "OPEN") } });
+    expect(section(lines, "👀 Ready for your review")[1]).toBe(
+      "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — agent [PR #41](https://github.test/p/r/pull/41) waiting for you");
+  });
+
+  test("no PR found, or the lookup failed: the line is exactly today's", async () => {
+    for (const taskPrs of [{}, { "p/r#40": "fail" }] as Scenario["taskPrs"][]) {
+      const { lines } = await run({ ...review(40), taskPrs });
+      expect(section(lines, "👀 Ready for your review")[1]).toBe("- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — agent PR waiting for you");
+    }
+  });
+
+  test("a queued follow-up isn't looked up or listed", async () => {
+    const { lines, calls } = await run({
+      issues: { "p agent:review": [{ ...issue("p/r", 41, "agent:review"), labels: ["agent:ready", "agent:review"] }] },
+      taskPrs: { "p/r#41": pr(42, "CLOSED") },
+    });
+    expect(section(lines, "👀 Ready for your review")).toEqual(["## 👀 Ready for your review", "- nothing", ""]);
+    expect(calls.taskPr).toEqual([]);
   });
 });
 

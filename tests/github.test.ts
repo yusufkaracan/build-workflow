@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bucketByLabel, commentChecked, editLabels, ensureLabels, LABELS, labelSearchCommand, searchOpenIssuesByLabels, type IssueRef } from "../src/github";
+import { bucketByLabel, commentChecked, editLabels, ensureLabels, LABELS, labelSearchCommand, searchOpenIssuesByLabels, taskPr, type IssueRef } from "../src/github";
 import type { Result } from "../src/sh";
 
 const FIVE = ["agent:decision", "agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
@@ -177,5 +177,20 @@ describe("commentChecked", () => {
     commentChecked("o/r", 5, "🤖 hi", (cmd, opts) => (sent.push({ cmd, input: opts.input }), { code: 0, stdout: "", stderr: "" }));
     expect(sent).toEqual([{ cmd: ["gh", "issue", "comment", "5", "--repo", "o/r", "--body-file", "-"], input: "🤖 hi" }]);
     expect(() => commentChecked("o/r", 5, "x", () => ({ code: 1, stdout: "", stderr: "HTTP 403: Resource not accessible\nmore" }))).toThrow("comment on o/r#5 failed: HTTP 403: Resource not accessible");
+  });
+});
+
+describe("taskPr (the digest's lookup for a review issue's agent PR, #115)", () => {
+  test("asks gh for every PR from agent/task-<n>, any state, and reports the open one or else the newest", () => {
+    const gh = fakeGh({ stdout: JSON.stringify([{ number: 113, url: "https://github.com/o/r/pull/113", state: "CLOSED" }, { number: 90, url: "u90", state: "MERGED" }]) });
+    expect(taskPr("o/r", 112, gh.exec)).toEqual({ number: 113, url: "https://github.com/o/r/pull/113", state: "CLOSED" });
+    expect(gh.calls).toEqual([["gh", "pr", "list", "--repo", "o/r", "--head", "agent/task-112", "--state", "all", "--json", "number,url,state", "--limit", "10"]]);
+  });
+
+  test("none, a failing gh, or output that isn't a list: undefined, so the item stays as it is", () => {
+    expect(taskPr("o/r", 5, fakeGh({ stdout: "[]" }).exec)).toBeUndefined();
+    for (const fail of [RATE_LIMIT, BAD_TOKEN, { code: 1, stderr: "error connecting to api.github.com" }]) expect(taskPr("o/r", 5, fakeGh(fail).exec)).toBeUndefined();
+    expect(taskPr("o/r", 5, fakeGh({ stdout: "not json" }).exec)).toBeUndefined();
+    expect(taskPr("o/r", 5, fakeGh({ stdout: "{}" }).exec)).toBeUndefined();
   });
 });

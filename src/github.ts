@@ -182,6 +182,37 @@ export function openUmbrella(repo: string, head: string): { number: number; url:
   return pr ? { number: pr.number, url: pr.url, createdAt: pr.createdAt, mergeable: pr.mergeable, checks: rollupState(pr.statusCheckRollup) } : undefined;
 }
 
+/** The newest agent PR for a task issue (head `agent/task-<n>`), as GitHub reports it. */
+export type TaskPrInfo = { number: number; url: string; state: "OPEN" | "CLOSED" | "MERGED" };
+
+/** The branch a task job pushes its PR from. */
+export const taskBranch = (issue: number) => `agent/task-${issue}`;
+
+/**
+ * The PR to report for an issue from the PRs found on its task branch: an open one if there is one (that's the one
+ * waiting), else the newest. Nodes without a known state are ignored.
+ */
+export function pickTaskPr(prs: { number: number; url: string; state: string }[]): TaskPrInfo | undefined {
+  const known = prs.filter((p): p is TaskPrInfo => typeof p?.number === "number" && ["OPEN", "CLOSED", "MERGED"].includes(p.state));
+  const pr = known.sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number)[0];
+  return pr ? { number: pr.number, url: pr.url, state: pr.state } : undefined;
+}
+
+/**
+ * The newest agent PR for task issue `issue` (head agent/task-<issue>, any state; pickTaskPr), for the digest's review
+ * items. undefined when there is none, and when gh fails: the caller then shows the plain item.
+ */
+export function taskPr(repo: string, issue: number, exec: (cmd: string[]) => Result = run): TaskPrInfo | undefined {
+  const r = exec(["gh", "pr", "list", "--repo", repo, "--head", taskBranch(issue), "--state", "all", "--json", "number,url,state", "--limit", "10"]);
+  if (r.code !== 0) return undefined;
+  try {
+    const prs = JSON.parse(r.stdout);
+    return Array.isArray(prs) ? pickTaskPr(prs) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function prView(repo: string, n: number): PrInfo & { mergeable: string } {
   return JSON.parse(
     runOk(["gh", "pr", "view", String(n), "--repo", repo, "--json", "number,url,state,headRefOid,baseRefName,headRefName,mergeable"]),

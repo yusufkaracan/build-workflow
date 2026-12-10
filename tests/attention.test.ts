@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { ownerAttention, umbrellaStuck, UMBRELLA_STALE_HOURS, type AttentionInput, type UmbrellaInfo } from "../src/attention";
+import { ownerAttention, umbrellaStuck, UMBRELLA_STALE_HOURS, type Attention, type AttentionInput, type UmbrellaInfo } from "../src/attention";
 import { stuckLines } from "../src/digest";
-import { rollupState } from "../src/github";
-import type { IssueRef } from "../src/github";
+import { pickTaskPr, rollupState } from "../src/github";
+import type { IssueRef, TaskPrInfo } from "../src/github";
 import { atStackCap } from "../src/select";
 
 const NOW = Date.parse("2026-12-03T12:00:00Z");
@@ -21,6 +21,51 @@ describe("review attention", () => {
   test("a follow-up the owner sent back (agent:ready + agent:review) is left out; a plain agent:review issue stays", () => {
     const a = ownerAttention({ needs: [], review: [ref(1, ["agent:ready", "agent:review"]), ref(2, ["agent:review"])], stacked: [], decisions: [], repoStates: {}, umbrellaFor: () => undefined });
     expect(a.map((x) => `${x.kind} #${x.number}`)).toEqual(["review #2"]);
+  });
+});
+
+describe("review attention from the issue's agent PR (#115)", () => {
+  const ref = (number: number, labels = ["agent:review"]): IssueRef => ({ repo: "o/r", number, title: `r${number}`, labels, createdAt: ago(H), url: `https://github.com/o/r/issues/${number}` });
+  const pr = (number: number, state: TaskPrInfo["state"]): TaskPrInfo => ({ number, url: `https://github.com/o/r/pull/${number}`, state });
+  const review = (taskPrFor: AttentionInput["taskPrFor"], issues = [ref(5)]) =>
+    ownerAttention({ needs: [], review: issues, stacked: [], decisions: [], repoStates: {}, umbrellaFor: () => undefined, taskPrFor }).filter((a) => a.kind === "review");
+  const plain: Attention = { kind: "review", repo: "o/r", number: 5, url: "https://github.com/o/r/issues/5", title: "r5", action: "Review and merge the agent's PR for this issue" };
+
+  test("closed without merging: the detail and what to do with the issue, not review and merge", () => {
+    expect(review(() => pr(6, "CLOSED"))).toEqual([{
+      ...plain, pr: pr(6, "CLOSED"), detail: "Its agent PR #6 was closed without merging",
+      action: "Close the issue if you don't want it, or comment what to change and add agent:ready again for another attempt",
+    }]);
+  });
+
+  test("merged with the issue still open: close the issue", () => {
+    expect(review(() => pr(6, "MERGED"))).toEqual([{ ...plain, pr: pr(6, "MERGED"), detail: "Its agent PR #6 was merged", action: "Close the issue (the PR didn't close it)" }]);
+  });
+
+  test("open: the PR rides along, the action is unchanged", () => {
+    expect(review(() => pr(6, "OPEN"))).toEqual([{ ...plain, pr: pr(6, "OPEN") }]);
+  });
+
+  test("no PR found, no lookup at all: exactly today's item", () => {
+    expect(review(() => undefined)).toEqual([plain]);
+    expect(review(undefined)).toEqual([plain]);
+  });
+
+  test("the lookup is asked per issue, and never for a queued follow-up", () => {
+    const asked: string[] = [];
+    const out = review((repo, n) => (asked.push(`${repo}#${n}`), n === 5 ? pr(6, "CLOSED") : undefined), [ref(5), ref(7), ref(8, ["agent:ready", "agent:review"])]);
+    expect(asked).toEqual(["o/r#5", "o/r#7"]);
+    expect(out.map((a) => [a.number, a.detail])).toEqual([[5, "Its agent PR #6 was closed without merging"], [7, undefined]]);
+  });
+});
+
+describe("pickTaskPr", () => {
+  const p = (number: number, state: string) => ({ number, url: `u${number}`, state });
+  test("an open PR wins; otherwise the newest; unknown states are ignored; none is undefined", () => {
+    expect(pickTaskPr([p(9, "CLOSED"), p(4, "OPEN"), p(7, "MERGED")])).toEqual({ number: 4, url: "u4", state: "OPEN" });
+    expect(pickTaskPr([p(3, "CLOSED"), p(9, "MERGED"), p(7, "CLOSED")])).toEqual({ number: 9, url: "u9", state: "MERGED" });
+    expect(pickTaskPr([p(3, "DRAFT")])).toBeUndefined();
+    expect(pickTaskPr([])).toBeUndefined();
   });
 });
 

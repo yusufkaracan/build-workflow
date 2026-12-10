@@ -3,7 +3,7 @@ import { PATHS, searchScopes, type Config } from "./config";
 import { localHolds, ownerAttention, queuedFollowUp, type Attention, type UmbrellaInfo } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
-import { graphql, type IssueRef } from "./github";
+import { graphql, pickTaskPr, taskBranch, type IssueRef, type TaskPrInfo } from "./github";
 import { freshRepoStates } from "./localsync";
 import { readCiBlocked, recentCiBlocked, type CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
@@ -34,6 +34,7 @@ export function overviewQuery(repos: string[], scopes: string[], stackBranch: st
     umbrellas: pullRequests(headRefName: ${q(stackBranch)}, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number title url state isDraft createdAt mergedAt closedAt mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }
     stackMerged: pullRequests(baseRefName: ${q(stackBranch)}, states: MERGED, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title url mergedAt headRefName } }
     merged: pullRequests(states: MERGED, first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title url mergedAt baseRefName headRefName } }
+    donePrs: pullRequests(states: [CLOSED, MERGED], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url state headRefName } }
     openIssues: issues(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { totalCount nodes { number title url createdAt updatedAt labels(first: 20) { nodes { name } } } }
     closedIssues: issues(states: CLOSED, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}, filterBy: {since: ${q(since)}}) { nodes { number title url closedAt stateReason labels(first: 20) { nodes { name } } } }
   }`;
@@ -130,6 +131,21 @@ export const umbrellaInfo = (p: any): UmbrellaInfo => ({
   checks: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
 });
 
+/**
+ * The newest agent PR for task issue `n` from a repo's block: its open PRs plus its recently closed or merged ones
+ * (donePrs). undefined when the block is missing, and when only a closed or merged PR was seen but the open PRs were
+ * cut off: an open one might be among those not fetched, so it is left to the plain review item.
+ */
+export function taskPrFrom(block: any, n: number): TaskPrInfo | undefined {
+  if (!block) return undefined;
+  const head = taskBranch(n);
+  const open = (block.openPrs?.nodes ?? []).filter((p: any) => p?.headRefName === head).map((p: any) => ({ ...p, state: "OPEN" }));
+  const done = (block.donePrs?.nodes ?? []).filter((p: any) => p?.headRefName === head);
+  const pr = pickTaskPr([...open, ...done]);
+  const openCut = (block.openPrs?.totalCount ?? 0) > (block.openPrs?.nodes?.length ?? 0);
+  return pr && pr.state !== "OPEN" && openCut ? undefined : pr;
+}
+
 export function jobView(j: Job, cfg: Config, now: number): JobView {
   const beat = Date.parse(j.heartbeatAt ?? j.startedAt ?? j.createdAt);
   const ref = j.status === "launched" ? Date.parse(j.createdAt) : Math.max(beat, j.councilUntil ? Date.parse(j.councilUntil) : 0);
@@ -180,6 +196,7 @@ export function buildOverview(inp: OverviewInput): Overview {
         const open = (blockOf(repo)?.umbrellas?.nodes ?? []).find((p: any) => p.state === "OPEN");
         return open ? umbrellaInfo(open) : undefined;
       },
+      taskPrFor: (repo, n) => taskPrFrom(blockOf(repo), n),
       excluded: (repo) => isExcluded(cfg, repo), stackCap: cfg.maxStackedPerRepo, now,
     })
     // Without GitHub only the local part of the digest's list is known.
