@@ -6,10 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PATHS, readConfig } from "../../src/config";
 import { LABELS_VERSION } from "../../src/github";
+import { finish, type FinishIO } from "../../src/jobs";
 import { launchAll, tick, type LaunchIO } from "../../src/pump";
 import type { QuotaView } from "../../src/quota";
 import type { Launch } from "../../src/select";
-import { dayKey, ensureDirs, listJobs, loadJob, saveJob, type RepoInfo, type State } from "../../src/store";
+import { dayKey, ensureDirs, failedAttempts, listJobs, loadJob, saveJob, type RepoInfo, type State } from "../../src/store";
 
 if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
   console.error("pump-launch: run only with AGENT_HOME set to a scratch folder");
@@ -84,7 +85,7 @@ const out: Record<string, unknown> = {};
   const r = await launchAll(cfg, state, [impl("o/b", 2)], quota, URL_A, repos, t.fake);
   out.networkError = { result: r, ...snap() };
 }
-// 4. A label edit that fails before the POST is an ordinary failed launch: it counts, and the webhook is not blamed.
+// 4. A label edit that fails before the POST: no worker ran, so it isn't an attempt, and the webhook is not blamed.
 {
   const before = state.webhookError?.count;
   const t = io([], { labelsThrow: true });
@@ -109,7 +110,7 @@ const out: Record<string, unknown> = {};
   saveJob({ ...real, status: "failed", finishedAt: new Date().toISOString() });
   const t = io([200]);
   await launchAll(cfg, state, [impl("o/a", 1)], quota, URL_B, repos, t.fake);
-  // o/b#3's label edit failed before the POST (4): that one is an attempt.
+  // o/b#3's label edit failed before the POST (4): that one isn't an attempt.
   const t2 = io([200]);
   await launchAll(cfg, state, [impl("o/b", 3)], quota, URL_B, repos, t2.fake);
 }
@@ -197,7 +198,35 @@ const out: Record<string, unknown> = {};
     versionAfterRetry: state.repos["o/d"]?.labelsVersion ?? null,
   };
 }
-out.jobs = listJobs().map((j) => ({ issue: j.issue, mode: j.mode, status: j.status, attempt: j.attempt, launchFailed: j.launchFailed ?? false, summary: j.summary ?? "" }));
+// 14. The label edit fails once, the next launch works, and its worker fails: that is attempt 1, so finish() leaves the
+// issue retryable. The next real failure is attempt 2, the cap.
+{
+  const calls: string[] = [];
+  const finishIO: FinishIO = {
+    editLabels: (repo, n, add, remove = []) => void calls.push(`${repo}#${n} +${add.join(",")} -${remove.join(",")}`),
+    comment: (_repo, _n, body) => void calls.push(`comment ${body}`),
+    removeWorkspace: () => {},
+    kick: () => {},
+    settleDecisions: () => ({ handled: [], left: [] }),
+    reconcileVision: () => {},
+    issueView: () => null,
+  };
+  const l = impl("o/a", 70);
+  const attempts = () => failedAttempts(listJobs(), "o/a", 70);
+  const label = io([], { labelsThrow: true });
+  await launchAll(cfg, state, [l], quota, URL_B, repos, label.fake);
+  const afterLabelFailure = attempts();
+  const runs: { attempt: number; failed: number; calls: string[] }[] = [];
+  for (let i = 0; i < 2; i++) {
+    await launchAll(cfg, state, [l], quota, URL_B, repos, io([200]).fake);
+    const j = listJobs().find((x) => x.issue === 70 && x.status === "launched")!;
+    saveJob({ ...j, status: "running" });
+    finish(j.id, "failed", "tests broke", { ...cfg, maxAttempts: 2 }, [], [], finishIO);
+    runs.push({ attempt: j.attempt, failed: attempts(), calls: calls.splice(0) });
+  }
+  out.labelThenWorker = { cleanup: label.labels, afterLabelFailure, runs };
+}
+out.jobs = listJobs().map((j) => ({ issue: j.issue, mode: j.mode, status: j.status, attempt: j.attempt, launchFailed: j.launchFailed ?? false, labelStepFailed: j.labelStepFailed ?? null, summary: j.summary ?? "" }));
 out.stored = [
   ...listJobs().map((j) => JSON.stringify(j)),
   JSON.stringify(state),

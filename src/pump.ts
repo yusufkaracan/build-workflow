@@ -676,7 +676,8 @@ function neverSent(e: unknown): boolean {
  * - webhook-refused: the webhook answered with an HTTP error, or the connection was refused: no thread started.
  * - webhook-unsure: no answer after the POST went out (timeout, dropped connection). T3 may have started the thread,
  *   so the job stays launched and the reaper settles it.
- * - failed: something went wrong before the POST, e.g. a label edit, or the repo's label setup (not an attempt).
+ * - failed: the repo's label setup or the issue's label edit failed before the POST: no thread started.
+ * A refused or failed launch is saved with launchFailed, so it never counts as an attempt.
  */
 export type LaunchResult = "launched" | "webhook-refused" | "webhook-unsure" | "failed";
 
@@ -711,7 +712,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     // Failed in its first save, so nothing (a crash, the reaper) can take it for a launched attempt. No label was
     // edited and nothing was POSTed; the next launch in this repo sets the labels up again.
     const msg = `label setup on ${repo.slug} failed: ${scrubUrls(setupFailed, webhook)}`;
-    saveJob({ ...job, status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true });
+    saveJob({ ...job, status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true, labelStepFailed: "setup" });
     log(`launch of ${job.id} failed: ${msg}`);
     return "failed";
   }
@@ -722,11 +723,10 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     rs.lastPlannedAt = now;
     state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
   };
-  // No thread started: fail the job and free its issue. A launch the webhook refused isn't an attempt (launchFailed:
-  // failedAttempts skips it).
-  const fail = (msg: string, why: "refused" | "attempt"): LaunchResult => {
+  // No thread started, so this isn't an attempt (launchFailed: failedAttempts skips it): fail the job and free its issue.
+  const fail = (msg: string, why: "refused" | "labels"): LaunchResult => {
     // Only the fields it changes, applied to the fresh record.
-    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(why !== "attempt" ? { launchFailed: true } : {}) };
+    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true, ...(why === "labels" ? { labelStepFailed: "edit" as const } : {}) };
     Object.assign(job, failed);
     updateJob(job.id, (j) => void Object.assign(j, failed));
     try {
@@ -743,7 +743,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     // A follow-up clears agent:review in the same edit, so the digest stops listing the issue as waiting for the owner.
     if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"], l.followUp ? ["agent:review"] : []);
   } catch (e) {
-    return fail(scrubUrls((e as Error).message, webhook), "attempt");
+    return fail(scrubUrls((e as Error).message, webhook), "labels");
   }
   try {
     res = await io.fetch(webhook, {

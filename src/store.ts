@@ -34,8 +34,16 @@ export type Job = {
   filedIssue?: number;
   filedIssues?: number[]; // when a plan job filed more than one
   notes: string[];
-  /** Its webhook POST failed, so no T3 thread ever started: not an attempt (see failedAttempts). */
+  /**
+   * Its launch failed before any T3 thread could start (GitHub labels, or a webhook that refused the POST): not an
+   * attempt (see failedAttempts).
+   */
   launchFailed?: boolean;
+  /**
+   * With launchFailed: the GitHub label step the launch failed on, the repo's label setup or the issue's agent:working
+   * edit. Absent when the webhook refused it, and on records from before this field. The launch-failing fault reads it.
+   */
+  labelStepFailed?: "setup" | "edit";
   workspace?: { path: string; branch: string | null; base: string };
   /**
    * The T3 worktree its worker's thread runs in, recorded by `job brief` when the worker's cwd is inside
@@ -632,7 +640,7 @@ export function newJobId(mode: JobMode, repo: string, issue: number | undefined,
   return [stamp, mode, name, issue ? String(issue) : null, rand].filter(Boolean).join("-");
 }
 
-/** A failed or stalled run on an issue, which counts toward maxAttempts. A launch whose webhook POST failed never ran, so it doesn't. */
+/** A failed or stalled run on an issue, which counts toward maxAttempts. A launch that failed before a thread could start (launchFailed) never ran, so it doesn't. */
 export const countsAsAttempt = (j: Job): boolean => j.issue !== undefined && j.issue !== null && FAILED.includes(j.status) && !j.launchFailed;
 
 export function failedAttempts(jobs: Job[], repo: string, issue: number): number {
