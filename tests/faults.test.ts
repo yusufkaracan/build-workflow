@@ -154,6 +154,85 @@ describe("pipelineFaults", () => {
   });
 });
 
+describe("launch-failing", () => {
+  /** A launch `m` minutes ago that failed on GitHub labels. */
+  const bad = (m: number, over: Partial<Job> = {}) =>
+    job(`bad-${m}`, "failed", m, { createdAt: minAgo(m), launchFailed: true, labelStepFailed: "edit", summary: "launch failed: label edit on o/a#1 failed: HTTP 502", ...over });
+  /** A launch `m` minutes ago that got past its label step. */
+  const ok = (m: number, status: Job["status"], over: Partial<Job> = {}) => job(`ok-${m}`, status, m, { createdAt: minAgo(m), ...over });
+  const refused = (m: number) => ok(m, "failed", { launchFailed: true, summary: "launch failed: webhook HTTP 404" });
+  const plan = (m: number, over: Partial<Job> = {}) => ok(m, "done", { mode: "plan", issue: undefined, ...over });
+  const faults = (jobs: Job[], over: Partial<FaultInput> = {}) => pipelineFaults({ ...healthy, jobs, ...over });
+  const count = (jobs: Job[], over: Partial<FaultInput> = {}) => faults(jobs, over).length;
+
+  test("3 launches in a row in one repo that failed on labels; names the repo, the count, since when and the last error", () => {
+    expect(faults([bad(60), bad(30)])).toEqual([]);
+    expect(faults([bad(30, { summary: "launch failed: label edit on o/a#1 failed: HTTP 503" }), bad(90), bad(60, { labelStepFailed: "setup" })])).toEqual([{
+      kind: "launch-failing",
+      title: "Launches in o/a keep failing on GitHub labels",
+      detail: "3 launches in a row failed since 2026-12-03 07:30 UTC, the last at 2026-12-03 08:30 UTC: label edit on o/a#1 failed: HTTP 503; no worker started, so none of them counts as an attempt and the pump keeps trying",
+      action: "See `~/.agent-workflow/logs/pump.log` for the failing step",
+      since: minAgo(90),
+    }]);
+  });
+
+  test("webhook refusals, records from before the field, and failures spread over repos don't count", () => {
+    expect(count([refused(90), refused(60), refused(30)])).toBe(0);
+    expect(count([bad(90), bad(60), refused(30)])).toBe(0);
+    const old = (m: number) => ok(m, "failed", { summary: "launch failed: label edit on o/a#1 failed: gh down" });
+    expect(count([old(90), old(60), old(30)])).toBe(0);
+    expect(count([bad(90), bad(60, { repo: "o/b" }), bad(30, { repo: "o/c" })])).toBe(0);
+    const both = [90, 60, 30].flatMap((m) => [bad(m), bad(m + 5, { repo: "o/b" })]);
+    expect(faults(both).map((f) => f.title)).toEqual(["Launches in o/b keep failing on GitHub labels", "Launches in o/a keep failing on GitHub labels"]);
+  });
+
+  test("a later launch there that got past its label step clears it, however its job ends; one elsewhere doesn't", () => {
+    const three = [bad(90), bad(60), bad(30)];
+    for (const j of [ok(10, "launched"), ok(10, "running"), ok(10, "done"), ok(10, "blocked"), ok(10, "failed"), ok(10, "stalled"), refused(10)]) expect(count([...three, j])).toBe(0);
+    expect(count([...three, ok(10, "done", { repo: "o/b" })])).toBe(1);
+    expect(count([ok(120, "done"), ...three])).toBe(1);
+    expect(count([bad(90), ok(75, "done"), bad(60), bad(30)])).toBe(0); // only 2 since
+  });
+
+  test("a plan launch edits no issue label, so it clears failed setups but not failed edits", () => {
+    const setup = { labelStepFailed: "setup" as const };
+    expect(count([bad(90, setup), bad(60, setup), bad(30, setup), plan(10)])).toBe(0);
+    expect(count([bad(90), bad(60), plan(45), bad(30), plan(10)])).toBe(1);
+    expect(count([plan(90, { ...setup, status: "failed" }), plan(60, { ...setup, status: "failed" }), bad(30, setup)])).toBe(1);
+  });
+
+  test("a launch whose label edit is under way, or was cut off, neither clears it nor counts", () => {
+    const pending = (m: number, status: Job["status"]) => ok(m, status, { labelsPending: true });
+    for (const status of ["launched", "stalled"] as const) {
+      expect(count([bad(90), bad(60), bad(30), pending(10, status)])).toBe(1);
+      expect(count([bad(90), bad(60), pending(10, status)])).toBe(0);
+    }
+    expect(faults([bad(90), bad(60), pending(45, "stalled"), bad(30)])[0].detail).toStartWith("3 launches in a row");
+  });
+
+  test("only failures in the window count, and an excluded repo has none", () => {
+    expect(count([bad(25 * 60), bad(60), bad(30)])).toBe(0);
+    expect(count([bad(25 * 60), bad(60), bad(30)], { windowHours: 48 })).toBe(1);
+    expect(count([bad(90), bad(60), bad(30)], { excluded: (r) => r === "o/a" })).toBe(0);
+    expect(faultsFrom({ at: minAgo(5) }, {}, [bad(90), bad(60), bad(30)], NOW, undefined, (r) => r === "o/a")).toEqual([]);
+  });
+
+  test("an action per cause, and no URL or token in the text", () => {
+    const f = (error: string) => faults([bad(90), bad(60), bad(30, { summary: `launch failed: ${error}` })])[0];
+    expect(f("HTTP 403: You have exceeded a secondary rate limit").action).toStartWith("GitHub is rate-limiting");
+    expect(f("HTTP 401: Bad credentials").action).toStartWith("Run `gh auth status`");
+    expect(f("label edit on o/a#1 failed: 'agent:working' not found").action).toBe("Run `agentctl labels o/a`: the repo is missing a pipeline label");
+    const text = JSON.stringify(f("HTTP 401 (https://api.github.com/graphql?x=1) token: ghp_abcdefghijklmnop1234"));
+    expect(text).not.toContain("://");
+    expect(text).not.toContain("ghp_");
+    expect(text).toContain("<url>");
+  });
+
+  test("the digest lists it with the other faults", () => {
+    expect(faultLines(faults([bad(90), bad(60), bad(30)]))[0]).toStartWith("- 🛠 **Pipeline: Launches in o/a keep failing on GitHub labels.** 3 launches in a row failed since");
+  });
+});
+
 describe("decision-unrecorded", () => {
   const df = (count: number, sinceMin: number, lastMin = 0, error = "gh issue close 7 --repo o/a failed (1): HTTP 502"): DecisionFailure =>
     ({ since: minAgo(sinceMin), lastAt: minAgo(lastMin), count, error });

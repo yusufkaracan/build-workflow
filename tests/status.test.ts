@@ -106,6 +106,16 @@ describe("agentctl status: faults and holds", () => {
     expect(excluded.faults).toEqual([]);
   });
 
+  test("localSignals: a repo whose launches keep failing on labels lists launch-failing under faults, unless it's excluded", () => {
+    const jobs = [90, 60, 30].map((m) => ({ id: `j${m}`, repo: "octo/app", mode: "implement", issue: 7, status: "failed", createdAt: minsAgo(m), finishedAt: minsAgo(m), summary: "launch failed: label edit on octo/app#7 failed: HTTP 401: Bad credentials", launchFailed: true, labelStepFailed: "edit" }));
+    const inp = { status: () => ({ at: minsAgo(5) }), state: { repos: {} } as any, jobs: () => jobs as any, ciBlocked: () => ({}), now: NOW };
+    expect(signalLines(sig({ faults: localSignals(inp).faults }))).toEqual([
+      "faults:",
+      "  Launches in octo/app keep failing on GitHub labels — Run `gh auth status`, then `gh auth login` if its token is expired or revoked",
+    ]);
+    expect(localSignals({ ...inp, excluded: (r: string) => r === "octo/app" }).faults).toEqual([]);
+  });
+
   test("localSignals: failing ticks list tick-failing under faults, not pump-not-ticking", () => {
     const tickFailure = { since: minsAgo(50), lastAt: minsAgo(5), count: 5, error: "gh: HTTP 401: Bad credentials" };
     const { faults } = localSignals({ status: () => ({ at: minsAgo(50) }), state: { repos: {}, tickFailure } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW });
