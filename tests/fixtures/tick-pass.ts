@@ -74,7 +74,7 @@ async function run(s: Scenario) {
   const launchCalls: Launch[][] = [];
   const syncCalls: { repo: string; checkOnly: boolean }[] = [];
   const issueViews: string[] = [];
-  const searches: { owner: string; labels: string[] }[] = [];
+  const searches: { scopes: string[]; labels: string[] }[] = [];
   const answersFrom: (IssueRef[] | null)[] = [];
   const labelEdits: string[] = [];
   const comments: string[] = [];
@@ -93,9 +93,9 @@ async function run(s: Scenario) {
     allRepos: () => REPOS,
     fetchQuota: async () => quota(),
     memAvailableMb: () => 8000,
-    // GitHub's answer, per label: the scenario's issues for that label in this scope (an owner, or one repo's slug).
-    searchOpenIssuesByLabels: (scope, labels) =>
-      new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => (scope.includes("/") ? i.repo === scope : i.repo.startsWith(`${scope}/`)))])),
+    // GitHub's answer, per label: the scenario's issues for that label in these scopes (an owner, or one repo's slug).
+    searchOpenIssuesByLabels: (scopes, labels) =>
+      new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => scopes.some((x) => (x.includes("/") ? i.repo === x : i.repo.startsWith(`${x}/`))))])),
     issueView: () => null,
     syncLocalCheckout: () => sync("in-sync"),
     pendingCounts: () => ({}),
@@ -108,7 +108,7 @@ async function run(s: Scenario) {
   const io = Object.fromEntries(Object.entries(merged).map(([k, f]) => [k, rec(k, f as (...a: any[]) => any)])) as TickIO;
   // Argument-level records for the calls the tests look into.
   const search = io.searchOpenIssuesByLabels;
-  io.searchOpenIssuesByLabels = (o, labels) => (searches.push({ owner: o, labels }), search(o, labels));
+  io.searchOpenIssuesByLabels = (scopes, labels) => (searches.push({ scopes, labels }), search(scopes, labels));
   const syncAnswers = io.syncAnswers;
   io.syncAnswers = (c, st, open) => (answersFrom.push(open ?? null), syncAnswers(c, st, open));
   const issueView = io.issueView;
@@ -330,7 +330,7 @@ out.throwResearch = await run({
   issues: { "agent:decision": [issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z")], ...twoImpls },
   io: {
     ...reaped,
-    searchOpenIssuesByLabels: (scope, labels) => {
+    searchOpenIssuesByLabels: (_scopes, labels) => {
       if (++searchesSoFar > 1) throw new Error("launch label search failed");
       return new Map(labels.map((l) => [l, l === "agent:decision" ? [issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z")] : []]));
     },
@@ -443,7 +443,7 @@ for (const [name, min] of [["retryNotDue", 10], ["retryDue", 31]] as const) {
 }
 // A decision issue in an excluded repo, never looked at before: skipped, so it doesn't make every pass search again.
 out.excludedDecision = await run({ cfg: { exclude: ["o/a"] }, issues: decidedIssues() });
-// Two owners: one search each, and each bucket holds both owners' issues.
+// Two owners: one search for both, and each bucket holds both owners' issues.
 out.twoOwners = await run({
   cfg: { owners: ["o", "p"] },
   issues: { "agent:improvement": [issue("o/b", 2, "agent:improvement", "2026-11-02T00:00:00Z"), issue("p/c", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
@@ -453,6 +453,11 @@ out.contributor = await run({
   cfg: { contributorRepos: ["team/moot"] },
   io: { allRepos: () => [...REPOS, repo("team/moot", "2026-12-03T00:00:00Z")] },
   issues: { "agent:improvement": [issue("team/moot", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
+});
+// The same, with a decision issue changed in the contributor repo since the last look: the launch labels are searched again.
+out.contributorRelabeled = await run({
+  cfg: { contributorRepos: ["team/moot"] },
+  issues: { "agent:decision": [issue("team/moot", 7, "agent:decision", "2026-11-03T00:00:00Z")] },
 });
 
 // The owner re-added agent:ready to two handed-off tasks (agent:review): the one whose job finished 30 minutes ago gets a

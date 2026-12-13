@@ -18,7 +18,7 @@ type Out = {
   launches: { mode: string; repo: string; issue?: number; reason: string }[][];
   syncs: { repo: string; checkOnly: boolean }[];
   issueViews: string[];
-  searches: { owner: string; labels: string[] }[];
+  searches: { scopes: string[]; labels: string[] }[];
   answersFrom: (Issue[] | null)[];
   answerViews?: string[];
   log: string[];
@@ -74,7 +74,7 @@ describe("tickOnce: early returns, in order", () => {
 
   test("paused: the pass's one search feeds the answer sync, and nothing more is searched", () => {
     const o = out.paused;
-    expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
     expect(o.calls.indexOf("searchOpenIssuesByLabels")).toBeLessThan(o.calls.indexOf("syncAnswers"));
     expect(o.answersFrom).toEqual([[]]);
   });
@@ -224,10 +224,10 @@ describe("tickOnce: the live-checkout check", () => {
   });
 });
 
-describe("tickOnce: one GitHub search per owner per pass", () => {
+describe("tickOnce: one GitHub search per pass", () => {
   test("a pass that launches searches once, for all five labels, before the answer sync", () => {
     for (const o of [out.launched, out.multiLabel, out.syncBlocking, out.planBlocked]) {
-      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+      expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
       expect(o.calls.filter((c) => c === "searchOpenIssuesByLabels")).toHaveLength(1);
       expect(o.calls.indexOf("searchOpenIssuesByLabels")).toBeLessThan(o.calls.indexOf("syncAnswers"));
     }
@@ -235,7 +235,7 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
 
   test("passes that end before selection still search only once", () => {
     for (const o of [out.hold, out.noWebhook, out.slotsBusy, out.quotaExhausted, out.maxWorkersZero, out.lowMemory, out.quotaUnknown])
-      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+      expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
     expect(out.updated.searches).toEqual([]);
   });
 
@@ -250,14 +250,14 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
   test("a pass that may have changed labels after its search (a changed decision issue, an umbrella closing an issue) searches the launch labels again", () => {
     const launched = (o: Out) => o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`);
     for (const o of [out.decidedReady, out.umbrellaClosed, out.decideFailed]) {
-      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+      expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }, { scopes: ["o"], labels: LAUNCH_LABELS }]);
       expect(o.status!.queue).toMatchObject({ ready: 1 });
       expect(launched(o)).toEqual(["task o/b#8"]);
     }
     expect(out.decidedReady.status!.decisionsRecorded).toEqual(["o/a#7"]);
-    expect(out.syncFailed.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+    expect(out.syncFailed.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }, { scopes: ["o"], labels: LAUNCH_LABELS }]);
     // Nothing changed: one search, and the open decision issue stays ready.
-    expect(out.undecidedReady.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(out.undecidedReady.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
     expect(launched(out.undecidedReady)).toEqual(["task o/a#7", "task o/b#8"]);
   });
 
@@ -265,23 +265,23 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
     const failure = (o: Out) => o.state!.decisionFailures?.["o/a#7"];
     // Not due: not fetched, one search, the failure left as it was.
     expect(out.retryNotDue.answerViews).toEqual([]);
-    expect(out.retryNotDue.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(out.retryNotDue.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
     expect(failure(out.retryNotDue)).toMatchObject({ count: 1, error: "can't read o/a#7" });
     // Due: fetched and retried, searched again, and the second failure saved, not marked seen.
     expect(out.retryDue.answerViews).toEqual(["o/a#7"]);
-    expect(out.retryDue.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+    expect(out.retryDue.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }, { scopes: ["o"], labels: LAUNCH_LABELS }]);
     expect(failure(out.retryDue)).toMatchObject({ count: 2, error: "gh issue close 7 --repo o/a failed (1): HTTP 502" });
     expect(out.retryDue.state!.decisionSeen).toEqual({});
   });
 
   test("an excluded repo's decision issue goes neither to the answer sync nor triggers a second search", () => {
     expect(out.excludedDecision.answersFrom).toEqual([[]]);
-    expect(out.excludedDecision.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(out.excludedDecision.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
   });
 
-  test("one search per owner, each bucket holding every owner's issues", () => {
+  test("one search for every owner, each bucket holding every owner's issues", () => {
     const o = out.twoOwners;
-    expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "p", labels: ALL_LABELS }]);
+    expect(o.searches).toEqual([{ scopes: ["o", "p"], labels: ALL_LABELS }]);
     expect(o.status!.queue).toMatchObject({ improvements: 2 });
   });
 });
@@ -329,15 +329,18 @@ describe("tickOnce: dry run", () => {
     expect(o.syncs).toEqual([{ repo: "o/a", checkOnly: true }, { repo: "o/b", checkOnly: true }]);
   });
   test("searches once, for the launch labels only", () => {
-    expect(out.dryRun.searches).toEqual([{ owner: "o", labels: LAUNCH_LABELS }]);
+    expect(out.dryRun.searches).toEqual([{ scopes: ["o"], labels: LAUNCH_LABELS }]);
     expect(out.dryRun.printed!.queue).toMatchObject({ improvements: 2 });
   });
 });
 
 describe("tickOnce: contributor repos", () => {
   test("a repo in contributorRepos is searched by its slug, not its owner's whole account, and its work launches", () => {
-    expect(out.contributor.searches.map((x) => x.owner)).toEqual(["o", "team/moot"]);
+    expect(out.contributor.searches).toEqual([{ scopes: ["o", "team/moot"], labels: ALL_LABELS }]);
     expect(out.contributor.launches[0]).toContainEqual(expect.objectContaining({ mode: "implement", repo: "team/moot", issue: 5 }));
+  });
+  test("a pass that searches the launch labels again makes two searches, not two per scope", () => {
+    expect(out.contributorRelabeled.searches).toEqual([{ scopes: ["o", "team/moot"], labels: ALL_LABELS }, { scopes: ["o", "team/moot"], labels: LAUNCH_LABELS }]);
   });
 });
 
