@@ -6,7 +6,7 @@ import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "
 import { graphql, pickTaskPrFrom, taskBranch, TASK_PR_LIMIT, type GraphqlResult, type IssueRef, type TaskPrInfo } from "./github";
 import { freshRepoStates } from "./localsync";
 import { readCiBlocked, recentCiBlocked, type CiBlocked } from "./prwait";
-import { readWebhook } from "./pump";
+import { pumpResumed, readWebhook, stallReason } from "./pump";
 import { discoverRepos, selfOutOfScope } from "./repos";
 import { ACTIVE, activeWebhookError, listJobs, loadState, readJson, type Job, type RepoInfo, type State, type WebhookError } from "./store";
 
@@ -179,14 +179,12 @@ export function taskPrsFrom(targets: { repo: string; issue: number }[], data: Re
   return out;
 }
 
-export function jobView(j: Job, cfg: Config, now: number): JobView {
-  const beat = Date.parse(j.heartbeatAt ?? j.startedAt ?? j.createdAt);
-  const ref = j.status === "launched" ? Date.parse(j.createdAt) : Math.max(beat, j.councilUntil ? Date.parse(j.councilUntil) : 0);
-  const limit = (j.status === "launched" ? cfg.launchTimeoutMinutes : cfg.staleMinutes) * 60_000;
+/** `resumed`: when the pump last came back from being down (pumpResumed), so `stale` is what the reaper would stall. */
+export function jobView(j: Job, cfg: Config, now: number, resumed: number): JobView {
   return {
     id: j.id, mode: j.mode, status: j.status, issue: j.issue, title: j.title,
     createdAt: j.createdAt, startedAt: j.startedAt, heartbeatAt: j.heartbeatAt, finishedAt: j.finishedAt,
-    stale: ACTIVE.includes(j.status) && Number.isFinite(ref) && now - ref > limit,
+    stale: stallReason(j, cfg, now, resumed) !== null,
     ...(j.summary ? { summary: clip(j.summary, 300) } : {}),
   };
 }
@@ -207,6 +205,7 @@ export function issueState(labels: string[]): IssueState {
 export function buildOverview(inp: OverviewInput): Overview {
   const { cfg, now, gh } = inp;
   const since = now - inp.windowDays * DAY;
+  const resumed = pumpResumed(inp.state, now);
   const inScope = new Set(inp.repos.map((r) => lc(r.slug)));
   const truncated: string[] = [];
 
@@ -243,12 +242,12 @@ export function buildOverview(inp: OverviewInput): Overview {
     const slug = r.slug;
     const rs = inp.state.repos[slug];
     const jobs = inp.jobs.filter((j) => lc(j.repo) === lc(slug));
-    const active = jobs.filter((j) => ACTIVE.includes(j.status)).map((j) => jobView(j, cfg, now));
+    const active = jobs.filter((j) => ACTIVE.includes(j.status)).map((j) => jobView(j, cfg, now, resumed));
     const recentAll = jobs.filter((j) => j.finishedAt && Date.parse(j.finishedAt) >= since).sort((a, b) => b.finishedAt!.localeCompare(a.finishedAt!));
     const pendingAnswers = (inp.pending[slug] ?? []).map((d) => ({ number: d.number, question: clip(d.question, 200), answer: clip(d.answer, 300), at: d.at }));
     const base = {
       slug, url: `https://github.com/${slug}`, defaultBranch: r.defaultBranch, localSync: rs?.localSync ?? null,
-      jobs: { active, recent: recentAll.slice(0, 8).map((j) => jobView(j, cfg, now)), recentCount: recentAll.length },
+      jobs: { active, recent: recentAll.slice(0, 8).map((j) => jobView(j, cfg, now, resumed)), recentCount: recentAll.length },
       attention: attention.filter((a) => lc(a.repo) === lc(slug)), pendingAnswers,
     };
     const localHold = rs?.localSync && ["diverged", "error"].includes(rs.localSync.status) ? "Agents skip this repo until your local checkout is reconciled with origin" : null;

@@ -96,6 +96,10 @@ export type State = {
   selfUpdate?: SelfUpdateState;
   /** How far the live checkout is behind its origin's default branch (src/livecheckout.ts). Only with `selfUpdate` off. */
   liveCheckout?: LiveCheckoutState;
+  /** When the pump's last pass started, whatever came of it (src/pump.ts trackPass). Never written by a dry run. */
+  lastPassAt?: string;
+  /** When the pump last came back after being down, e.g. the machine was off or asleep: the first pass after the gap. */
+  pumpResumedAt?: string;
   /** The pump's run of tick passes that threw (src/faults.ts trackTickFailure); cleared by the next pass that completes. */
   tickFailure?: TickFailure;
   /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */

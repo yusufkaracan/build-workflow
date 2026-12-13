@@ -28,6 +28,10 @@ type Out = {
 };
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
+type ReapOut = Out & { reaped: string[]; jobs: Record<string, string> };
+let machineOff: ReapOut[];
+let gaps: Record<string, ReapOut>;
+let earlyEnds: Record<string, { passes: ReapOut[]; last: ReapOut }>;
 let days: { oldDay: string; recentDay: string };
 let oldUnknown: string;
 beforeAll(() => {
@@ -35,7 +39,7 @@ beforeAll(() => {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, oldUnknown, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -372,6 +376,70 @@ describe("tickOnce: saving state", () => {
     expect(o.state!.quotaUnknownSince).toBe(o.status!.at);
     expect(o.state!.repos["o/a"].localSync.status).toBe("in-sync");
     expect(o.state!.repos["o/b"].localSync.status).toBe("in-sync");
+  });
+});
+
+describe("tickOnce: the machine was off or asleep (#122)", () => {
+  const [RUN, PLAN, LAUNCHED] = ["20261206-1230-implement-a-102-beat", "20261206-1230-plan-b-plan", "20261206-1329-implement-c-5-lnch"];
+  const BACK = "2026-12-07T09:46:10.000Z";
+  const downLines = (o: Out) => o.log.filter((l) => l.startsWith("pump was down"));
+
+  test("the first pass after the gap stalls nothing, touches no workspace, label or cooldown, and records the resume", () => {
+    const o = machineOff[0]!;
+    expect(o.calls).toContain("reap");
+    expect(o.jobs).toEqual({ [RUN]: "running", [PLAN]: "running", [LAUNCHED]: "launched" });
+    expect(o.reaped).toEqual([]);
+    expect(o.state!.repos["o/b"]?.cooldownUntil).toBeUndefined();
+    expect(o.state).toMatchObject({ lastPassAt: BACK, pumpResumedAt: BACK });
+  });
+  test("it logs the gap and the active jobs once, not again on the next passes", () => {
+    expect(downLines(machineOff[0]!)).toEqual(["pump was down 1216 min (last pass 2026-12-06T13:30:10.000Z); 3 active job(s) get a fresh heartbeat window"]);
+    for (const o of machineOff.slice(1)) {
+      expect(downLines(o)).toEqual([]);
+      expect(o.state).toMatchObject({ lastPassAt: o.status!.at, pumpResumedAt: BACK });
+    }
+  });
+  test("a launched job gets launchTimeoutMinutes from the resume", () => {
+    expect(machineOff.map((o) => o.jobs[LAUNCHED])).toEqual(["launched", "launched", ...Array(6).fill("stalled")]);
+    expect(machineOff[2]!.reaped).toEqual([
+      `remove ${LAUNCHED}`, "labels o/c#5 + -agent:working",
+      `comment o/c#5 🤖 Agent job \`${LAUNCHED}\` stalled (its thread never started within 15 min). It will be retried.`,
+    ]);
+  });
+  test("running jobs that never beat again are stalled once staleMinutes pass after the resume, with the usual effects", () => {
+    for (const id of [RUN, PLAN]) expect(machineOff.map((o) => o.jobs[id!])).toEqual([...Array(7).fill("running"), "stalled"]);
+    expect(machineOff[7]!.reaped.sort()).toEqual([
+      `comment o/a#102 🤖 Agent job \`${RUN}\` stalled (no heartbeat for 60 min). It will be retried.`,
+      "labels o/a#102 + -agent:working", `remove ${RUN}`, `remove ${PLAN}`,
+    ].sort());
+    expect(machineOff[7]!.state!.repos["o/b"].cooldownUntil).toBe("2026-12-07T16:56:10.000Z");
+  });
+  test("with no active jobs the gap is recorded but not logged; a dry run records and logs nothing", () => {
+    expect(downLines(out.machineOffIdle)).toEqual([]);
+    expect(out.machineOffIdle.state).toMatchObject({ lastPassAt: BACK, pumpResumedAt: BACK });
+    expect(out.machineOffDryRun.stateUnchanged).toBe(true);
+    expect(downLines(out.machineOffDryRun)).toEqual([]);
+  });
+  test.each(["10 min", "15 min", "20 min", "no previous pass", "malformed times", "times in the future", "an older resume"])("%s: no gap, so a job silent for 61 min is stalled", (key) => {
+    const o = gaps[key]!;
+    expect(o.threw).toBeNull();
+    expect(o.jobs[RUN!]).toBe("stalled");
+    expect(downLines(o)).toEqual([]);
+    expect(o.state!.lastPassAt).toBe(BACK);
+  });
+  test("a gap just over two timer intervals counts as downtime", () => {
+    expect(gaps["21 min"]!.jobs[RUN!]).toBe("running");
+    expect(gaps["21 min"]!.state!.pumpResumedAt).toBe(BACK);
+  });
+  test.each(["paused", "not configured", "held by self-update", "updated by self-update", "throwing", "throwing on its config"])("%s: such passes record their time, so a run of them isn't downtime", (key) => {
+    const { passes, last } = earlyEnds[key]!;
+    expect(passes.map((o) => o.state!.lastPassAt)).toEqual(["09:06", "09:16", "09:26", "09:36"].map((t) => `2026-12-07T${t}:10.000Z`));
+    for (const o of passes) {
+      expect(o.threw !== null).toBe(key.startsWith("throwing"));
+      expect(o.jobs[RUN!]).toBe("running");
+    }
+    expect(last.state!.pumpResumedAt).toBeUndefined();
+    expect(last.jobs[RUN!]).toBe("stalled");
   });
 });
 

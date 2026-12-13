@@ -107,10 +107,10 @@ async function main() {
     return;
   }
   if (cmd === "doctor") return doctor();
+  // Loads the config itself, so a tick that can't still records its pass and its failure.
+  if (cmd === "tick") return tick({ dryRun: bool("--dry-run") });
   const cfg = loadConfig();
   switch (cmd) {
-    case "tick":
-      return tick({ dryRun: bool("--dry-run") });
     case "kick":
       kick();
       return console.log("kicked");

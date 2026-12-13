@@ -172,7 +172,7 @@ Two files, the second on top of the first:
 | `maxPlansPerDay` | Maximum plan launches per UTC day (12). Tasks, filed improvements and plan turns that act on your answered decisions continue after the cap. You can change it without editing this file: see *Owner settings* below. |
 | `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. Owner setting. |
 | `memPerWorkerMb` | Rough RAM per newly launched worker (500); limits how many workers one pump run starts at once. Owner setting. |
-| `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |
+| `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. After the pump was down for more than 20 minutes (the machine was off or asleep), both times count from its first run back, so a resumed worker has time to beat again. |
 | `maxStackedPerRepo`, `planCooldownHours`, `stackBranch` | Size of the improvement stack, the planning cooldown after a failure, and the stack branch name. |
 | `quota.*` | Dashboard URL, weekly reserve kept for you (`reservePct`), 5-hour thresholds, how far ahead of the weekly pace counts as tight (`aheadOfPacePct`), staleness limit. All but the URL are owner settings. |
 | `review.*` | Model and effort for the local Codex review fallback, and `proxyUrl`, CLIProxyAPI's URL for it (see *You need*). |

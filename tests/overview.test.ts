@@ -9,7 +9,7 @@ import { buildOverview, issueState, jobView, overviewQuery, reviewTargets, taskP
 import { webhookBanner } from "../src/digest";
 import { issueSearchCommand } from "../src/github";
 import type { PipelineFault } from "../src/faults";
-import { activeWebhookError, type Job, type RepoInfo, type WebhookError } from "../src/store";
+import { activeWebhookError, type Job, type RepoInfo, type State, type WebhookError } from "../src/store";
 
 const cfg = { ...readConfig(undefined, null, null), owners: ["o"], exclude: ["o/gone"], stackBranch: "agent/improvements", staleMinutes: 60, launchTimeoutMinutes: 15 };
 const NOW = Date.parse("2026-10-26T12:00:00Z");
@@ -88,11 +88,11 @@ describe("issue states and jobs", () => {
   });
   test("jobs past the pump's deadlines are stale; finished ones never are", () => {
     const job = (status: Job["status"], over: Partial<Job> = {}): Job => ({ id: "j-test-1", mode: "implement", repo: "o/a", defaultBranch: "main", status, attempt: 1, quotaState: "normal", teamAllowed: false, codexReview: true, createdAt: iso(2), notes: ["PRIVATE"], ...over });
-    expect(jobView(job("launched", { createdAt: iso(0.5) }), cfg, NOW).stale).toBe(true);
-    expect(jobView(job("running", { heartbeatAt: iso(0.5) }), cfg, NOW).stale).toBe(false);
-    expect(jobView(job("running", { heartbeatAt: iso(1.5) }), cfg, NOW).stale).toBe(true);
-    expect(jobView(job("done", { finishedAt: iso(1) }), cfg, NOW).stale).toBe(false);
-    expect(JSON.stringify(jobView(job("running"), cfg, NOW))).not.toContain("PRIVATE");
+    expect(jobView(job("launched", { createdAt: iso(0.5) }), cfg, NOW, 0).stale).toBe(true);
+    expect(jobView(job("running", { heartbeatAt: iso(0.5) }), cfg, NOW, 0).stale).toBe(false);
+    expect(jobView(job("running", { heartbeatAt: iso(1.5) }), cfg, NOW, 0).stale).toBe(true);
+    expect(jobView(job("done", { finishedAt: iso(1) }), cfg, NOW, 0).stale).toBe(false);
+    expect(JSON.stringify(jobView(job("running"), cfg, NOW, 0))).not.toContain("PRIVATE");
   });
 });
 
@@ -239,6 +239,17 @@ describe("buildOverview", () => {
       const [a, b] = [now.attention.find((x) => x.kind === "review")!, then.attention.find((x) => x.kind === "review")!];
       for (const k of Object.keys(b)) if (k !== "action") expect((a as any)[k]).toEqual((b as any)[k]);
     });
+  });
+
+  test("after the machine was off, a job is stale only once the reaper would stall it (#122)", () => {
+    const silent: Job = { ...running, createdAt: iso(12), heartbeatAt: iso(11) };
+    const stale = (state: Partial<State>) =>
+      buildOverview(input({ jobs: [silent], state: { repos: {}, plansByDay: {}, ...state } })).repos[0].jobs.active[0]!.stale;
+    expect(stale({ lastPassAt: iso(0.1) })).toBe(true);
+    expect(stale({ lastPassAt: iso(0.1), pumpResumedAt: iso(0.5) })).toBe(false);
+    expect(stale({ lastPassAt: iso(0.1), pumpResumedAt: iso(1.1) })).toBe(true);
+    // Booted, but the first pass hasn't run yet: it will start the job's window afresh.
+    expect(stale({ lastPassAt: iso(11) })).toBe(false);
   });
 
   test("per repo: umbrella first, what's stacked since the last merged umbrella, the queue, and links between issues, jobs and PRs", () => {
