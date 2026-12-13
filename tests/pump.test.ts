@@ -176,6 +176,10 @@ describe("launching through the webhook", () => {
   test("a record marks its label edit as pending only until the edit's outcome is known", () => {
     expect(out.pending).toEqual({ atEdit: true, atPost: false, left: [] }); // left: after successes and failures alike
   });
+  test("a failed write of that outcome doesn't stop the launch or the ones after it", () => {
+    expect(out.blockedWrite).toMatchObject({ result: { launched: 2, held: -1 }, posts: ["B", "B"], job: { status: "launched", labelsPending: true } });
+    expect(out.stored).toContain("couldn't record that its label edit went through");
+  });
   test("no webhook URL is stored or logged", () => {
     expect(out.stored).toContain("hook_not_found"); // the log and the jobs were captured
     expect(out.stored).not.toContain("secret-token");

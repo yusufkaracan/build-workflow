@@ -747,8 +747,13 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   } catch (e) {
     return fail(scrubUrls((e as Error).message, webhook), "labels");
   }
-  // Before the POST, after which a worker writes to the record too.
-  if (l.issue) updateJob(job.id, (j) => void Object.assign(j, labelsSettled));
+  // Before the POST, after which a worker writes to the record too. Only the launch-failing fault reads it, so a write
+  // that fails doesn't stop the launch: the record then just says nothing about labels.
+  try {
+    if (l.issue) updateJob(job.id, (j) => void Object.assign(j, labelsSettled));
+  } catch (e) {
+    log(`launch of ${job.id}: couldn't record that its label edit went through: ${(e as Error).message}`);
+  }
   try {
     res = await io.fetch(webhook, {
       method: "POST",

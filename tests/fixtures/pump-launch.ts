@@ -1,7 +1,7 @@
 // Runs the pump's launch path against fake webhooks and fake GitHub labels, on the scratch state folder in
 // AGENT_HOME, and prints what it saw as JSON for tests/pump.test.ts. It is a separate process because PATHS is
 // fixed when src/config is first imported, and bun test shares modules between test files.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PATHS, readConfig } from "../../src/config";
@@ -233,6 +233,18 @@ const out: Record<string, unknown> = {};
     runs.push({ attempt: j.attempt, failed: attempts(), calls: calls.splice(0) });
   }
   out.pending = { ...pending, left: listJobs().filter((x) => "labelsPending" in x).map((x) => x.id) };
+  // The write that clears labelsPending fails (a directory is in the way of its temp file): the launch goes on.
+  const blocked = io([200]);
+  const real = { ...blocked.fake };
+  let tmp = "";
+  blocked.fake.editLabels = (...a) => {
+    tmp = join(PATHS.jobs, `${listJobs().find((x) => x.issue === 72)!.id}.json.tmp-${process.pid}`);
+    mkdirSync(tmp);
+    real.editLabels(...a);
+  };
+  blocked.fake.fetch = (...a) => (rmSync(tmp, { recursive: true }), real.fetch(...a));
+  const result = await launchAll(cfg, state, [impl("o/b", 72), impl("o/a", 73)], quota, URL_B, repos, blocked.fake);
+  out.blockedWrite = { result, posts: blocked.posts, job: listJobs().find((x) => x.issue === 72)! };
   out.labelThenWorker = { cleanup: label.labels, afterLabelFailure, runs };
 }
 out.jobs = listJobs().map((j) => ({ issue: j.issue, mode: j.mode, status: j.status, attempt: j.attempt, launchFailed: j.launchFailed ?? false, labelStepFailed: j.labelStepFailed ?? null, summary: j.summary ?? "" }));
