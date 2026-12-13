@@ -41,6 +41,8 @@ export type Attention = {
   stacked?: number;
   /** umbrella: why the stack is stuck without the owner (umbrellaStuck). Left out when it isn't. `detail` then says it in words. */
   stuck?: StuckReason[];
+  /** umbrella: why the umbrella PR couldn't be looked up, when the lookup failed. One may well be open. */
+  lookupError?: string;
   /** review: the issue's agent PR (head agent/task-<n>), when the lookup found one. `detail` says so when it is no longer open. */
   pr?: TaskPrInfo;
 };
@@ -68,6 +70,9 @@ export type UmbrellaInfo = {
   checks?: string | null;
 };
 
+/** An umbrella PR lookup that failed, with its cause in one clean line: unlike undefined, it doesn't mean no PR is open. */
+export type UmbrellaLookupFailed = { error: string };
+
 export type AttentionInput = {
   needs: IssueRef[];
   review: IssueRef[];
@@ -77,7 +82,7 @@ export type AttentionInput = {
   /** pr-wait's recent sightings of GitHub Actions refusing jobs (recentCiBlocked). */
   ciBlocked?: CiBlocked;
   /** The open umbrella PR for a repo, if any. Only called for repos with stacked improvements. */
-  umbrellaFor: (repo: string) => UmbrellaInfo | undefined;
+  umbrellaFor: (repo: string) => UmbrellaInfo | UmbrellaLookupFailed | undefined;
   /**
    * The newest agent PR for an agent:review issue (pickTaskPr), or undefined when none was found or the lookup failed.
    * Without it, or when it returns undefined, the review item is the plain "review and merge" one.
@@ -108,13 +113,19 @@ const age = (ms: number) => {
   return h >= 48 ? `${Math.floor(h / 24)} days` : `${h}h`;
 };
 
+/** What to do about a stack whose umbrella PR couldn't be looked up: opening one could be wrong, since it may be open. */
+const findUmbrella = (repo: string) => `Look for the umbrella PR at github.com/${repo}/pulls, then review and merge it`;
+
 /** The words for a stuck stack, and the one thing to do about it. */
-function stuckText(repo: string, reasons: StuckReason[], stacked: number, pr: UmbrellaInfo | undefined, stackCap: number | undefined, now: number) {
+function stuckText(repo: string, reasons: StuckReason[], stacked: number, pr: UmbrellaInfo | undefined, lookupFailed: boolean, stackCap: number | undefined, now: number) {
   const why = reasons.map((r) =>
     r === "at-cap" ? `at the stack cap (${stacked}/${stackCap}), so planning for this repo is paused`
       : r === "stale" ? `open ${age(now - Date.parse(pr!.createdAt!))}`
         : r === "conflicting" ? "it has merge conflicts"
           : "its checks are failing");
+  if (!pr && lookupFailed) {
+    return { detail: [...why, "its umbrella PR couldn't be looked up"].join("; "), action: `${findUmbrella(repo)} to resume planning` };
+  }
   if (!pr) {
     return {
       detail: [...why, "no umbrella PR is open"].join("; "),
@@ -177,13 +188,17 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
   }
   for (const repo of [...new Set(inp.stacked.map((i) => i.repo))].filter((r) => !skip(r)).sort()) {
     const n = inp.stacked.filter((i) => i.repo === repo).length;
-    const pr = inp.umbrellaFor(repo);
-    const item: Attention = pr
-      ? { kind: "umbrella", repo, number: pr.number, url: pr.url, title: `${n} stacked improvement(s)`, stacked: n, action: `Review and merge umbrella PR #${pr.number} to land them` }
-      : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" };
+    const found = inp.umbrellaFor(repo);
+    const lookupError = found && "error" in found ? found.error : undefined;
+    const pr = found && "error" in found ? undefined : found;
+    const item: Attention = lookupError !== undefined
+      ? { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, lookupError, action: `${findUmbrella(repo)} to land them` }
+      : pr
+        ? { kind: "umbrella", repo, number: pr.number, url: pr.url, title: `${n} stacked improvement(s)`, stacked: n, action: `Review and merge umbrella PR #${pr.number} to land them` }
+        : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" };
     const now = inp.now ?? Date.now();
     const stuck = umbrellaStuck(n, pr, inp.stackCap, now);
-    out.push(stuck.length ? { ...item, stuck, ...stuckText(repo, stuck, n, pr, inp.stackCap, now) } : item);
+    out.push(stuck.length ? { ...item, stuck, ...stuckText(repo, stuck, n, pr, lookupError !== undefined, inp.stackCap, now) } : item);
   }
   for (const i of inp.review) {
     // agent:ready + agent:review is a follow-up the owner sent back for changes, queued for the pump (#85): not a PR to review.
