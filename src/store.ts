@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
+import type { ClaudeLoginState } from "./claudelogin";
 import type { QuotaState } from "./quota";
 import type { LiveCheckoutState } from "./livecheckout";
 import type { SelfUpdateState } from "./selfupdate";
@@ -33,8 +34,21 @@ export type Job = {
   filedIssue?: number;
   filedIssues?: number[]; // when a plan job filed more than one
   notes: string[];
-  /** Its webhook POST failed, so no T3 thread ever started: not an attempt (see failedAttempts). */
+  /**
+   * Its launch failed before any T3 thread could start (GitHub labels, or a webhook that refused the POST): not an
+   * attempt (see failedAttempts).
+   */
   launchFailed?: boolean;
+  /**
+   * With launchFailed: the GitHub label step the launch failed on, the repo's label setup or the issue's agent:working
+   * edit. Absent when the webhook refused it, and on records from before this field. The launch-failing fault reads it.
+   */
+  labelStepFailed?: "setup" | "edit";
+  /**
+   * Saved before the launch's agent:working edit and removed once that succeeded or failed, so a record that still has
+   * it (an edit under way, or a pump that died in it) says nothing about labels to the launch-failing fault.
+   */
+  labelsPending?: boolean;
   workspace?: { path: string; branch: string | null; base: string };
   /**
    * The T3 worktree its worker's thread runs in, recorded by `job brief` when the worker's cwd is inside
@@ -62,6 +76,19 @@ export type RepoInfo = {
   pushedAt: string;
   eligible: boolean;
   reason?: string;
+  /**
+   * Set while `gh repo view` keeps failing for this repo (src/repos.ts discoverRepos): the ISO time of the first failure
+   * in the current streak, kept across scans and cleared by a successful view. The rest of the entry is then the last
+   * good one (or the ineligible placeholder, if the repo was never viewed successfully).
+   */
+  lookupFailedSince?: string;
+  /** The last failed `gh repo view`'s error (its first line, credentials redacted), while `lookupFailedSince` is set. */
+  lookupError?: string;
+  /**
+   * When the scan whose successful `gh repo view` this entry's GitHub fields come from started (ISO). Kept along with
+   * the entry while later views fail; absent on entries that never reached a successful view.
+   */
+  viewedAt?: string;
 };
 
 export type State = {
@@ -77,12 +104,18 @@ export type State = {
   webhookError?: WebhookError;
   /** When the quota feed started reading `unknown` (src/faults.ts trackQuotaUnknown); cleared by the next good reading. */
   quotaUnknownSince?: string;
+  /** When this machine's Claude sign-in ends, as the pump's last pass read it (src/claudelogin.ts trackClaudeLogin). */
+  claudeLogin?: ClaudeLoginState;
   /** Job worktrees the pump's sweep couldn't delete (src/workspace.ts sweepWorktrees); an entry goes once its path is gone. */
   stuckWorktrees?: StuckWorktree[];
   /** The live checkout's self-update (src/selfupdate.ts): a hold on launches, the last failure or skip. Only with `selfUpdate` on. */
   selfUpdate?: SelfUpdateState;
   /** How far the live checkout is behind its origin's default branch (src/livecheckout.ts). Only with `selfUpdate` off. */
   liveCheckout?: LiveCheckoutState;
+  /** When the pump's last pass started, whatever came of it (src/pump.ts trackPass). Never written by a dry run. */
+  lastPassAt?: string;
+  /** When the pump last came back after being down, e.g. the machine was off or asleep: the first pass after the gap. */
+  pumpResumedAt?: string;
   /** The pump's run of tick passes that threw (src/faults.ts trackTickFailure); cleared by the next pass that completes. */
   tickFailure?: TickFailure;
   /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */
@@ -511,7 +544,8 @@ const isWholeValue = (path: string[]) =>
  * `current` didn't change keep whatever `target` holds, even where that differs from `base`. A record `current` added
  * is merged in field by field too, so one another writer added meanwhile under the same key keeps its other fields.
  * The records isWholeValue names are the exception: a changed one replaces `target`'s as one value, unless `target`'s
- * is newer.
+ * is newer. Of two repo scans, the kept one still takes the other's record of a failing `gh repo view` into account
+ * (mergeLookupFailures).
  */
 export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>, path: string[] = []) {
   for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
@@ -522,9 +556,51 @@ export function applyChanges(base: Record<string, unknown>, current: Record<stri
       if (!isRecord(target[k])) target[k] = {};
       applyChanges(b ?? {}, c, target[k] as Record<string, unknown>, [...path, k]);
     } else if (c === undefined) delete target[k];
-    else if (isWholeValue([...path, k]) && isNewer(target[k], c)) continue;
-    else target[k] = structuredClone(c);
+    else if (isWholeValue([...path, k]) && isNewer(target[k], c)) {
+      if (path.length === 0 && k === "repoCache") mergeLookupFailures(target[k] as RepoCache, c as RepoCache);
+    } else {
+      const kept = target[k];
+      target[k] = structuredClone(c);
+      if (path.length === 0 && k === "repoCache" && isRecord(kept)) mergeLookupFailures(target[k] as RepoCache, kept as RepoCache);
+    }
   }
+}
+
+type RepoCache = NonNullable<State["repoCache"]>;
+
+/** The reasons an entry gets from a successful `gh repo view` (the rest come before the view, or from a failed one). */
+const VIEWED_REASON = /^(?:archived|issues are disabled|permission .*)$/;
+/**
+ * Whether a repo scan's entry came from a successful `gh repo view` (src/repos.ts discoverRepos): in that scan, or kept
+ * from an earlier one while the view fails (`lookupFailedSince`); the never-viewed placeholder and out-of-scope entries don't.
+ */
+export const viewedOk = (r: RepoInfo) => r.eligible || VIEWED_REASON.test(r.reason ?? "");
+
+/**
+ * Of two repo scans, `winner` (the later-started one) is saved whole, except for a repo whose `gh repo view` failed in
+ * it, which is reconciled with the other scan's entry whichever was saved first:
+ *  - its GitHub fields come from the freshest successful view of the two (the later `viewedAt`), so a fallback copied
+ *    from an older list can't overwrite a view another scan just made;
+ *  - its streak starts at the earliest failure either scan saw after that view: its recorded `lookupFailedSince`, or,
+ *    when that predates the view (an earlier streak the view ended), the scan's own start, when it failed then;
+ *    `winner`'s error is kept.
+ */
+function mergeLookupFailures(winner: RepoCache, loser: RepoCache) {
+  if (!Array.isArray(winner?.repos) || !Array.isArray(loser?.repos) || typeof winner.at !== "string") return;
+  const key = (r: RepoInfo) => `${String(r?.slug ?? "").toLowerCase()}\0${r?.localPath}`;
+  const other = new Map(loser.repos.map((r) => [key(r), r]));
+  winner.repos = winner.repos.map((r) => {
+    const o = r.lookupFailedSince ? other.get(key(r)) : undefined;
+    if (!o) return r;
+    const fresher = viewedOk(o) && (o.viewedAt ?? "") > (r.viewedAt ?? "");
+    const view = fresher ? o.viewedAt! : (r.viewedAt ?? "");
+    // A scan whose view failed failed at its own start too: that counts when its recorded streak predates the view.
+    const firstAfter = (since: string | undefined, at: unknown) =>
+      !since ? undefined : since > view ? since : typeof at === "string" && at > view ? at : undefined;
+    const starts = [firstAfter(r.lookupFailedSince, winner.at), firstAfter(o.lookupFailedSince, loser.at)].filter((t): t is string => !!t).sort();
+    const data = fresher ? { ...structuredClone(o), localPath: r.localPath, hasWorkflows: r.hasWorkflows } : r;
+    return { ...data, lookupFailedSince: starts[0] ?? winner.at, lookupError: r.lookupError };
+  });
 }
 
 /** Whether `kept` is a record with a later `at` than `ours`. */
@@ -569,7 +645,7 @@ export function newJobId(mode: JobMode, repo: string, issue: number | undefined,
   return [stamp, mode, name, issue ? String(issue) : null, rand].filter(Boolean).join("-");
 }
 
-/** A failed or stalled run on an issue, which counts toward maxAttempts. A launch whose webhook POST failed never ran, so it doesn't. */
+/** A failed or stalled run on an issue, which counts toward maxAttempts. A launch that failed before a thread could start (launchFailed) never ran, so it doesn't. */
 export const countsAsAttempt = (j: Job): boolean => j.issue !== undefined && j.issue !== null && FAILED.includes(j.status) && !j.launchFailed;
 
 export function failedAttempts(jobs: Job[], repo: string, issue: number): number {

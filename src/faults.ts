@@ -1,9 +1,10 @@
 import type { QuotaState } from "./quota";
+import type { ClaudeLoginState } from "./claudelogin";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveCheckoutState } from "./livecheckout";
 import { pendingRetry, recheckNote, retryNote, short, type SelfUpdateState } from "./selfupdate";
-import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./store";
+import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWorktree, TickFailure } from "./store";
 
 /**
  * Faults of the pipeline itself, as opposed to the per-repo "Needs you" items in `src/attention.ts`.
@@ -11,6 +12,8 @@ import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, Ti
  *  - pump-not-ticking: status.json hasn't been written for 3 timer intervals (the digest runs from T3, not the pump)
  *  - tick-failing:     the pump's ticks keep throwing (a GitHub rate limit, an expired `gh` login, an outage): 3 in a
  *                      row, or for PUMP_STALE_MINUTES. While they're recent it stands in for pump-not-ticking
+ *  - claude-login:     this machine's Claude sign-in has ended, so no worker can run and launches are held; a warning
+ *                      from CLAUDE_LOGIN_WARN_HOURS before its end. A new `claude auth login` clears it
  *  - quota-unknown:    the quota feed has read `unknown` for an hour, so the pump runs one worker and plans nothing
  *  - repeated-stalls:  the reaper stalled 2+ jobs in the window, which usually means a broken worker setup
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
@@ -24,9 +27,14 @@ import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, Ti
  *                      retired model, an expired Codex login), so no cross-provider review happens; a success clears it
  *  - live-checkout-behind: with self-update off, the checkout the pipeline runs from has been behind its origin's default
  *                      branch for LIVE_CHECKOUT_BEHIND_HOURS, so merged code isn't running; a pull clears it
+ *  - repo-lookup-failing: `gh repo view` has failed for a repo for REPO_LOOKUP_FAILING_MINUTES (src/repos.ts keeps its
+ *                      last good entry meanwhile, or none if it never had one); a warning, a successful view clears it
+ *  - launch-failing:   a repo's last LAUNCH_FAILURES_THRESHOLD or more launches in the window all failed on GitHub labels,
+ *                      so no worker starts and the attempt cap never stops it; one per repo. A later launch there that
+ *                      gets past its label step clears it. Webhook refusals have their own banner and don't count
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "launch-failing";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -48,6 +56,8 @@ export const PUMP_STALE_MINUTES = 3 * PUMP_INTERVAL_MINUTES;
 export const TICK_FAILURES_THRESHOLD = 3;
 /** The longest error text a tick failure keeps. */
 export const TICK_ERROR_MAX = 300;
+/** The Claude sign-in's end is announced this long before it. */
+export const CLAUDE_LOGIN_WARN_HOURS = 72;
 /** The quota feed must have read `unknown` this long before it's a fault: one failed fetch isn't. */
 export const QUOTA_UNKNOWN_MINUTES = 60;
 /** This many stalled jobs within the window make a fault. */
@@ -65,17 +75,23 @@ export const DECISION_FAILURES_THRESHOLD = 2;
 export const DECISION_FAILURE_MINUTES = 30;
 /** This many Codex reviews in a row must have failed before it's a fault: reviews are infrequent, and one can fail on its own. */
 export const CODEX_REVIEW_FAILURES_THRESHOLD = 2;
+/** A repo's `gh repo view` must have kept failing this long before it's a fault: the scan retries every ~10 min. */
+export const REPO_LOOKUP_FAILING_MINUTES = 60;
+/** This many launches in a row in one repo must have failed on GitHub labels before it's a fault. */
+export const LAUNCH_FAILURES_THRESHOLD = 3;
 
 export type FaultInput = {
   now: number;
   /** status.json's `at`: when the pump last finished a tick. */
   statusAt?: string | null;
+  /** state.json's `claudeLogin` (src/claudelogin.ts trackClaudeLogin). */
+  claudeLogin?: ClaudeLoginState;
   /** state.json's `quotaUnknownSince` (trackQuotaUnknown). */
   quotaUnknownSince?: string;
   /** Why the last reading was unknown (status.json's quota.detail), if the pump recorded it. */
   quotaDetail?: string;
   jobs: Job[];
-  /** How far back stalled jobs count. Default STALLS_WINDOW_HOURS. */
+  /** How far back stalled jobs and failed launches count. Default STALLS_WINDOW_HOURS. */
   windowHours?: number;
   /** state.json's `stuckWorktrees` (trackStuckWorktrees). */
   stuckWorktrees?: StuckWorktree[];
@@ -94,6 +110,10 @@ export type FaultInput = {
   codexReviewFailure?: CodexReviewFailure;
   /** state.json's `liveCheckout` (src/livecheckout.ts). The pump drops it while `selfUpdate` is on. */
   liveCheckout?: LiveCheckoutState;
+  /** state.json's `repoCache.repos` (src/repos.ts): entries with `lookupFailedSince` are failing their `gh repo view`. */
+  repos?: RepoInfo[];
+  /** Repos out of scope now (the config's exclude list): no launch there will ever clear a launch-failing fault. */
+  excluded?: (repo: string) => boolean;
 };
 
 const MIN = 60_000;
@@ -140,6 +160,32 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       detail: `${tf!.count} tick(s) in a row failed since ${utc(tf!.since)}, the last at ${utc(tf!.lastAt)}: ${error || "no error recorded"}; meanwhile no jobs are launched`,
       action: tickFailureAction(error),
       since: tf!.since,
+    });
+  }
+
+  const cl = inp.claudeLogin;
+  const loginEnd = cl ? Date.parse(cl.endsAt) : NaN;
+  if (loginEnd <= now) {
+    const { heldSince, notHeld } = cl!;
+    out.push({
+      kind: "claude-login",
+      title: `This machine's Claude sign-in has ended${heldSince ? ", and launches are held" : ""}`,
+      detail: `Ended ${utc(cl!.endsAt)}; `
+        + (heldSince ? `launches have been held since ${utc(heldSince)}, because no Claude worker can run without it`
+          : notHeld === "off" ? "launches go on, since claudeLoginHold is false, but workers that use this sign-in can't run"
+          : notHeld === "unread" ? "that's from an earlier reading: the last `claude auth status` couldn't be read, so launches aren't held"
+          : "the pump holds launches from its next run"),
+      action: "Run `claude auth login` on this machine",
+      since: cl!.endsAt,
+    });
+  } else if (loginEnd - now <= CLAUDE_LOGIN_WARN_HOURS * 60 * MIN) {
+    out.push({
+      kind: "claude-login",
+      title: `This machine's Claude sign-in ends ${utc(cl!.endsAt)}`,
+      detail: `That's in ${ago(loginEnd - now)}; after it no Claude worker can run`
+        + (cl!.notHeld === "off" ? ", and launches go on, since claudeLoginHold is false" : ", so the pump holds launches until there's a new sign-in"),
+      action: "Run `claude auth login` on this machine",
+      severity: "warn",
     });
   }
 
@@ -290,7 +336,72 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       since: lc.behindSince!,
     });
   }
+
+  const failing = (inp.repos ?? [])
+    .filter((r) => r.lookupFailedSince && Number.isFinite(Date.parse(r.lookupFailedSince)) && now - Date.parse(r.lookupFailedSince) >= REPO_LOOKUP_FAILING_MINUTES * MIN)
+    .sort((a, b) => a.lookupFailedSince!.localeCompare(b.lookupFailedSince!));
+  if (failing.length) {
+    const kept = (r: RepoInfo) => (r.eligible
+      ? "its last good entry is kept"
+      : r.reason?.startsWith("gh repo view failed") ? "never looked up successfully, so it gets no jobs" : `its last entry is kept: ${clean(r.reason ?? "", 60)}`);
+    out.push({
+      kind: "repo-lookup-failing",
+      title: failing.length === 1 ? `GitHub lookups of ${failing[0].slug} keep failing` : `GitHub lookups of ${failing.length} repos keep failing`,
+      detail: failing.slice(0, 5).map((r) => `${r.slug} since ${utc(r.lookupFailedSince!)} (${kept(r)}): ${clean(r.lookupError ?? "", 120) || "no error recorded"}`).join("; ")
+        + `${failing.length > 5 ? `; and ${failing.length - 5} more` : ""}; the pump retries every ~${PUMP_INTERVAL_MINUTES} min`,
+      action: `Run \`gh auth status\`, then \`gh repo view ${shq(failing[0].slug)}\` to see the error`,
+      since: failing[0].lookupFailedSince!,
+      severity: "warn",
+    });
+  }
+
+  for (const { repo, failed } of labelFailureStreaks(inp.jobs, from)) {
+    if (failed.length < LAUNCH_FAILURES_THRESHOLD || inp.excluded?.(repo)) continue;
+    const first = failed.at(-1)!;
+    // The summary is already without URLs; firstErrorLine also takes out anything that looks like a credential.
+    const error = firstErrorLine((failed[0].summary ?? "").replace(/^launch failed: /, ""));
+    out.push({
+      kind: "launch-failing",
+      title: `Launches in ${repo} keep failing on GitHub labels`,
+      detail: `${failed.length} launches in a row failed since ${utc(endedAt(first))}, the last at ${utc(endedAt(failed[0]))}: ${error || "no error recorded"}; no worker started, so none of them counts as an attempt and the pump keeps trying`,
+      action: /'agent:[\w-]+' not found/.test(error)
+        ? `Run \`agentctl labels ${shq(repo)}\`: the repo is missing a pipeline label`
+        : tickFailureAction(error),
+      since: endedAt(first),
+    });
+  }
   return out;
+}
+
+const endedAt = (j: Job) => j.finishedAt ?? j.createdAt;
+
+/**
+ * Per repo, its latest launches in a row that failed on GitHub labels (Job.labelStepFailed) since `from`, newest first;
+ * repos whose latest launch got past its label step are left out. A plan launch has no issue to label, so one that went
+ * through shows only that the repo's label setup works: it ends a run of failed setups, but not one of failed edits.
+ * So does an issue's launch whose label edit has no outcome (Job.labelsPending).
+ */
+function labelFailureStreaks(jobs: Job[], from: number): { repo: string; failed: Job[] }[] {
+  const byRepo = new Map<string, Job[]>();
+  for (const j of jobs) {
+    const k = j.repo.toLowerCase();
+    byRepo.set(k, [...(byRepo.get(k) ?? []), j]);
+  }
+  const out: { repo: string; failed: Job[] }[] = [];
+  for (const launches of byRepo.values()) {
+    launches.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const failed: Job[] = [];
+    let setupWorks = false;
+    for (const j of launches) {
+      if (!j.labelStepFailed) {
+        if (j.issue && !j.labelsPending) break;
+        setupWorks = true;
+      } else if ((j.labelStepFailed === "setup" && setupWorks) || !(Date.parse(endedAt(j)) >= from)) break;
+      else failed.push(j);
+    }
+    if (failed.length) out.push({ repo: failed[0].repo, failed });
+  }
+  return out.sort((a, b) => endedAt(a.failed.at(-1)!).localeCompare(endedAt(b.failed.at(-1)!)));
 }
 
 const CONNECTION_RE = /connection refused|ECONNREFUSED|ECONNRESET|failed to connect|error sending request|could not connect|connection (?:reset|closed)|stream disconnected|dns error|network is unreachable|no route to host/i;
@@ -371,7 +482,7 @@ export function trackCodexReview(state: Pick<State, "codexReview">, outcome: Cod
   cr.failure = { since: prev?.since ?? at, lastAt: at, count: (prev?.count ?? 0) + 1, exit: outcome.exit, viaProxy: outcome.viaProxy, error: outcome.error };
 }
 
-/** What to do about a failing tick, by its error: a GitHub rate limit, a `gh` login problem, or anything else. */
+/** What to do about a failing tick, or launches failing on labels, by the error: a GitHub rate limit, a `gh` login problem, or anything else. */
 function tickFailureAction(error: string): string {
   if (/rate limit/i.test(error)) return "GitHub is rate-limiting the pump's `gh` calls; it retries every tick, and this usually clears within minutes. If it doesn't, check `gh api rate_limit`";
   if (/\b401\b|authenticat|gh auth login|not logged in/i.test(error)) return "Run `gh auth status`, then `gh auth login` if its token is expired or revoked";
@@ -429,12 +540,17 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
 /** One line for a fault in `doctor` and `status`: `<title> — <action>`. */
 export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
 
-/** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+/**
+ * pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this.
+ * `excluded` (the config's exclude list) keeps repos out of scope now out of the repo-lookup and launch-failing faults,
+ * even before the cached repo list catches up.
+ */
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache" | "claudeLogin">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
-    now, jobs, windowHours,
+    now, jobs, windowHours, excluded,
     statusAt: typeof status?.at === "string" ? status.at : null,
+    claudeLogin: state.claudeLogin,
     quotaUnknownSince: state.quotaUnknownSince,
     stuckWorktrees: state.stuckWorktrees,
     selfUpdate: state.selfUpdate,
@@ -442,6 +558,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     decisionFailures: state.decisionFailures,
     codexReviewFailure: state.codexReview?.failure,
     liveCheckout: state.liveCheckout,
+    repos: excluded ? state.repoCache?.repos.filter((r) => !excluded(r.slug)) : state.repoCache?.repos,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }

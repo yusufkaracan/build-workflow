@@ -52,6 +52,14 @@ const PER_LABEL_LIMIT = 200;
 /** GitHub's search returns at most 1000 results, whatever the limit. */
 const SEARCH_MAX = 1000;
 
+/** The query term for "any of `labels`" (`label:a,b` is an OR). Throws on labels one search can't hold or a query can't carry unquoted. */
+function labelTerm(labels: string[]): string {
+  if (!labels.length) throw new Error("label search: no labels");
+  if (labels.length * PER_LABEL_LIMIT > SEARCH_MAX) throw new Error(`label search: at most ${SEARCH_MAX / PER_LABEL_LIMIT} labels per search`);
+  for (const l of labels) if (!/^[\w:.-]+$/.test(l)) throw new Error(`label search: label ${JSON.stringify(l)} needs quoting in a search query`);
+  return `label:${labels.join(",")}`;
+}
+
 /**
  * The `gh` command for one search of open issues carrying any of `labels`. The labels go in the query (`label:a,b`
  * is an OR); `--label a,b` would be sent as one quoted label and match nothing. The limit leaves every label the 200
@@ -59,11 +67,8 @@ const SEARCH_MAX = 1000;
  * run out, so a high limit costs nothing when there are few.
  */
 export function labelSearchCommand(scope: string, labels: string[], withBody = false): string[] {
-  if (!labels.length) throw new Error("labelSearchCommand: no labels");
-  if (labels.length * PER_LABEL_LIMIT > SEARCH_MAX) throw new Error(`labelSearchCommand: at most ${SEARCH_MAX / PER_LABEL_LIMIT} labels per search`);
-  for (const l of labels) if (!/^[\w:.-]+$/.test(l)) throw new Error(`labelSearchCommand: label ${JSON.stringify(l)} needs quoting in a search query`);
   return [
-    "gh", "search", "issues", `label:${labels.join(",")}`, ...scopeArgs(scope), "--state", "open",
+    "gh", "search", "issues", labelTerm(labels), ...scopeArgs(scope), "--state", "open",
     "--json", `${ISSUE_FIELDS}${withBody ? ",body" : ""}`, "--limit", String(labels.length * PER_LABEL_LIMIT),
   ];
 }
@@ -82,16 +87,74 @@ export function bucketByLabel(issues: IssueRef[], labels: string[]): Map<string,
 }
 
 /**
- * Open issues in one search scope (an account or an `owner/repo` slug, see searchScopes) carrying each of `labels`, from one GitHub search instead of one per label: back-to-back
- * searches trip GitHub's secondary rate limit. A combined search that comes back full may have left out some label's
- * issues (the limit is shared, and results come in best-match order, not by label), so then each label gets its own
- * search, as before.
+ * Open issues in one search scope (an account or an `owner/repo` slug, see searchScopes) carrying each of `labels`, from
+ * `gh search issues`: searchOpenIssuesByLabels' fallback for a scope with more results than one GraphQL page. One search
+ * covers all the labels, unless it comes back full: it may then have left out some label's issues (the limit is shared,
+ * and results come in best-match order, not by label), so each label gets its own search.
  */
-export function searchOpenIssuesByLabels(scope: string, labels: string[], withBody = false, exec: (cmd: string[]) => string = runOk): Map<string, IssueRef[]> {
+export function searchScopeByLabels(scope: string, labels: string[], withBody = false, exec: (cmd: string[]) => string = runOk): Map<string, IssueRef[]> {
   const search = (ls: string[]) => (JSON.parse(exec(labelSearchCommand(scope, ls, withBody))) as any[]).map((i) => toIssueRef(i, withBody));
   const found = search(labels);
   if (labels.length === 1 || found.length < labels.length * PER_LABEL_LIMIT) return bucketByLabel(found, labels);
   return new Map(labels.map((l) => [l, search([l])]));
+}
+
+/** GitHub refuses a GraphQL query that could return more nodes than this. */
+const GRAPHQL_MAX_NODES = 500_000;
+
+/**
+ * The GraphQL query for open issues carrying any of `labels` in every scope (see searchScopes): for scope `i`, the search
+ * (`s<i>`) and the account or repo itself (`o<i>`). A search in an account or repo that is gone, renamed or not readable
+ * comes back empty without an error, where `gh search` fails, so `o<i>` is what tells that from an empty queue.
+ * `followRenames: false` because a search doesn't follow a rename either. An issue holds at most 100 labels.
+ * A page is GitHub's most, 100 issues, up to 49 scopes; with more it shrinks, so the query stays within GitHub's node limit.
+ */
+export function labelScopesQuery(scopes: string[], labels: string[]): string {
+  const q = (v: string) => JSON.stringify(v);
+  const term = labelTerm(labels);
+  // Each issue counts as itself plus its 100 labels.
+  const page = Math.max(1, Math.min(100, Math.floor(GRAPHQL_MAX_NODES / (scopes.length * 101))));
+  const blocks = scopes.flatMap((scope, i) => {
+    const [owner, name] = scope.split("/");
+    return [
+      `o${i}: ${name === undefined ? `repositoryOwner(login: ${q(owner!)})` : `repository(owner: ${q(owner!)}, name: ${q(name)}, followRenames: false)`} { id }`,
+      `s${i}: search(type: ISSUE, first: ${page}, query: ${q(`${term} state:open type:issue ${name === undefined ? "user" : "repo"}:${scope}`)}) { issueCount nodes { ...Hit } }`,
+    ];
+  });
+  return `query {
+  ${blocks.join("\n  ")}
+}
+fragment Hit on Issue { number title url createdAt updatedAt repository { nameWithOwner } labels(first: 100) { nodes { name } } }`;
+}
+
+/** What searchOpenIssuesByLabels talks to. Tests swap these out. */
+export type LabelSearchIO = { graphql: (query: string) => GraphqlResult; searchScope: (scope: string, labels: string[]) => Map<string, IssueRef[]> };
+const realLabelSearchIO: LabelSearchIO = { graphql: (query) => graphql(query), searchScope: (scope, labels) => searchScopeByLabels(scope, labels) };
+
+/**
+ * Open issues carrying each of `labels` in all `scopes` (see searchScopes), in scope order, from one GitHub request
+ * however many scopes there are: back-to-back searches trip GitHub's secondary rate limit. Only a scope with more results
+ * than the page holds is searched again on its own (searchScopeByLabels), so no bucket is cut short.
+ *
+ * All or nothing: any error GitHub reports, and any scope it didn't answer for, throws. Taking such a scope as "no
+ * issues" would look like an empty queue and launch a plan turn over queued work.
+ */
+export function searchOpenIssuesByLabels(scopes: string[], labels: string[], io: LabelSearchIO = realLabelSearchIO): Map<string, IssueRef[]> {
+  const all = new Map(labels.map((l) => [l, [] as IssueRef[]]));
+  if (!scopes.length) return all;
+  const { data, errors } = io.graphql(labelScopesQuery(scopes, labels));
+  if (errors.length) throw new Error(`label search failed: ${errors.map((e) => e.message).join("; ")}`);
+  // Every scope is checked before any fallback search runs.
+  const pages = scopes.map((scope, i) => {
+    const found = data?.[`s${i}`];
+    if (!data?.[`o${i}`]) throw new Error(`label search failed: GitHub can't find ${scope}, or this login can't read it`);
+    if (typeof found?.issueCount !== "number" || !Array.isArray(found.nodes)) throw new Error(`label search failed: GitHub returned no result for ${scope}`);
+    const issues = (found.nodes as any[]).filter((n) => n?.number).map((n) => toIssueRef({ ...n, labels: n.labels?.nodes }, false));
+    return { scope, issues, complete: issues.length >= found.issueCount };
+  });
+  for (const { scope, issues, complete } of pages)
+    for (const [l, found] of complete ? bucketByLabel(issues, labels) : io.searchScope(scope, labels)) for (const i of found) all.get(l)!.push(i);
+  return all;
 }
 
 export function issueView(repo: string, n: number): { state: string; labels: string[]; title: string; url: string } | null {
@@ -182,6 +245,55 @@ export function openUmbrella(repo: string, head: string): { number: number; url:
   return pr ? { number: pr.number, url: pr.url, createdAt: pr.createdAt, mergeable: pr.mergeable, checks: rollupState(pr.statusCheckRollup) } : undefined;
 }
 
+/** The newest agent PR for a task issue (head `agent/task-<n>`), as GitHub reports it. */
+export type TaskPrInfo = { number: number; url: string; state: "OPEN" | "CLOSED" | "MERGED" };
+
+/** The branch a task job pushes its PR from. */
+export const taskBranch = (issue: number) => `agent/task-${issue}`;
+
+/**
+ * The PR to report for an issue from the PRs found on its task branch: an open one if there is one (that's the one
+ * waiting), else the newest. PRs from a fork (isCrossRepository) aren't the agent's, whatever their branch is called,
+ * and nodes without a known state are ignored.
+ */
+export function pickTaskPr(prs: { number: number; url: string; state: string; isCrossRepository?: boolean }[]): TaskPrInfo | undefined {
+  const known = prs.filter((p) => typeof p?.number === "number" && !p.isCrossRepository && ["OPEN", "CLOSED", "MERGED"].includes(p.state)) as TaskPrInfo[];
+  const pr = known.sort((a, b) => Number(b.state === "OPEN") - Number(a.state === "OPEN") || b.number - a.number)[0];
+  return pr ? { number: pr.number, url: pr.url, state: pr.state } : undefined;
+}
+
+/** How long the digest waits for one review issue's PR lookup before showing the plain item. */
+export const TASK_PR_TIMEOUT_MS = 20_000;
+
+/** How many PRs one task branch's lookup reads. */
+export const TASK_PR_LIMIT = 10;
+
+/**
+ * pickTaskPr for a lookup that may have been cut off: when it returned fewer PRs than the branch has (`total`), an
+ * open one may be among those not read, so a closed or merged pick is withheld (undefined: the plain item).
+ */
+export function pickTaskPrFrom(prs: Parameters<typeof pickTaskPr>[0], total: number): TaskPrInfo | undefined {
+  const pr = pickTaskPr(prs);
+  return pr && pr.state !== "OPEN" && total > prs.length ? undefined : pr;
+}
+
+/**
+ * The newest agent PR for task issue `issue` (head agent/task-<issue>, any state; pickTaskPr), for the digest's review
+ * items. undefined when there is none, when gh fails or takes longer than TASK_PR_TIMEOUT_MS, and when the branch has
+ * more PRs than were read and none of them open (pickTaskPrFrom): the caller then shows the plain item.
+ */
+export function taskPr(repo: string, issue: number, exec: (cmd: string[]) => Result = (cmd) => run(cmd, { timeoutMs: TASK_PR_TIMEOUT_MS })): TaskPrInfo | undefined {
+  const r = exec(["gh", "pr", "list", "--repo", repo, "--head", taskBranch(issue), "--state", "all", "--json", "number,url,state,isCrossRepository", "--limit", String(TASK_PR_LIMIT + 1)]);
+  if (r.code !== 0) return undefined;
+  try {
+    const prs = JSON.parse(r.stdout);
+    // One more than we read tells us whether there are more than TASK_PR_LIMIT.
+    return Array.isArray(prs) ? pickTaskPrFrom(prs.slice(0, TASK_PR_LIMIT), prs.length) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function prView(repo: string, n: number): PrInfo & { mergeable: string } {
   return JSON.parse(
     runOk(["gh", "pr", "view", String(n), "--repo", repo, "--json", "number,url,state,headRefOid,baseRefName,headRefName,mergeable"]),
@@ -190,13 +302,19 @@ export function prView(repo: string, n: number): PrInfo & { mergeable: string } 
 
 export type GraphqlResult = { data: Record<string, any> | null; errors: { message: string; path?: (string | number)[]; type?: string }[] };
 
-/** One `gh api graphql` call. Partial results come back with their errors; a failed call throws. */
-export function graphql(query: string, timeoutMs = 60_000): GraphqlResult {
-  const r = run(["gh", "api", "graphql", "--input", "-"], { input: JSON.stringify({ query }), timeoutMs });
+/**
+ * One `gh api graphql` call. Partial results come back with their errors; a call without a JSON answer throws. An HTTP
+ * error with a JSON body (a secondary rate limit, a bad token) has a `message` and no `errors`: it comes back as one
+ * error, worded as gh prints it, which adds the HTTP status.
+ */
+export function graphql(query: string, timeoutMs = 60_000, exec: (cmd: string[], opts: { input: string; timeoutMs: number }) => Result = run): GraphqlResult {
+  const r = exec(["gh", "api", "graphql", "--input", "-"], { input: JSON.stringify({ query }), timeoutMs });
   let body: any = null;
   try {
     body = JSON.parse(r.stdout);
   } catch {}
   if (!body || typeof body !== "object") throw new Error(`gh api graphql failed (${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
-  return { data: body.data ?? null, errors: Array.isArray(body.errors) ? body.errors : [] };
+  const errors = Array.isArray(body.errors) ? body.errors : [];
+  if (!body.data && !errors.length) errors.push({ message: r.stderr.trim().split("\n")[0] || body.message || `gh api graphql returned no data (${r.code})` });
+  return { data: body.data ?? null, errors };
 }

@@ -2,7 +2,9 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REPO_ROOT } from "../src/config";
+import { readConfig, REPO_ROOT } from "../src/config";
+import { pumpResumed, stallReason } from "../src/pump";
+import type { Job } from "../src/store";
 
 // reap() reads and writes jobs and pump.log, so it runs in its own process on a scratch state folder.
 describe("reaping stalled jobs", () => {
@@ -84,5 +86,36 @@ describe("reaping stalled jobs", () => {
     expect(out.finishedUntouched).toBe(true);
     for (const s of ["done", "failed", "blocked", "stalled"]) expect(out.jobs[`finished-${s}`]).toMatchObject({ status: s, summary: `was ${s}` });
     expect(out.labels.concat(out.comments).join("\n")).not.toContain("o/d#");
+  });
+});
+
+// Pure, so in this process.
+describe("a job's silence counts only from when the pump came back (#122)", () => {
+  const cfg = { ...readConfig(undefined, null, null), launchTimeoutMinutes: 15, staleMinutes: 60 };
+  const RESUME = Date.parse("2026-12-07T09:46:10Z");
+  const iso = (min: number) => new Date(RESUME + min * 60_000).toISOString();
+  const job = (over: Partial<Job>): Job => ({
+    id: "j-test-1", mode: "plan", repo: "o/a", defaultBranch: "main", status: "running", attempt: 1, quotaState: "normal", teamAllowed: false, codexReview: true,
+    createdAt: iso(-1300), startedAt: iso(-1300), heartbeatAt: iso(-1216), notes: [], ...over,
+  });
+  const reason = (j: Job, min: number) => stallReason(j, cfg, RESUME + min * 60_000, RESUME);
+
+  test("a running job gets staleMinutes from the resume, a launched one launchTimeoutMinutes", () => {
+    expect(reason(job({}), 60)).toBeNull();
+    expect(reason(job({}), 61)).toBe("no heartbeat for 60 min");
+    expect(reason(job({ status: "launched" }), 15)).toBeNull();
+    expect(reason(job({ status: "launched" }), 16)).toBe("its thread never started within 15 min");
+  });
+  test("a beat or a council lease later than the resume still wins", () => {
+    expect(reason(job({ heartbeatAt: iso(5) }), 65)).toBeNull();
+    expect(reason(job({ heartbeatAt: iso(5) }), 66)).not.toBeNull();
+    expect(reason(job({ councilUntil: iso(30) }), 90)).toBeNull();
+    expect(reason(job({ councilUntil: iso(30) }), 91)).toBe("no heartbeat for 60 min; its council members may still be running");
+  });
+  test("pumpResumed: the recorded time, the present while the pump is still down, else nothing", () => {
+    const now = RESUME + 10 * 60_000;
+    expect(pumpResumed({ lastPassAt: iso(10), pumpResumedAt: iso(0) }, now)).toBe(RESUME);
+    expect(pumpResumed({ lastPassAt: iso(-1216) }, now)).toBe(now);
+    for (const s of [{}, { lastPassAt: iso(0) }, { lastPassAt: "x", pumpResumedAt: "y" }, { lastPassAt: iso(60), pumpResumedAt: iso(60) }]) expect(pumpResumed(s, now)).toBe(0);
   });
 });

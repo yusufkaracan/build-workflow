@@ -83,6 +83,11 @@ export type Config = {
    * sets it to false.
    */
   t3WorktreePrune?: boolean;
+  /**
+   * Hold launches while this machine's Claude sign-in has ended (src/claudelogin.ts). On unless this machine's config
+   * sets it to false, for workers that use another login than the pump's, e.g. a `claude setup-token` token.
+   */
+  claudeLoginHold?: boolean;
   maxWorkers: number;
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
@@ -147,7 +152,7 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
     const bad = raw.contributorRepos.find((s) => !/^[\w.-]+\/[\w.-]+$/.test(s));
     if (bad !== undefined) throw new Error(`${path}: "contributorRepos" takes owner/repo slugs, not ${JSON.stringify(bad)}`);
   }
-  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
+  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune", "claudeLoginHold"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
   return raw;
 }
 

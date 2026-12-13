@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { readConfig, type Config } from "../src/config";
 import type { Decision, Recorded } from "../src/decisions";
-import { digest, type DigestIO } from "../src/digest";
-import type { IssueRef } from "../src/github";
+import { CLOSING_MARK, digest, type DigestIO } from "../src/digest";
+import type { IssueRef, TaskPrInfo } from "../src/github";
 import type { CiBlocked } from "../src/prwait";
 import { describeProjection, projectWeek, type QuotaView } from "../src/quota";
 import { webhookHash, type Job, type State } from "../src/store";
@@ -31,6 +33,9 @@ const TICKING = { at: iso(NOW - 5 * 60_000) };
 
 type Scenario = {
   issues?: Record<string, IssueRef[]>; // keyed "owner label"
+  /** What the label search and openDecisions throw, when they fail. */
+  searchError?: Error;
+  decisionsError?: Error;
   decisions?: Decision[];
   pending?: Record<string, Recorded[]>;
   jobs?: Job[];
@@ -38,22 +43,29 @@ type Scenario = {
   state?: Partial<State>;
   webhook?: string | null;
   paused?: boolean;
-  umbrellas?: Record<string, { number: number; url: string }>;
+  /** Open umbrella PRs by repo; an Error is a lookup that throws it. */
+  umbrellas?: Record<string, { number: number; url: string } | Error>;
+  /** Agent PRs by "repo#issue"; "fail" is a gh call that failed (taskPr returns undefined then). */
+  taskPrs?: Record<string, TaskPrInfo | "fail">;
   ciBlocked?: CiBlocked;
   quota?: QuotaView;
 };
 
 /** Every DigestIO member faked from the scenario, recording what was called; nothing falls through to the real IO. */
 function fakeIO(s: Scenario) {
-  const calls: { search: string[]; saved?: Decision[]; quotaNow?: number; freshNow?: string } = { search: [] };
+  const calls: { search: { scopes: string[]; labels: string[] }[]; umbrella: string[]; saved?: Decision[]; quotaNow?: number; freshNow?: string; taskPr: string[] } = { search: [], umbrella: [], taskPr: [] };
   const io: DigestIO = {
     now: () => NOW,
     listJobs: () => s.jobs ?? [],
-    searchOpenIssues: (owner, label) => {
-      calls.search.push(`${owner} ${label}`);
-      return s.issues?.[`${owner} ${label}`] ?? [];
+    searchOpenIssuesByLabels: (scopes, labels) => {
+      calls.search.push({ scopes, labels });
+      if (s.searchError) throw s.searchError;
+      return new Map(labels.map((l) => [l, scopes.flatMap((o) => s.issues?.[`${o} ${l}`] ?? [])]));
     },
-    openDecisions: () => s.decisions ?? [],
+    openDecisions: () => {
+      if (s.decisionsError) throw s.decisionsError;
+      return s.decisions ?? [];
+    },
     saveIndex: (d) => void (calls.saved = d),
     pendingDecisions: () => s.pending ?? {},
     fetchQuota: async (_cfg, nowMs) => ((calls.quotaNow = nowMs), s.quota ?? QUOTA),
@@ -61,7 +73,17 @@ function fakeIO(s: Scenario) {
     loadState: () => ({ repos: {}, plansByDay: {}, ...s.state }) as State,
     readWebhook: () => (s.webhook === undefined ? URL : s.webhook),
     isPaused: () => !!s.paused,
-    openUmbrella: (repo) => s.umbrellas?.[repo] as ReturnType<DigestIO["openUmbrella"]>,
+    openUmbrella: (repo) => {
+      calls.umbrella.push(repo);
+      const pr = s.umbrellas?.[repo];
+      if (pr instanceof Error) throw pr;
+      return pr as ReturnType<DigestIO["openUmbrella"]>;
+    },
+    taskPr: (repo, n) => {
+      calls.taskPr.push(`${repo}#${n}`);
+      const pr = s.taskPrs?.[`${repo}#${n}`];
+      return pr === "fail" ? undefined : pr;
+    },
     readCiBlocked: () => s.ciBlocked ?? {},
     freshRepoStates: (states, _repos, _cfg, now) => ((calls.freshNow = now?.toISOString()), states),
   };
@@ -192,9 +214,9 @@ describe("digest: Needs you", () => {
     ]);
   });
 
-  test("searches every owner for each label, and the stored repo states are rechecked at the digest's clock", async () => {
+  test("searches every owner for all three labels in one request, and the stored repo states are rechecked at the digest's clock", async () => {
     const { calls } = await run();
-    expect(calls.search).toEqual(["o agent:needs-human", "p agent:needs-human", "o agent:review", "p agent:review", "o agent:stacked", "p agent:stacked"]);
+    expect(calls.search).toEqual([{ scopes: ["o", "p"], labels: ["agent:needs-human", "agent:review", "agent:stacked"] }]);
     expect(calls.freshNow).toBe(iso(NOW));
     expect(calls.quotaNow).toBe(NOW);
   });
@@ -274,6 +296,179 @@ describe("digest: Ready for your review leaves out queued follow-ups", () => {
       "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — agent PR waiting for you",
       "",
     ]);
+  });
+});
+
+describe("digest: a review issue whose agent PR was closed or merged (#115)", () => {
+  const review = (n: number) => ({ issues: { "p agent:review": [issue("p/r", n, "agent:review")] } });
+  const pr = (number: number, state: TaskPrInfo["state"]): TaskPrInfo => ({ number, url: `https://github.test/p/r/pull/${number}`, state });
+
+  test("closed without merging: says so, links the PR, and says what to do with the issue instead of review and merge", async () => {
+    const { lines, calls } = await run({ ...review(40), taskPrs: { "p/r#40": pr(41, "CLOSED") } });
+    expect(section(lines, "👀 Ready for your review")).toEqual([
+      "## 👀 Ready for your review",
+      "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — Its agent [PR #41](https://github.test/p/r/pull/41) was closed without merging. Close the issue if you don't want it, or comment what to change and add agent:ready again for another attempt.",
+      "",
+    ]);
+    expect(calls.taskPr).toEqual(["p/r#40"]);
+  });
+
+  test("merged with the issue still open: says so and asks to close the issue", async () => {
+    const { lines } = await run({ ...review(40), taskPrs: { "p/r#40": pr(41, "MERGED") } });
+    expect(section(lines, "👀 Ready for your review")[1]).toBe(
+      "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — Its agent [PR #41](https://github.test/p/r/pull/41) was merged. Close the issue (the PR didn't close it).");
+  });
+
+  test("open: the line links the PR itself", async () => {
+    const { lines } = await run({ ...review(40), taskPrs: { "p/r#40": pr(41, "OPEN") } });
+    expect(section(lines, "👀 Ready for your review")[1]).toBe(
+      "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — agent [PR #41](https://github.test/p/r/pull/41) waiting for you");
+  });
+
+  test("no PR found, or the lookup failed: the line is exactly today's", async () => {
+    for (const taskPrs of [{}, { "p/r#40": "fail" }] as Scenario["taskPrs"][]) {
+      const { lines } = await run({ ...review(40), taskPrs });
+      expect(section(lines, "👀 Ready for your review")[1]).toBe("- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — agent PR waiting for you");
+    }
+  });
+
+  test("a queued follow-up isn't looked up or listed", async () => {
+    const { lines, calls } = await run({
+      issues: { "p agent:review": [{ ...issue("p/r", 41, "agent:review"), labels: ["agent:ready", "agent:review"] }] },
+      taskPrs: { "p/r#41": pr(42, "CLOSED") },
+    });
+    expect(section(lines, "👀 Ready for your review")).toEqual(["## 👀 Ready for your review", "- nothing", ""]);
+    expect(calls.taskPr).toEqual([]);
+  });
+});
+
+describe("digest: GitHub can't be read (#127)", () => {
+  const LOGIN = "gh search issues --owner o failed (4): To get started with GitHub CLI, please run:  gh auth login";
+  const CLOSING = "**Today:** get GitHub readable again first: check `gh auth status` (an outage or a rate limit passes on its own), then run `agentctl digest` again. This digest can't tell whether anything else needs you.";
+  const CLOSING_LISTED = CLOSING.replace("again. This", 'again. Then see what is listed under "Needs you" above. This');
+  /** Local facts for every section that doesn't need GitHub, plus GitHub lists that must not show up half-read. */
+  const local: Scenario = {
+    issues: { "o agent:needs-human": [issue("o/a", 7, "agent:needs-human")], "o agent:stacked": [issue("o/c", 20, "agent:stacked")], "p agent:review": [issue("p/r", 40, "agent:review")] },
+    decisions: [decision("o/a", 9)],
+    pending: { "o/a": [recorded(3)] },
+    status: { at: iso(NOW - HOUR), decision: "launched 1 job(s)" },
+    state: {
+      tickFailure: { since: iso(NOW - 5 * HOUR), lastAt: iso(NOW - 600_000), count: 30, error: "gh api graphql failed (4): not logged in" },
+      repos: { "o/d": { localSync: { status: "diverged", detail: "local main has 2 commits origin lacks", at: iso(NOW - HOUR) } } } as State["repos"],
+    },
+    ciBlocked: { "o/e": { since: iso(NOW - 3 * HOUR), lastSeen: iso(NOW - HOUR), pr: 5, checks: ["test"] } },
+    jobs: [job("f", { status: "failed", issue: 32, finishedAt: iso(NOW - HOUR), summary: "boom" }), job("r", { status: "running", issue: 34 })],
+  };
+
+  for (const [what, failure] of Object.entries({ "the label search": { searchError: new Error(LOGIN) }, "openDecisions": { decisionsError: new Error(LOGIN) } })) {
+    test(`${what} throws: the notice with the cause, every fault and local hold, and no section that claims to be empty`, async () => {
+      const { lines, md, calls } = await run({ ...local, ...failure });
+      expect(lines.slice(0, 4)).toEqual([
+        "# 🤖 Agent digest — 2026-12-03 09:00",
+        "",
+        "> ⚠️ **GitHub couldn't be read, so this digest is incomplete, not an all-clear:** gh search issues --owner o failed (4): To get started with GitHub CLI, please run: gh auth login. Issues waiting on you, decisions and PRs to review are missing below. Check `gh auth status`, then run `agentctl digest` again.",
+        "",
+      ]);
+      const needs = section(lines, "⚠️ Needs you");
+      expect(needs[0]).toBe("## ⚠️ Needs you (at least 3)");
+      expect(needs[1]).toStartWith("- 🛠 **Pipeline: The pump's ticks are failing.** 30 tick(s) in a row failed");
+      expect(needs[2]).toBe("- **o/d** local checkout: local main has 2 commits origin lacks — agents skip this repo until it's fixed");
+      expect(needs[3]).toStartWith("- **o/e**: GitHub Actions is refusing to start CI jobs");
+      expect(needs.slice(4)).toEqual(["- Blocked issues and stuck stacks couldn't be read from GitHub.", ""]);
+      expect(section(lines, "❓ Decisions for you")).toEqual([
+        "## ❓ Decisions for you (unknown)",
+        "- Open decisions couldn't be read from GitHub. To answer one anyway, name its issue, e.g. `owner/resume#7: B`: a bare number means the last list `agentctl` printed, and running it again can renumber.",
+        "_Agents are acting on 1 answer(s) you already gave: a (#3)._",
+        "",
+      ]);
+      expect(section(lines, "👀 Ready for your review")).toEqual(["## 👀 Ready for your review", "- Stacked improvements and agent PRs couldn't be read from GitHub.", ""]);
+      expect(md).not.toContain("nothing");
+      // Everything from here on is what a digest that read GitHub shows, then the closing line.
+      const healthy = (await run(local)).lines;
+      for (const h of ["Last 24h", "Running now"]) expect(section(lines, h)).toEqual(section(healthy, h));
+      expect(section(lines, "Capacity")).toEqual([...section(healthy, "Capacity"), "", CLOSING_LISTED]);
+      expect("saved" in calls).toBe(false);
+      expect(calls.umbrella).toEqual([]);
+    });
+  }
+
+  test("with no fault or local hold, Needs you doesn't count zero", async () => {
+    const { lines } = await run({ searchError: new Error(LOGIN) });
+    expect(section(lines, "⚠️ Needs you")).toEqual(["## ⚠️ Needs you (unknown)", "- Blocked issues and stuck stacks couldn't be read from GitHub.", ""]);
+  });
+
+  test("the last line is the closing line, pointing to Needs you only when a fault or a hold is listed there (#131)", async () => {
+    const searchError = new Error(LOGIN);
+    const closing = async (s: Scenario) => (await run({ ...s, searchError })).lines.slice(-2);
+    expect(await closing({})).toEqual(["", CLOSING]);
+    expect(await closing({ status: { at: iso(NOW - HOUR) } })).toEqual(["", CLOSING_LISTED]); // a fault: the pump isn't ticking
+    expect(await closing({ ciBlocked: local.ciBlocked })).toEqual(["", CLOSING_LISTED]); // a local hold
+    for (const line of [CLOSING, CLOSING_LISTED]) expect(line).not.toContain("Nothing needs you");
+  });
+
+  test("a digest that read GitHub has no closing line of its own, even when one umbrella lookup failed (#131)", async () => {
+    const umbrellas = { "o/c": new Error("gh pr list failed (1): HTTP 502") };
+    for (const s of [{}, local, { ...local, umbrellas }]) {
+      const { lines, md } = await run(s);
+      expect(md).not.toContain(CLOSING_MARK);
+      expect(lines.at(-1)).toStartWith("- ");
+    }
+  });
+
+  test("the digest prompt names the closing line's marker, and covers a partly read digest and a failed command (#131)", () => {
+    const prompt = readFileSync(join(import.meta.dir, "..", "t3", "digest-prompt.md"), "utf8");
+    expect(CLOSING.startsWith(`${CLOSING_MARK} `)).toBe(true);
+    expect(prompt).toContain(`ends with a line starting with \`${CLOSING_MARK}\``);
+    expect(prompt).toContain("Never write 'Nothing needs you today.' when the digest says something couldn't be read");
+    expect(prompt).toContain("If `agentctl digest` fails");
+  });
+
+  test("the notice comes after the pause banner, and keeps excluded repos' holds out", async () => {
+    const { lines, md } = await run({ ...local, paused: true, searchError: new Error(LOGIN) }, cfg({ exclude: ["O/D"] }));
+    expect(lines[2]).toStartWith("> ⏸ ");
+    expect(lines[4]).toStartWith("> ⚠️ **GitHub couldn't be read");
+    expect(md).not.toContain("o/d");
+  });
+
+  test("the cause is one line without URLs or tokens, for a failed search and a failed umbrella lookup", async () => {
+    const token = `ghp_${"a1B2".repeat(9)}`;
+    const err = new Error(`HTTP 401: Bad credentials (https://api.example.test/graphql?x=1) Authorization: Bearer ${token}\nsecond line`);
+    const search = (await run({ searchError: err })).md;
+    const umbrella = (await run({ issues: { "o agent:stacked": [issue("o/c", 20, "agent:stacked")] }, umbrellas: { "o/c": err } })).md;
+    for (const md of [search, umbrella]) {
+      expect(md).toContain("HTTP 401: Bad credentials");
+      for (const leak of ["https://", token, "second line"]) expect(md).not.toContain(leak);
+    }
+  });
+});
+
+describe("digest: one umbrella lookup fails (#127)", () => {
+  const stacked = { "o agent:stacked": [issue("o/b", 21, "agent:stacked"), issue("o/b", 22, "agent:stacked"), issue("o/c", 20, "agent:stacked")] };
+  const umbrellas = { "o/b": new Error("gh pr list failed (1): HTTP 502"), "o/c": { number: 30, url: "https://github.test/o/c/pull/30" } };
+
+  test("only that repo's line changes: it says the lookup failed, not that no PR is open", async () => {
+    const decisions = [decision("o/a", 9)];
+    const { lines, md, calls } = await run({ issues: stacked, umbrellas, decisions });
+    expect(section(lines, "👀 Ready for your review")).toEqual([
+      "## 👀 Ready for your review",
+      "- **o/b**: 2 stacked improvement(s) (couldn't look up the umbrella PR: gh pr list failed (1): HTTP 502)",
+      "- **o/c**: [1 stacked improvement(s)](https://github.test/o/c/pull/30) — merge to land them",
+      "",
+    ]);
+    expect(section(lines, "⚠️ Needs you")).toEqual(["## ⚠️ Needs you (0)", "- nothing", ""]);
+    expect(md).not.toContain("GitHub couldn't be read");
+    expect(calls.saved).toBe(decisions);
+  });
+
+  test("at the stack cap it is still listed as stuck, without asking to open an umbrella PR", async () => {
+    const { lines, md } = await run({ issues: stacked, umbrellas }, cfg({ maxStackedPerRepo: 2 }));
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (1)",
+      "- **o/b**: the stack is stuck: at the stack cap (2/2), so planning for this repo is paused; its umbrella PR couldn't be looked up. Look for the umbrella PR at github.com/o/b/pulls, then review and merge it to resume planning.",
+      "",
+    ]);
+    expect(md).not.toContain("Open the umbrella PR");
+    expect(md).not.toContain("no umbrella PR is open");
   });
 });
 

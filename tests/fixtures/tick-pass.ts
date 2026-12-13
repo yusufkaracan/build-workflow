@@ -5,17 +5,18 @@
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { readClaudeLogin } from "../../src/claudelogin";
 import { PATHS, readConfig, type Config } from "../../src/config";
 import { syncAnswers as realSyncAnswers, type SyncAnswersIO } from "../../src/decisions";
 import type { IssueRef } from "../../src/github";
 import { liveCheckoutTick } from "../../src/livecheckout";
 import type { LocalSync } from "../../src/localsync";
-import { launchAll, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
+import { launchAll, reap, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
 import type { QuotaView } from "../../src/quota";
 import { reconcileRoadmaps } from "../../src/roadmap";
 import type { Launch } from "../../src/select";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
-import { dayKey, ensureDirs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
+import { dayKey, ensureDirs, listJobs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
 
 // Each scenario deletes state, status, the pause marker and job records, so only ever in a folder made for this run.
 // Resolved first, as PATHS resolves it, so `..` can't lead out of the temp folder.
@@ -57,12 +58,16 @@ type Scenario = {
   rawJobFiles?: Record<string, string>;
   issues?: Record<string, IssueRef[]>;
   dryRun?: boolean;
+  /** The pass's time (Date.now() during it), instead of the real one. */
+  at?: number;
+  /** Go on from the state folder the previous scenario left, instead of a fresh one. */
+  keep?: boolean;
 };
 
 /** A fresh state folder, then one pass with every outside call faked and recorded. */
 async function run(s: Scenario) {
-  for (const f of [PATHS.state, PATHS.status, PATHS.paused]) rmSync(f, { force: true });
-  for (const f of readdirSync(PATHS.jobs)) rmSync(join(PATHS.jobs, f), { force: true });
+  for (const f of s.keep ? [PATHS.paused] : [PATHS.state, PATHS.status, PATHS.paused]) rmSync(f, { force: true });
+  if (!s.keep) for (const f of readdirSync(PATHS.jobs)) rmSync(join(PATHS.jobs, f), { force: true });
   if (s.state) writeFileSync(PATHS.state, JSON.stringify(s.state));
   if (s.paused) writeFileSync(PATHS.paused, "now");
   for (const j of s.jobs ?? []) saveJob(j);
@@ -74,7 +79,7 @@ async function run(s: Scenario) {
   const launchCalls: Launch[][] = [];
   const syncCalls: { repo: string; checkOnly: boolean }[] = [];
   const issueViews: string[] = [];
-  const searches: { owner: string; labels: string[] }[] = [];
+  const searches: { scopes: string[]; labels: string[] }[] = [];
   const answersFrom: (IssueRef[] | null)[] = [];
   const labelEdits: string[] = [];
   const comments: string[] = [];
@@ -84,6 +89,7 @@ async function run(s: Scenario) {
     selfUpdateTick: async (): Promise<SelfUpdateOutcome> => ({ action: "off" }),
     realSelfUpdateIO: () => ({}) as SelfUpdateIO,
     liveCheckoutTick: async () => "recent",
+    claudeLogin: () => ({ state: "ok" }),
     syncAnswers: () => [],
     sweepWorktrees: () => ({ removed: [], failed: [] }),
     readWebhook: () => URL,
@@ -93,9 +99,9 @@ async function run(s: Scenario) {
     allRepos: () => REPOS,
     fetchQuota: async () => quota(),
     memAvailableMb: () => 8000,
-    // GitHub's answer, per label: the scenario's issues for that label in this scope (an owner, or one repo's slug).
-    searchOpenIssuesByLabels: (scope, labels) =>
-      new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => (scope.includes("/") ? i.repo === scope : i.repo.startsWith(`${scope}/`)))])),
+    // GitHub's answer, per label: the scenario's issues for that label in these scopes (an owner, or one repo's slug).
+    searchOpenIssuesByLabels: (scopes, labels) =>
+      new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => scopes.some((x) => (x.includes("/") ? i.repo === x : i.repo.startsWith(`${x}/`))))])),
     issueView: () => null,
     syncLocalCheckout: () => sync("in-sync"),
     pendingCounts: () => ({}),
@@ -108,7 +114,7 @@ async function run(s: Scenario) {
   const io = Object.fromEntries(Object.entries(merged).map(([k, f]) => [k, rec(k, f as (...a: any[]) => any)])) as TickIO;
   // Argument-level records for the calls the tests look into.
   const search = io.searchOpenIssuesByLabels;
-  io.searchOpenIssuesByLabels = (o, labels) => (searches.push({ owner: o, labels }), search(o, labels));
+  io.searchOpenIssuesByLabels = (scopes, labels) => (searches.push({ scopes, labels }), search(scopes, labels));
   const syncAnswers = io.syncAnswers;
   io.syncAnswers = (c, st, open) => (answersFrom.push(open ?? null), syncAnswers(c, st, open));
   const issueView = io.issueView;
@@ -128,12 +134,15 @@ async function run(s: Scenario) {
   console.log = (...a: unknown[]) => void printed.push(a.map(String).join(" "));
   let ret: boolean | null = null;
   let threw: string | null = null;
+  const realNow = Date.now;
+  if (s.at !== undefined) Date.now = () => s.at!;
   try {
     ret = await tickOnce(!!s.dryRun, io);
   } catch (e) {
     threw = (e as Error).message;
   } finally {
     console.log = log;
+    Date.now = realNow;
   }
   const read = (p: string) => (existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null);
   return {
@@ -152,6 +161,7 @@ async function run(s: Scenario) {
     answersFrom,
     labelEdits,
     comments,
+    jobs: Object.fromEntries(listJobs().map((j) => [j.id, j.status])),
   };
 }
 
@@ -330,7 +340,7 @@ out.throwResearch = await run({
   issues: { "agent:decision": [issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z")], ...twoImpls },
   io: {
     ...reaped,
-    searchOpenIssuesByLabels: (scope, labels) => {
+    searchOpenIssuesByLabels: (_scopes, labels) => {
       if (++searchesSoFar > 1) throw new Error("launch label search failed");
       return new Map(labels.map((l) => [l, l === "agent:decision" ? [issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z")] : []]));
     },
@@ -443,7 +453,7 @@ for (const [name, min] of [["retryNotDue", 10], ["retryDue", 31]] as const) {
 }
 // A decision issue in an excluded repo, never looked at before: skipped, so it doesn't make every pass search again.
 out.excludedDecision = await run({ cfg: { exclude: ["o/a"] }, issues: decidedIssues() });
-// Two owners: one search each, and each bucket holds both owners' issues.
+// Two owners: one search for both, and each bucket holds both owners' issues.
 out.twoOwners = await run({
   cfg: { owners: ["o", "p"] },
   issues: { "agent:improvement": [issue("o/b", 2, "agent:improvement", "2026-11-02T00:00:00Z"), issue("p/c", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
@@ -453,6 +463,11 @@ out.contributor = await run({
   cfg: { contributorRepos: ["team/moot"] },
   io: { allRepos: () => [...REPOS, repo("team/moot", "2026-12-03T00:00:00Z")] },
   issues: { "agent:improvement": [issue("team/moot", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
+});
+// The same, with a decision issue changed in the contributor repo since the last look: the launch labels are searched again.
+out.contributorRelabeled = await run({
+  cfg: { contributorRepos: ["team/moot"] },
+  issues: { "agent:decision": [issue("team/moot", 7, "agent:decision", "2026-11-03T00:00:00Z")] },
 });
 
 // The owner re-added agent:ready to two handed-off tasks (agent:review): the one whose job finished 30 minutes ago gets a
@@ -559,6 +574,121 @@ out.healSnapshots = await run({
 });
 // A dry run changes nothing.
 out.healDryRun = await run({ dryRun: true, cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });
+
+// The machine was off overnight (#122): build-workflow#102's times. The real reaper, with GitHub and the worktree removal
+// faked, runs every 10 min from the first tick after the boot. The workers never beat again here.
+const MIN = 60_000;
+const OFF = Date.parse("2026-12-06T13:30:00Z"); // the last beat
+const BACK = Date.parse("2026-12-07T09:46:10Z"); // the first tick after the boot
+const at = (ms: number) => new Date(ms).toISOString();
+const reapedBy: string[] = [];
+const realReap: Partial<TickIO> = {
+  reap: (c, st, now) => reap(c, st, now, {
+    editLabels: (r, n, add, remove = []) => void reapedBy.push(`labels ${r}#${n} +${add.join(",")} -${remove.join(",")}`),
+    comment: (r, n, body) => void reapedBy.push(`comment ${r}#${n} ${body}`),
+    removeWorkspace: (j) => void reapedBy.push(`remove ${j.id}`),
+  }),
+};
+const beatAt = (id: string, repoSlug: string, ms: number, over: Partial<Job> = {}): Job =>
+  ({ ...runningJob(id, repoSlug), createdAt: at(ms - HOUR), startedAt: at(ms - HOUR), heartbeatAt: at(ms), ...over });
+const offJobs = (): Job[] => [
+  beatAt("20261206-1230-implement-a-102-beat", "o/a", OFF, { issue: 102 }),
+  beatAt("20261206-1230-plan-b-plan", "o/b", OFF, { mode: "plan", issue: undefined }),
+  beatAt("20261206-1329-implement-c-5-lnch", "o/c", OFF, { issue: 5, status: "launched", createdAt: at(OFF - MIN), startedAt: undefined, heartbeatAt: undefined }),
+];
+const passed = (ms: number, over: Partial<State> = {}): State => ({ repos: {}, plansByDay: {}, lastPassAt: at(ms), ...over });
+const offCfg = { maxWorkers: 3, staleMinutes: 60, launchTimeoutMinutes: 15, maxAttempts: 2, planCooldownHours: 6 };
+/** One pass, with what its reaper did. */
+const reapPass = async (s: Scenario) => {
+  reapedBy.length = 0;
+  const o = await run({ ...s, cfg: { ...offCfg, ...s.cfg }, io: { ...realReap, ...s.io } });
+  return { ...o, reaped: [...reapedBy] };
+};
+const off: unknown[] = [await reapPass({ at: BACK, state: passed(OFF + 10_000), jobs: offJobs() })];
+for (const min of [10, 20, 30, 40, 50, 60, 70]) off.push(await reapPass({ keep: true, at: BACK + min * MIN }));
+out.machineOff = off as unknown;
+// No active jobs: the gap is recorded without a log line.
+out.machineOffIdle = await reapPass({ at: BACK, state: passed(OFF) });
+out.machineOffDryRun = await reapPass({ dryRun: true, at: BACK, state: passed(OFF), jobs: offJobs() });
+// One job, silent for 61 min, and what the state says about earlier passes.
+const silent = () => [beatAt("20261206-1230-implement-a-102-beat", "o/a", BACK - 61 * MIN, { issue: 102 })];
+const gaps: Record<string, State> = {
+  "10 min": passed(BACK - 10 * MIN),
+  "15 min": passed(BACK - 15 * MIN),
+  "20 min": passed(BACK - 20 * MIN),
+  "21 min": passed(BACK - 21 * MIN),
+  "no previous pass": { repos: {}, plansByDay: {} },
+  "malformed times": { repos: {}, plansByDay: {}, lastPassAt: "yesterday-ish", pumpResumedAt: "soon" },
+  "times in the future": passed(BACK + HOUR, { pumpResumedAt: at(BACK + HOUR) }),
+  "an older resume": passed(BACK - 10 * MIN, { pumpResumedAt: at(BACK - 70 * MIN) }),
+};
+const gapOut: Record<string, unknown> = {};
+for (const [k, state] of Object.entries(gaps)) gapOut[k] = await reapPass({ at: BACK, state, jobs: silent() });
+out.gaps = gapOut as unknown;
+// 40 min of passes that end early or throw, then one that reaps: the timer ran all along, so that's no downtime.
+const early: Record<string, Scenario> = {
+  paused: { paused: true },
+  "not configured": { io: { readWebhook: () => null } },
+  "held by self-update": { io: { selfUpdateTick: async () => ({ action: "hold", decision: "holding launches" }) } },
+  "updated by self-update": { io: { selfUpdateTick: async () => ({ action: "updated", from: "a".repeat(40), to: "b".repeat(40), decision: "updated" }) } },
+  throwing: { paused: true, io: searchDown },
+  "throwing on its config": { io: { loadConfig: boom("loadConfig") } },
+};
+const earlyOut: Record<string, unknown> = {};
+for (const [k, s] of Object.entries(early)) {
+  const passes = [await reapPass({ ...s, at: BACK - 40 * MIN, state: passed(BACK - 50 * MIN), jobs: silent() })];
+  for (const min of [30, 20, 10]) passes.push(await reapPass({ ...s, keep: true, at: BACK - min * MIN }));
+  earlyOut[k] = { passes, last: await reapPass({ keep: true, at: BACK }) };
+}
+out.earlyEnds = earlyOut as unknown;
+
+// This machine's Claude sign-in (#125): the real probe on a fake `claude auth status`, with the real launchAll on a fake
+// webhook. An improvement waits in o/a; without it (planTurn) the queue is empty, so the pass would start a plan.
+const authOutput = (over: Record<string, unknown>) => JSON.stringify({ loggedIn: true, authMethod: "claude.ai", email: "MARKER-email@example.test", orgName: "MARKER-org", accessToken: "MARKER-token", ...over });
+const authStatus = (over: Record<string, unknown>, code = 0): Partial<TickIO> => ({ claudeLogin: (now) => readClaudeLogin(now, () => ({ code, stdout: authOutput(over), stderr: "MARKER-stderr" })) });
+const endsIn = (hours: number) => at(NOW + hours * HOUR);
+const launchLabels: string[] = [];
+const launchOK: LaunchIO = { fetch: async () => new Response("{}", { status: 200 }), editLabels: (r, n, add) => void launchLabels.push(`${r}#${n} +${add.join(",")}`), ensureLabels: () => null };
+const loginPass = async (login: Partial<TickIO>, s: Scenario = {}) => {
+  launchLabels.length = 0;
+  const o = await run({
+    at: NOW,
+    issues: { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z")] },
+    ...(s.keep ? {} : { state: { repos: {}, plansByDay: { [recentDay]: 2 } } }),
+    ...s,
+    io: { fetchQuota: async () => quota({ week: goodWeek }), launchAll: (c, st, l, q, w, rs) => launchAll(c, st, l, q, w, rs, launchOK), ...login, ...s.io },
+  });
+  return { ...o, launchLabels: [...launchLabels] };
+};
+const garbled: Partial<TickIO> = { claudeLogin: (now) => readClaudeLogin(now, () => ({ code: 0, stdout: "MARKER-email: not JSON", stderr: "" })) };
+const login: Record<string, unknown> = {
+  past: await loginPass(authStatus({ loginExpiresAt: endsIn(-1) })),
+  // The next passes on the same state: still ended, then unreadable.
+  pastAgain: await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { keep: true, at: NOW + 10 * MIN }),
+  pastThenUnknown: await loginPass(garbled, { keep: true, at: NOW + 20 * MIN }),
+};
+await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }));
+login.renewed = await loginPass(authStatus({ loginExpiresAt: endsIn(24 * 30) }), { keep: true, at: NOW + 10 * MIN });
+login.signedOut = await loginPass(authStatus({ loggedIn: false, loginExpiresAt: null }, 1));
+login.soon = await loginPass(authStatus({ loginExpiresAt: endsIn(71) }));
+login.later = await loginPass(authStatus({ loginExpiresAt: endsIn(73) }));
+const planTurn: Scenario = { issues: {} };
+login.planPast = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), planTurn);
+login.planLater = await loginPass(authStatus({ loginExpiresAt: endsIn(73) }), planTurn);
+login.noDate = await loginPass(authStatus({ loginExpiresAt: null }));
+login.unknown = await loginPass(garbled);
+login.switchedOff = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { cfg: { claudeLoginHold: false } });
+login.paused = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { paused: true });
+login.dryRun = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { dryRun: true });
+login.selfUpdateHold = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { io: { selfUpdateTick: async () => ({ action: "hold", decision: "holding launches to update to bbbbbbb" }) } });
+// It ends 5 minutes into the pass: while the checkout work before the probe runs, or after the probe, while a local
+// checkout syncs (run() puts the clock back).
+const tenMinLater = () => void (Date.now = () => NOW + 10 * MIN);
+const endsSoon = authStatus({ loginExpiresAt: at(NOW + 5 * MIN) });
+login.endsBeforeProbe = await loginPass(endsSoon, { io: { liveCheckoutTick: async () => (tenMinLater(), "recent") } });
+login.endsMidPass = await loginPass(endsSoon, { io: { syncLocalCheckout: () => (tenMinLater(), sync("in-sync")) } });
+out.login = login as unknown;
+out.loginNow = NOW as unknown;
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };

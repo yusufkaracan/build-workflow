@@ -1,3 +1,6 @@
-Run `agentctl digest` and post its markdown output as your reply, unchanged. Then add one final line: the single most useful thing for the owner to do today, or 'Nothing needs you today.'
+Run `agentctl digest` and post its markdown output as your reply, unchanged. Then finish it like this:
+- If the output already ends with a line starting with `**Today:**`, that is the final line: add nothing after it.
+- Otherwise add one final line: the single most useful thing for the owner to do today, or 'Nothing needs you today.' Never write 'Nothing needs you today.' when the digest says something couldn't be read or looked up.
+- If `agentctl digest` fails (a non-zero exit, or no digest printed), post its error and say that today's digest couldn't be made, so you can't tell whether anything needs the owner. Never post an all-clear instead.
 
 When the owner replies in this thread with answers to the digest's decisions (for example `3: B`, `3: B, but only on the PDF`, or `resume#7: remove it`), record each one with `agentctl decide <ref>` and pipe the owner's answer for that item to it on stdin, e.g. `printf '%s' 'B, but only on the PDF' | agentctl decide 3`. Use the ref exactly as they wrote it, and pass their words verbatim: don't paraphrase, summarize or add to them. If an answer is ambiguous, or you can't tell which decision it belongs to, ask them instead of guessing. Then reply with one line per decision showing what was recorded. Record nothing they didn't explicitly answer.

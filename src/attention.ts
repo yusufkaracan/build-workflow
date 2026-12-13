@@ -1,5 +1,5 @@
 import { blockedByDecisions, type Decision } from "./decisions";
-import type { IssueRef } from "./github";
+import type { IssueRef, TaskPrInfo } from "./github";
 import { syncProblem } from "./localsync";
 import type { CiBlocked } from "./prwait";
 import { atStackCap } from "./select";
@@ -13,7 +13,7 @@ import type { RepoState } from "./store";
  *  - repos where GitHub Actions refused to start jobs (billing), as seen by pr-wait
  *  - open agent:decision questions
  *  - umbrella PRs for repos with stacked improvements (marked `stuck` when the stack won't land or
- *    planning has stopped without the owner), and agent:review PRs
+ *    planning has stopped without the owner), and agent:review issues (saying so when their agent PR was closed or merged)
  * Repos in the config's `exclude` list are left out of all of these.
  */
 export type AttentionKind = "needs-human" | "local-checkout" | "ci-blocked" | "decision" | "umbrella" | "review";
@@ -41,6 +41,10 @@ export type Attention = {
   stacked?: number;
   /** umbrella: why the stack is stuck without the owner (umbrellaStuck). Left out when it isn't. `detail` then says it in words. */
   stuck?: StuckReason[];
+  /** umbrella: why the umbrella PR couldn't be looked up, when the lookup failed. One may well be open. */
+  lookupError?: string;
+  /** review: the issue's agent PR (head agent/task-<n>), when the lookup found one. `detail` says so when it is no longer open. */
+  pr?: TaskPrInfo;
 };
 
 /** An umbrella PR open this long is stuck: the stack keeps growing behind it. */
@@ -66,6 +70,9 @@ export type UmbrellaInfo = {
   checks?: string | null;
 };
 
+/** An umbrella PR lookup that failed, with its cause in one clean line: unlike undefined, it doesn't mean no PR is open. */
+export type UmbrellaLookupFailed = { error: string };
+
 export type AttentionInput = {
   needs: IssueRef[];
   review: IssueRef[];
@@ -75,7 +82,12 @@ export type AttentionInput = {
   /** pr-wait's recent sightings of GitHub Actions refusing jobs (recentCiBlocked). */
   ciBlocked?: CiBlocked;
   /** The open umbrella PR for a repo, if any. Only called for repos with stacked improvements. */
-  umbrellaFor: (repo: string) => UmbrellaInfo | undefined;
+  umbrellaFor: (repo: string) => UmbrellaInfo | UmbrellaLookupFailed | undefined;
+  /**
+   * The newest agent PR for an agent:review issue (pickTaskPr), or undefined when none was found or the lookup failed.
+   * Without it, or when it returns undefined, the review item is the plain "review and merge" one.
+   */
+  taskPrFor?: (repo: string, issue: number) => TaskPrInfo | undefined;
   /** Repos taken out of the pipeline's scope (config `exclude`): nothing of theirs is listed. */
   excluded?: (repo: string) => boolean;
   /** Config `maxStackedPerRepo`: at this many stacked improvements, planning stops (atStackCap). Without it, `at-cap` is never set. */
@@ -101,13 +113,19 @@ const age = (ms: number) => {
   return h >= 48 ? `${Math.floor(h / 24)} days` : `${h}h`;
 };
 
+/** What to do about a stack whose umbrella PR couldn't be looked up: opening one could be wrong, since it may be open. */
+const findUmbrella = (repo: string) => `Look for the umbrella PR at github.com/${repo}/pulls, then review and merge it`;
+
 /** The words for a stuck stack, and the one thing to do about it. */
-function stuckText(repo: string, reasons: StuckReason[], stacked: number, pr: UmbrellaInfo | undefined, stackCap: number | undefined, now: number) {
+function stuckText(repo: string, reasons: StuckReason[], stacked: number, pr: UmbrellaInfo | undefined, lookupFailed: boolean, stackCap: number | undefined, now: number) {
   const why = reasons.map((r) =>
     r === "at-cap" ? `at the stack cap (${stacked}/${stackCap}), so planning for this repo is paused`
       : r === "stale" ? `open ${age(now - Date.parse(pr!.createdAt!))}`
         : r === "conflicting" ? "it has merge conflicts"
           : "its checks are failing");
+  if (!pr && lookupFailed) {
+    return { detail: [...why, "its umbrella PR couldn't be looked up"].join("; "), action: `${findUmbrella(repo)} to resume planning` };
+  }
   if (!pr) {
     return {
       detail: [...why, "no umbrella PR is open"].join("; "),
@@ -170,20 +188,42 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
   }
   for (const repo of [...new Set(inp.stacked.map((i) => i.repo))].filter((r) => !skip(r)).sort()) {
     const n = inp.stacked.filter((i) => i.repo === repo).length;
-    const pr = inp.umbrellaFor(repo);
-    const item: Attention = pr
-      ? { kind: "umbrella", repo, number: pr.number, url: pr.url, title: `${n} stacked improvement(s)`, stacked: n, action: `Review and merge umbrella PR #${pr.number} to land them` }
-      : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" };
+    const found = inp.umbrellaFor(repo);
+    const lookupError = found && "error" in found ? found.error : undefined;
+    const pr = found && "error" in found ? undefined : found;
+    const item: Attention = lookupError !== undefined
+      ? { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, lookupError, action: `${findUmbrella(repo)} to land them` }
+      : pr
+        ? { kind: "umbrella", repo, number: pr.number, url: pr.url, title: `${n} stacked improvement(s)`, stacked: n, action: `Review and merge umbrella PR #${pr.number} to land them` }
+        : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" };
     const now = inp.now ?? Date.now();
     const stuck = umbrellaStuck(n, pr, inp.stackCap, now);
-    out.push(stuck.length ? { ...item, stuck, ...stuckText(repo, stuck, n, pr, inp.stackCap, now) } : item);
+    out.push(stuck.length ? { ...item, stuck, ...stuckText(repo, stuck, n, pr, lookupError !== undefined, inp.stackCap, now) } : item);
   }
   for (const i of inp.review) {
     // agent:ready + agent:review is a follow-up the owner sent back for changes, queued for the pump (#85): not a PR to review.
     if (skip(i.repo) || queuedFollowUp(i.labels)) continue;
-    out.push({ kind: "review", repo: i.repo, number: i.number, url: i.url, title: i.title, action: "Review and merge the agent's PR for this issue" });
+    out.push(reviewItem(i, inp.taskPrFor?.(i.repo, i.number)));
   }
   return out;
+}
+
+/**
+ * An agent:review issue, said truthfully from its agent PR (#115): the label stays on when the owner closes the PR
+ * without merging, or merges one that didn't close the issue, and there's then nothing to review. With no PR found
+ * (or a failed lookup) it's the plain item, never dropped.
+ */
+function reviewItem(i: IssueRef, pr: TaskPrInfo | undefined): Attention {
+  const item: Attention = { kind: "review", repo: i.repo, number: i.number, url: i.url, title: i.title, action: "Review and merge the agent's PR for this issue" };
+  if (!pr) return item;
+  if (pr.state === "CLOSED") {
+    return {
+      ...item, pr, detail: `Its agent PR #${pr.number} was closed without merging`,
+      action: "Close the issue if you don't want it, or comment what to change and add agent:ready again for another attempt",
+    };
+  }
+  if (pr.state === "MERGED") return { ...item, pr, detail: `Its agent PR #${pr.number} was merged`, action: "Close the issue (the PR didn't close it)" };
+  return { ...item, pr };
 }
 
 /**

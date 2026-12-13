@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { readClaudeLogin, trackClaudeLogin, type ClaudeLogin } from "./claudelogin";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
-import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
+import { PUMP_INTERVAL_MINUTES, tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { housekeep } from "./prune";
@@ -114,14 +115,15 @@ function recordTickFailure(e: unknown) {
 }
 
 /**
- * What one pass talks to outside the pump: config, GitHub, git, the quota dashboard, /proc, the self-update and the
- * webhook. State, job records and the files under PATHS stay real. Tests swap these out.
+ * What one pass talks to outside the pump: config, GitHub, git, the quota dashboard, /proc, the self-update, the
+ * `claude` CLI and the webhook. State, job records and the files under PATHS stay real. Tests swap these out.
  */
 export type TickIO = {
   loadConfig: typeof loadConfig;
   selfUpdateTick: typeof selfUpdateTick;
   realSelfUpdateIO: typeof realSelfUpdateIO;
   liveCheckoutTick: typeof liveCheckoutTick;
+  claudeLogin: (now: number) => ClaudeLogin;
   syncAnswers: typeof syncAnswers;
   sweepWorktrees: () => ReturnType<typeof sweepWorktrees>;
   readWebhook: typeof readWebhook;
@@ -131,7 +133,7 @@ export type TickIO = {
   allRepos: typeof allRepos;
   fetchQuota: (cfg: Config, nowMs: number) => Promise<QuotaView>;
   memAvailableMb: typeof memAvailableMb;
-  searchOpenIssuesByLabels: (scope: string, labels: string[]) => Map<string, IssueRef[]>;
+  searchOpenIssuesByLabels: (scopes: string[], labels: string[]) => Map<string, IssueRef[]>;
   issueView: typeof issueView;
   syncLocalCheckout: typeof syncLocalCheckout;
   pendingCounts: typeof pendingCounts;
@@ -147,6 +149,7 @@ export const realTickIO: TickIO = {
   selfUpdateTick,
   realSelfUpdateIO,
   liveCheckoutTick,
+  claudeLogin: (now) => readClaudeLogin(now),
   syncAnswers,
   sweepWorktrees: () => sweepWorktrees(),
   readWebhook,
@@ -156,7 +159,7 @@ export const realTickIO: TickIO = {
   allRepos,
   fetchQuota: (cfg, nowMs) => fetchQuota(cfg, nowMs),
   memAvailableMb,
-  searchOpenIssuesByLabels: (scope, labels) => searchOpenIssuesByLabels(scope, labels),
+  searchOpenIssuesByLabels: (scopes, labels) => searchOpenIssuesByLabels(scopes, labels),
   issueView,
   syncLocalCheckout,
   pendingCounts,
@@ -186,14 +189,60 @@ export function outsideProbe(cfg: Config, state: Pick<State, "webhookError">, io
 /** The labels a pass picks launches from. */
 const LAUNCH_LABELS = ["agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
 
+/** A gap between two passes longer than this means the pump was down. A tick runs at most 15 min (agent-pump.service), so normal gaps stay below it. */
+export const PUMP_DOWN_MINUTES = 2 * PUMP_INTERVAL_MINUTES;
+
+type PassTimes = Pick<State, "lastPassAt" | "pumpResumedAt">;
+
+/** How long the pump had been down at `now`, in ms: the machine was off or asleep, or the timer was stopped. 0 when it wasn't. */
+function pumpDownMs(state: PassTimes, now: number): number {
+  // No pass on record or a malformed time gives NaN, and a time in the future (the clock moved back) a negative gap.
+  const gap = now - Date.parse(state.lastPassAt ?? "");
+  return gap > PUMP_DOWN_MINUTES * 60_000 ? gap : 0;
+}
+
+/**
+ * When the pump last came back from being down, in ms since the epoch; 0 when that isn't known. While it's still down
+ * at `now`, that is `now`: a pass starting now would record it. Workers can't beat while the machine is off, so a job's
+ * silence counts only from here (stallReason).
+ */
+export function pumpResumed(state: PassTimes, now: number): number {
+  if (pumpDownMs(state, now)) return now;
+  const at = Date.parse(state.pumpResumedAt ?? "");
+  return at <= now ? at : 0;
+}
+
+/** Note in `state` that a pass starts at `now`, and whether the pump was down before it. */
+function trackPass(state: State, now: number) {
+  const down = pumpDownMs(state, now);
+  if (down) {
+    const active = listJobs().filter((j) => ACTIVE.includes(j.status)).length;
+    if (active) log(`pump was down ${Math.round(down / 60_000)} min (last pass ${state.lastPassAt}); ${active} active job(s) get a fresh heartbeat window`);
+    state.pumpResumedAt = new Date(now).toISOString();
+  }
+  state.lastPassAt = new Date(now).toISOString();
+}
+
 export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promise<boolean> {
-  const cfg = io.loadConfig();
+  const now = Date.now();
   const state = loadState();
   // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile. `base` moves
   // forward with each save, and `saved` is set once the pass's final save is done.
   const pass: PassSave = { base: structuredClone(state), saved: false };
+  if (!dryRun) {
+    trackPass(state, now);
+    // Saved before anything else, so a pass that can't load its config, is killed or is cut off by a shutdown still
+    // counts as one. If this save fails, the pass's own save writes it.
+    try {
+      commitState(pass.base, state);
+      pass.base = structuredClone(state);
+    } catch (e) {
+      log(`recording the pass failed: ${(e as Error).message}`);
+    }
+  }
+  const cfg = io.loadConfig();
   try {
-    return await runPass(dryRun, io, cfg, state, pass);
+    return await runPass(dryRun, io, cfg, state, pass, now);
   } catch (e) {
     // A pass that throws still saves what it did so far (a reaped plan's cooldown, plan turns already taken, local
     // sync results), as an early end would. The error then goes on to tick() unchanged, even if this save fails too.
@@ -211,17 +260,12 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
 /** Where a pass's state save stands: what it was last saved on top of, and whether its final save is done. */
 type PassSave = { base: State; saved: boolean };
 
-async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, pass: PassSave): Promise<boolean> {
-  const now = Date.now();
+async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, pass: PassSave, now: number): Promise<boolean> {
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
-  // Every label the pass reads comes from one GitHub search per search scope (each owner, then each contributor repo
-  // no owner covers): back-to-back searches tripped GitHub's secondary rate limit. Each pass searches afresh, since a
-  // finished worker changes labels between passes.
-  const searchLabels = (labels: string[]): Map<string, IssueRef[]> => {
-    const all = new Map(labels.map((l) => [l, [] as IssueRef[]]));
-    for (const scope of searchScopes(cfg)) for (const [l, found] of io.searchOpenIssuesByLabels(scope, labels)) all.get(l)?.push(...found);
-    return all;
-  };
+  // Every label the pass reads, in every search scope (each owner, then each contributor repo no owner covers), comes
+  // from one GitHub request: back-to-back searches tripped GitHub's secondary rate limit. Each pass searches afresh,
+  // since a finished worker changes labels between passes.
+  const searchLabels = (labels: string[]): Map<string, IssueRef[]> => io.searchOpenIssuesByLabels(searchScopes(cfg), labels);
   let labeled: Map<string, IssueRef[]> | undefined;
   // Set when the pass itself changed labels after that search (an answer closed a decision issue and unblocked
   // others, an umbrella check closed an issue), so selection searches the launch labels again. Rare, so most passes
@@ -278,6 +322,14 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       log(`live checkout check failed: ${(e as Error)?.message ?? e}`);
     }
   } else hold = recordedHold(cfg, state.selfUpdate);
+
+  // This machine's Claude sign-in, also while paused, so its fault stays current. Once it has ended no worker can run,
+  // so like the self-update's hold the pass does everything but launch; the first pass after a new sign-in launches again.
+  // By the clock, not the pass's start: the self-update's work above can take minutes, and so can the rest of the pass.
+  const login = io.claudeLogin(Date.now());
+  const loginEnded = () => trackClaudeLogin(state, login, cfg.claudeLoginHold !== false, Date.now());
+  const loginHold = "holding launches: this machine's Claude sign-in has ended (run `claude auth login`)";
+  if (loginEnded()) hold ??= loginHold;
 
   if (!dryRun) {
     // Answers the owner wrote on decision issues on GitHub. Recorded even while paused (it only records),
@@ -439,6 +491,8 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
     localSync: Object.fromEntries([...synced].map(([k, v]) => [k, `${v.status}: ${v.detail}`])),
     launches: sel.launches,
   });
+  // It may have ended while the pass worked.
+  if (loginEnded()) return done(loginHold);
   if (dryRun) return done(sel.launches.length ? `would launch ${sel.launches.length}` : "nothing to launch");
   const { launched, held } = await io.launchAll(cfg, state, sel.launches, quota, webhook!, repos);
   for (const d of Object.keys(state.plansByDay)) if (Date.parse(d) < now - 14 * 86_400_000) delete state.plansByDay[d];
@@ -622,7 +676,8 @@ function neverSent(e: unknown): boolean {
  * - webhook-refused: the webhook answered with an HTTP error, or the connection was refused: no thread started.
  * - webhook-unsure: no answer after the POST went out (timeout, dropped connection). T3 may have started the thread,
  *   so the job stays launched and the reaper settles it.
- * - failed: something went wrong before the POST, e.g. a label edit, or the repo's label setup (not an attempt).
+ * - failed: the repo's label setup or the issue's label edit failed before the POST: no thread started.
+ * A refused or failed launch is saved with launchFailed, so it never counts as an attempt.
  */
 export type LaunchResult = "launched" | "webhook-refused" | "webhook-unsure" | "failed";
 
@@ -657,22 +712,23 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     // Failed in its first save, so nothing (a crash, the reaper) can take it for a launched attempt. No label was
     // edited and nothing was POSTed; the next launch in this repo sets the labels up again.
     const msg = `label setup on ${repo.slug} failed: ${scrubUrls(setupFailed, webhook)}`;
-    saveJob({ ...job, status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true });
+    saveJob({ ...job, status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true, labelStepFailed: "setup" });
     log(`launch of ${job.id} failed: ${msg}`);
     return "failed";
   }
+  if (l.issue) job.labelsPending = true;
   saveJob(job);
+  const labelsSettled = { labelsPending: undefined }; // undefined, so it's left out of the saved JSON
   // A launch that may have started a thread uses up the repo's plan turn and a slot of the daily plan cap.
   const takePlanTurn = () => {
     if (l.mode !== "plan") return;
     rs.lastPlannedAt = now;
     state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
   };
-  // No thread started: fail the job and free its issue. A launch the webhook refused isn't an attempt (launchFailed:
-  // failedAttempts skips it).
-  const fail = (msg: string, why: "refused" | "attempt"): LaunchResult => {
+  // No thread started, so this isn't an attempt (launchFailed: failedAttempts skips it): fail the job and free its issue.
+  const fail = (msg: string, why: "refused" | "labels"): LaunchResult => {
     // Only the fields it changes, applied to the fresh record.
-    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(why !== "attempt" ? { launchFailed: true } : {}) };
+    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true, ...labelsSettled, ...(why === "labels" ? { labelStepFailed: "edit" as const } : {}) };
     Object.assign(job, failed);
     updateJob(job.id, (j) => void Object.assign(j, failed));
     try {
@@ -689,7 +745,14 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     // A follow-up clears agent:review in the same edit, so the digest stops listing the issue as waiting for the owner.
     if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"], l.followUp ? ["agent:review"] : []);
   } catch (e) {
-    return fail(scrubUrls((e as Error).message, webhook), "attempt");
+    return fail(scrubUrls((e as Error).message, webhook), "labels");
+  }
+  // Before the POST, after which a worker writes to the record too. Only the launch-failing fault reads it, so a write
+  // that fails doesn't stop the launch: the record then just says nothing about labels.
+  try {
+    if (l.issue) updateJob(job.id, (j) => void Object.assign(j, labelsSettled));
+  } catch (e) {
+    log(`launch of ${job.id}: couldn't record that its label edit went through: ${(e as Error).message}`);
   }
   try {
     res = await io.fetch(webhook, {
@@ -730,11 +793,14 @@ export type ReapIO = {
 };
 const realReapIO: ReapIO = { editLabels, comment, removeWorkspace };
 
-/** Why an active job counts as stalled at `now`, or null while it's inside its limits (or not active). */
-export function stallReason(job: Job, cfg: Config, now: number): string | null {
+/**
+ * Why an active job counts as stalled at `now`, or null while it's inside its limits (or not active). Its silence counts
+ * from `resumed` at the earliest (pumpResumed). Also the overview's definition of a stale job.
+ */
+export function stallReason(job: Job, cfg: Config, now: number, resumed: number): string | null {
   // A plan job waiting on its council can't beat; council-check gave it a lease.
-  const hb = Math.max(Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt), job.councilUntil ? Date.parse(job.councilUntil) : 0);
-  if (job.status === "launched" && now - Date.parse(job.createdAt) > cfg.launchTimeoutMinutes * 60_000)
+  const hb = Math.max(Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt), job.councilUntil ? Date.parse(job.councilUntil) : 0, resumed);
+  if (job.status === "launched" && now - Math.max(Date.parse(job.createdAt), resumed) > cfg.launchTimeoutMinutes * 60_000)
     return `its thread never started within ${cfg.launchTimeoutMinutes} min`;
   if (job.status === "running" && now - hb > cfg.staleMinutes * 60_000)
     return `no heartbeat for ${cfg.staleMinutes} min${job.councilUntil ? "; its council members may still be running" : ""}`;
@@ -743,12 +809,13 @@ export function stallReason(job: Job, cfg: Config, now: number): string | null {
 
 /** Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. */
 export function reap(cfg: Config, state: State, now: number, io: ReapIO = realReapIO) {
-  for (const listed of (io.listJobs ?? listJobs)().filter((j) => ACTIVE.includes(j.status) && stallReason(j, cfg, now))) {
+  const resumed = pumpResumed(state, now);
+  for (const listed of (io.listJobs ?? listJobs)().filter((j) => ACTIVE.includes(j.status) && stallReason(j, cfg, now, resumed))) {
     // Stall it only if the fresh record still qualifies: a beat or a finish that landed since listJobs() wins.
     // Set inside the callback, which TS doesn't follow: the cast keeps it from narrowing to null.
     let reason = null as string | null;
     const job = updateJob(listed.id, (j) => {
-      reason = stallReason(j, cfg, now);
+      reason = stallReason(j, cfg, now, resumed);
       if (!reason) return false;
       Object.assign(j, { status: "stalled", finishedAt: new Date(now).toISOString(), summary: reason });
     });

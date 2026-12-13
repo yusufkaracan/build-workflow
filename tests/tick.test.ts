@@ -3,6 +3,7 @@ import { mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
+import { faultsFrom } from "../src/faults";
 import { kickedAt } from "../src/pump";
 
 // The pass writes status.json, state.json and job records, so it runs in its own process on a scratch state folder,
@@ -18,7 +19,7 @@ type Out = {
   launches: { mode: string; repo: string; issue?: number; reason: string }[][];
   syncs: { repo: string; checkOnly: boolean }[];
   issueViews: string[];
-  searches: { owner: string; labels: string[] }[];
+  searches: { scopes: string[]; labels: string[] }[];
   answersFrom: (Issue[] | null)[];
   answerViews?: string[];
   log: string[];
@@ -28,14 +29,20 @@ type Out = {
 };
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
+type ReapOut = Out & { reaped: string[]; jobs: Record<string, string> };
+let machineOff: ReapOut[];
+let gaps: Record<string, ReapOut>;
+let earlyEnds: Record<string, { passes: ReapOut[]; last: ReapOut }>;
 let days: { oldDay: string; recentDay: string };
 let oldUnknown: string;
+let login: Record<string, Out & { jobs: Record<string, string>; launchLabels: string[] }>;
+let loginNow: number;
 beforeAll(() => {
   const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, oldUnknown, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, login, loginNow, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -74,7 +81,7 @@ describe("tickOnce: early returns, in order", () => {
 
   test("paused: the pass's one search feeds the answer sync, and nothing more is searched", () => {
     const o = out.paused;
-    expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
     expect(o.calls.indexOf("searchOpenIssuesByLabels")).toBeLessThan(o.calls.indexOf("syncAnswers"));
     expect(o.answersFrom).toEqual([[]]);
   });
@@ -224,10 +231,10 @@ describe("tickOnce: the live-checkout check", () => {
   });
 });
 
-describe("tickOnce: one GitHub search per owner per pass", () => {
+describe("tickOnce: one GitHub search per pass", () => {
   test("a pass that launches searches once, for all five labels, before the answer sync", () => {
     for (const o of [out.launched, out.multiLabel, out.syncBlocking, out.planBlocked]) {
-      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+      expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
       expect(o.calls.filter((c) => c === "searchOpenIssuesByLabels")).toHaveLength(1);
       expect(o.calls.indexOf("searchOpenIssuesByLabels")).toBeLessThan(o.calls.indexOf("syncAnswers"));
     }
@@ -235,7 +242,7 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
 
   test("passes that end before selection still search only once", () => {
     for (const o of [out.hold, out.noWebhook, out.slotsBusy, out.quotaExhausted, out.maxWorkersZero, out.lowMemory, out.quotaUnknown])
-      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+      expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
     expect(out.updated.searches).toEqual([]);
   });
 
@@ -250,14 +257,14 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
   test("a pass that may have changed labels after its search (a changed decision issue, an umbrella closing an issue) searches the launch labels again", () => {
     const launched = (o: Out) => o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`);
     for (const o of [out.decidedReady, out.umbrellaClosed, out.decideFailed]) {
-      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+      expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }, { scopes: ["o"], labels: LAUNCH_LABELS }]);
       expect(o.status!.queue).toMatchObject({ ready: 1 });
       expect(launched(o)).toEqual(["task o/b#8"]);
     }
     expect(out.decidedReady.status!.decisionsRecorded).toEqual(["o/a#7"]);
-    expect(out.syncFailed.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+    expect(out.syncFailed.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }, { scopes: ["o"], labels: LAUNCH_LABELS }]);
     // Nothing changed: one search, and the open decision issue stays ready.
-    expect(out.undecidedReady.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(out.undecidedReady.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
     expect(launched(out.undecidedReady)).toEqual(["task o/a#7", "task o/b#8"]);
   });
 
@@ -265,23 +272,23 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
     const failure = (o: Out) => o.state!.decisionFailures?.["o/a#7"];
     // Not due: not fetched, one search, the failure left as it was.
     expect(out.retryNotDue.answerViews).toEqual([]);
-    expect(out.retryNotDue.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(out.retryNotDue.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
     expect(failure(out.retryNotDue)).toMatchObject({ count: 1, error: "can't read o/a#7" });
     // Due: fetched and retried, searched again, and the second failure saved, not marked seen.
     expect(out.retryDue.answerViews).toEqual(["o/a#7"]);
-    expect(out.retryDue.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+    expect(out.retryDue.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }, { scopes: ["o"], labels: LAUNCH_LABELS }]);
     expect(failure(out.retryDue)).toMatchObject({ count: 2, error: "gh issue close 7 --repo o/a failed (1): HTTP 502" });
     expect(out.retryDue.state!.decisionSeen).toEqual({});
   });
 
   test("an excluded repo's decision issue goes neither to the answer sync nor triggers a second search", () => {
     expect(out.excludedDecision.answersFrom).toEqual([[]]);
-    expect(out.excludedDecision.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(out.excludedDecision.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
   });
 
-  test("one search per owner, each bucket holding every owner's issues", () => {
+  test("one search for every owner, each bucket holding every owner's issues", () => {
     const o = out.twoOwners;
-    expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "p", labels: ALL_LABELS }]);
+    expect(o.searches).toEqual([{ scopes: ["o", "p"], labels: ALL_LABELS }]);
     expect(o.status!.queue).toMatchObject({ improvements: 2 });
   });
 });
@@ -329,15 +336,18 @@ describe("tickOnce: dry run", () => {
     expect(o.syncs).toEqual([{ repo: "o/a", checkOnly: true }, { repo: "o/b", checkOnly: true }]);
   });
   test("searches once, for the launch labels only", () => {
-    expect(out.dryRun.searches).toEqual([{ owner: "o", labels: LAUNCH_LABELS }]);
+    expect(out.dryRun.searches).toEqual([{ scopes: ["o"], labels: LAUNCH_LABELS }]);
     expect(out.dryRun.printed!.queue).toMatchObject({ improvements: 2 });
   });
 });
 
 describe("tickOnce: contributor repos", () => {
   test("a repo in contributorRepos is searched by its slug, not its owner's whole account, and its work launches", () => {
-    expect(out.contributor.searches.map((x) => x.owner)).toEqual(["o", "team/moot"]);
+    expect(out.contributor.searches).toEqual([{ scopes: ["o", "team/moot"], labels: ALL_LABELS }]);
     expect(out.contributor.launches[0]).toContainEqual(expect.objectContaining({ mode: "implement", repo: "team/moot", issue: 5 }));
+  });
+  test("a pass that searches the launch labels again makes two searches, not two per scope", () => {
+    expect(out.contributorRelabeled.searches).toEqual([{ scopes: ["o", "team/moot"], labels: ALL_LABELS }, { scopes: ["o", "team/moot"], labels: LAUNCH_LABELS }]);
   });
 });
 
@@ -369,6 +379,70 @@ describe("tickOnce: saving state", () => {
     expect(o.state!.quotaUnknownSince).toBe(o.status!.at);
     expect(o.state!.repos["o/a"].localSync.status).toBe("in-sync");
     expect(o.state!.repos["o/b"].localSync.status).toBe("in-sync");
+  });
+});
+
+describe("tickOnce: the machine was off or asleep (#122)", () => {
+  const [RUN, PLAN, LAUNCHED] = ["20261206-1230-implement-a-102-beat", "20261206-1230-plan-b-plan", "20261206-1329-implement-c-5-lnch"];
+  const BACK = "2026-12-07T09:46:10.000Z";
+  const downLines = (o: Out) => o.log.filter((l) => l.startsWith("pump was down"));
+
+  test("the first pass after the gap stalls nothing, touches no workspace, label or cooldown, and records the resume", () => {
+    const o = machineOff[0]!;
+    expect(o.calls).toContain("reap");
+    expect(o.jobs).toEqual({ [RUN]: "running", [PLAN]: "running", [LAUNCHED]: "launched" });
+    expect(o.reaped).toEqual([]);
+    expect(o.state!.repos["o/b"]?.cooldownUntil).toBeUndefined();
+    expect(o.state).toMatchObject({ lastPassAt: BACK, pumpResumedAt: BACK });
+  });
+  test("it logs the gap and the active jobs once, not again on the next passes", () => {
+    expect(downLines(machineOff[0]!)).toEqual(["pump was down 1216 min (last pass 2026-12-06T13:30:10.000Z); 3 active job(s) get a fresh heartbeat window"]);
+    for (const o of machineOff.slice(1)) {
+      expect(downLines(o)).toEqual([]);
+      expect(o.state).toMatchObject({ lastPassAt: o.status!.at, pumpResumedAt: BACK });
+    }
+  });
+  test("a launched job gets launchTimeoutMinutes from the resume", () => {
+    expect(machineOff.map((o) => o.jobs[LAUNCHED])).toEqual(["launched", "launched", ...Array(6).fill("stalled")]);
+    expect(machineOff[2]!.reaped).toEqual([
+      `remove ${LAUNCHED}`, "labels o/c#5 + -agent:working",
+      `comment o/c#5 🤖 Agent job \`${LAUNCHED}\` stalled (its thread never started within 15 min). It will be retried.`,
+    ]);
+  });
+  test("running jobs that never beat again are stalled once staleMinutes pass after the resume, with the usual effects", () => {
+    for (const id of [RUN, PLAN]) expect(machineOff.map((o) => o.jobs[id!])).toEqual([...Array(7).fill("running"), "stalled"]);
+    expect(machineOff[7]!.reaped.sort()).toEqual([
+      `comment o/a#102 🤖 Agent job \`${RUN}\` stalled (no heartbeat for 60 min). It will be retried.`,
+      "labels o/a#102 + -agent:working", `remove ${RUN}`, `remove ${PLAN}`,
+    ].sort());
+    expect(machineOff[7]!.state!.repos["o/b"].cooldownUntil).toBe("2026-12-07T16:56:10.000Z");
+  });
+  test("with no active jobs the gap is recorded but not logged; a dry run records and logs nothing", () => {
+    expect(downLines(out.machineOffIdle)).toEqual([]);
+    expect(out.machineOffIdle.state).toMatchObject({ lastPassAt: BACK, pumpResumedAt: BACK });
+    expect(out.machineOffDryRun.stateUnchanged).toBe(true);
+    expect(downLines(out.machineOffDryRun)).toEqual([]);
+  });
+  test.each(["10 min", "15 min", "20 min", "no previous pass", "malformed times", "times in the future", "an older resume"])("%s: no gap, so a job silent for 61 min is stalled", (key) => {
+    const o = gaps[key]!;
+    expect(o.threw).toBeNull();
+    expect(o.jobs[RUN!]).toBe("stalled");
+    expect(downLines(o)).toEqual([]);
+    expect(o.state!.lastPassAt).toBe(BACK);
+  });
+  test("a gap just over two timer intervals counts as downtime", () => {
+    expect(gaps["21 min"]!.jobs[RUN!]).toBe("running");
+    expect(gaps["21 min"]!.state!.pumpResumedAt).toBe(BACK);
+  });
+  test.each(["paused", "not configured", "held by self-update", "updated by self-update", "throwing", "throwing on its config"])("%s: such passes record their time, so a run of them isn't downtime", (key) => {
+    const { passes, last } = earlyEnds[key]!;
+    expect(passes.map((o) => o.state!.lastPassAt)).toEqual(["09:06", "09:16", "09:26", "09:36"].map((t) => `2026-12-07T${t}:10.000Z`));
+    for (const o of passes) {
+      expect(o.threw !== null).toBe(key.startsWith("throwing"));
+      expect(o.jobs[RUN!]).toBe("running");
+    }
+    expect(last.state!.pumpResumedAt).toBeUndefined();
+    expect(last.jobs[RUN!]).toBe("stalled");
   });
 });
 
@@ -609,5 +683,88 @@ describe("kickedAt", () => {
   });
   test("no KICK file gives 0", () => {
     expect(kickedAt(join(dir, "missing"))).toBe(0);
+  });
+});
+
+describe("tickOnce: this machine's Claude sign-in (#125)", () => {
+  const HELD = "holding launches: this machine's Claude sign-in has ended (run `claude auth login`)";
+  const iso = (hours: number) => new Date(loginNow + hours * 3_600_000).toISOString();
+  const fault = (o: Out, now = loginNow) => faultsFrom(o.status ?? { at: iso(0) }, o.state as any, [], now).find((f) => f.kind === "claude-login");
+  const launched = (o: Out) => o.launches.flat().map((l) => `${l.mode} ${l.repo}`);
+
+  test.each(["later", "soon", "noDate", "unknown", "switchedOff", "renewed", "pastThenUnknown"])("%s: launches go on", (key) => {
+    const o = login[key]!;
+    expect(o.status!.decision).toBe("launched 1 job(s)");
+    expect(launched(o)).toEqual(["implement o/a"]);
+    expect(Object.keys(o.jobs)).toHaveLength(1);
+    expect(o.launchLabels).toEqual(["o/a#1 +agent:working"]);
+  });
+
+  test("a plan turn that would launch is taken only while signed in: an ended sign-in uses neither the turn nor the daily count", () => {
+    const [ok, past] = [login.planLater!, login.planPast!];
+    expect(launched(ok)).toEqual(["plan o/a"]);
+    expect(ok.state!.repos["o/a"].lastPlannedAt).toEqual(expect.any(String));
+    expect(Object.values(ok.state!.plansByDay)).toEqual([2, 1]);
+    expect(past).toMatchObject({ jobs: {}, launches: [] });
+    expect(past.state!.repos["o/a"]?.lastPlannedAt).toBeUndefined();
+    expect(past.state!.plansByDay).toEqual({ [days.recentDay]: 2 });
+  });
+
+  test.each([["its end date has passed, though the CLI still says loggedIn: true", "past"], ["signed out (exit code 1)", "signedOut"]])("%s: launches nothing and uses nothing up, while the answer sync and the reaper still run", (_what, key) => {
+    const o = login[key]!;
+    expect(o).toMatchObject({ ret: false, threw: null, jobs: {}, labelEdits: [], launchLabels: [], comments: [] });
+    expect(o.status!.decision).toBe(HELD);
+    expect(called(o, ...LAUNCHING)).toEqual([]);
+    expect(called(o, "syncAnswers", "sweepWorktrees", "reap", "reconcileUmbrellas", "fetchQuota")).toHaveLength(5);
+    expect(fault(o)!.title).toBe("This machine's Claude sign-in has ended, and launches are held");
+    expect(fault(o)).not.toHaveProperty("severity");
+  });
+
+  test("the hold keeps its start over later passes, and the probe runs once per pass", () => {
+    expect(login.past!.state!.claudeLogin).toEqual({ endsAt: iso(-1), heldSince: iso(0) });
+    expect(login.pastAgain!.status!.decision).toBe(HELD);
+    expect(login.pastAgain!.state!.claudeLogin).toEqual({ endsAt: iso(-1), heldSince: iso(0) });
+    for (const o of Object.values(login)) expect(o.calls.filter((c) => c === "claudeLogin")).toHaveLength(1);
+  });
+
+  test.each([["before the probe", "endsBeforeProbe"], ["after the probe, while the pass works", "endsMidPass"]])("a sign-in that ends during the pass, %s, launches nothing", (_when, key) => {
+    const o = login[key]!;
+    expect(o).toMatchObject({ jobs: {}, launchLabels: [], launches: [] });
+    expect(o.status!.decision).toBe(HELD);
+    expect(o.syncs).toHaveLength(key === "endsMidPass" ? 1 : 0);
+    expect(o.state!.claudeLogin).toEqual({ endsAt: iso(5 / 60), heldSince: iso(10 / 60) });
+  });
+
+  test("a new sign-in clears the hold and the fault by itself", () => {
+    expect(login.renewed!.state!.claudeLogin).toEqual({ endsAt: iso(24 * 30) });
+    expect(fault(login.renewed!)).toBeUndefined();
+  });
+
+  test("71h left warns, 73h doesn't; no end date or an unreadable answer records nothing", () => {
+    expect(fault(login.soon!)).toMatchObject({ severity: "warn" });
+    expect(fault(login.later!)).toBeUndefined();
+    for (const key of ["noDate", "unknown"]) expect(login[key]!.state).not.toHaveProperty("claudeLogin");
+  });
+
+  test("an unreadable answer after a recorded end: the fault follows the recorded date and says nothing is held", () => {
+    const f = fault(login.pastThenUnknown!)!;
+    expect(f).toMatchObject({ title: "This machine's Claude sign-in has ended", since: iso(-1) });
+    expect(f.detail).toContain("launches aren't held");
+  });
+
+  test("claudeLoginHold false: no hold, but the fault still shows", () => {
+    expect(fault(login.switchedOff!)).toMatchObject({ title: "This machine's Claude sign-in has ended", detail: expect.stringContaining("claudeLoginHold is false") });
+  });
+
+  test("read while paused too, reported by a dry run that saves nothing, and a self-update's hold keeps its own reason", () => {
+    expect(login.paused!.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(fault(login.paused!)).toBeDefined();
+    expect(login.dryRun!.printed!.decision).toBe(HELD);
+    expect(login.dryRun!.stateUnchanged).toBe(true);
+    expect(login.selfUpdateHold!.status!.decision).toBe("holding launches to update to bbbbbbb");
+  });
+
+  test("nothing else from the CLI's output reaches state.json, status.json, pump.log, the job records or a fault", () => {
+    expect(JSON.stringify([login, Object.values(login).map((o) => fault(o))])).not.toContain("MARKER");
   });
 });
