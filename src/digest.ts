@@ -1,9 +1,9 @@
 import { existsSync } from "node:fs";
 import { PATHS, searchScopes, type Config } from "./config";
-import { ownerAttention, type Attention } from "./attention";
-import { faultsFrom, type PipelineFault } from "./faults";
-import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
-import { openUmbrella, searchOpenIssues, taskPr, type IssueRef } from "./github";
+import { localHolds, ownerAttention, type Attention } from "./attention";
+import { faultsFrom, firstErrorLine, type PipelineFault } from "./faults";
+import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex, type Decision } from "./decisions";
+import { openUmbrella, searchOpenIssuesByLabels, taskPr, type IssueRef } from "./github";
 import { readCiBlocked, recentCiBlocked } from "./prwait";
 import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
@@ -104,7 +104,7 @@ export function lastWindowLines(finished: Job[], hours: number): string[] {
 export type DigestIO = {
   now: () => number;
   listJobs: typeof listJobs;
-  searchOpenIssues: (scope: string, label: string) => IssueRef[];
+  searchOpenIssuesByLabels: (scopes: string[], labels: string[]) => Map<string, IssueRef[]>;
   openDecisions: typeof openDecisions;
   saveIndex: typeof saveIndex;
   pendingDecisions: () => ReturnType<typeof pendingDecisions>;
@@ -123,7 +123,7 @@ export type DigestIO = {
 export const realDigestIO: DigestIO = {
   now: () => Date.now(),
   listJobs,
-  searchOpenIssues: (scope, label) => searchOpenIssues(scope, label),
+  searchOpenIssuesByLabels: (scopes, labels) => searchOpenIssuesByLabels(scopes, labels),
   openDecisions,
   saveIndex,
   pendingDecisions: () => pendingDecisions(),
@@ -138,19 +138,46 @@ export const realDigestIO: DigestIO = {
   freshRepoStates,
 };
 
-/** Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what happened. */
+/** A failed GitHub call's cause for the digest: one line, without URLs or anything that looks like a credential. */
+const causeOf = (e: unknown) => firstErrorLine(e instanceof Error ? e.message : String(e)) || "no error text";
+
+type GithubLists = { needs: IssueRef[]; review: IssueRef[]; stacked: IssueRef[]; decisions: Decision[] };
+
+/**
+ * The digest's lists from GitHub, all or nothing: when any of them can't be read it's `{ error }`, the cause in one line,
+ * so no section can pass a list nobody read off as an empty one.
+ */
+function readGithub(cfg: Config, io: DigestIO): GithubLists | { error: string } {
+  try {
+    const byLabel = io.searchOpenIssuesByLabels(searchScopes(cfg), ["agent:needs-human", "agent:review", "agent:stacked"]);
+    const of = (label: string) => byLabel.get(label) ?? [];
+    return { needs: of("agent:needs-human"), review: of("agent:review"), stacked: of("agent:stacked"), decisions: io.openDecisions(cfg) };
+  } catch (e) {
+    return { error: causeOf(e) };
+  }
+}
+
+/** The "Ready for your review" line for a stack: its umbrella PR, that none is open yet, or that it couldn't be looked up. */
+function umbrellaLine(a: Attention): string {
+  if (a.lookupError !== undefined) return `- **${a.repo}**: ${a.title} (couldn't look up the umbrella PR: ${a.lookupError})`;
+  return a.url ? `- **${a.repo}**: [${a.title}](${a.url}) — merge to land them` : `- **${a.repo}**: ${a.title} (umbrella PR not open yet)`;
+}
+
+/**
+ * Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what
+ * happened. When GitHub can't be read it still reports everything known locally (faults, holds, jobs, capacity), and
+ * says which lists are missing and why.
+ */
 export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestIO): Promise<string> {
   const now = io.now();
   const since = now - hours * 3_600_000;
   const jobs = io.listJobs();
   const finished = jobs.filter((j) => j.finishedAt && Date.parse(j.finishedAt) >= since);
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
-  const search = (label: string) => searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, label));
-  const needs = search("agent:needs-human");
-  const review = search("agent:review");
-  const stacked = search("agent:stacked");
-  const decisions = io.openDecisions(cfg);
-  io.saveIndex(decisions);
+  const github = readGithub(cfg, io);
+  const unread = "error" in github;
+  // Decisions that couldn't be read leave the index alone: a reply like "3: B" still means the last numbering shown.
+  if (!unread) io.saveIndex(github.decisions);
   const quota = await io.fetchQuota(cfg, now);
   const status = io.readStatus();
 
@@ -161,20 +188,32 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   if (!webhook) out.push("> ⚠️ **Not configured:** no webhook URL, so no jobs can launch.", "");
   out.push(...webhookBanner(activeWebhookError(state, webhook)));
 
-  const attention = ownerAttention({
-    needs, review, stacked, decisions, repoStates: io.freshRepoStates(state.repos, state.repoCache?.repos ?? [], cfg, new Date(now)),
-    ciBlocked: recentCiBlocked(io.readCiBlocked(), now),
-    umbrellaFor: (repo) => io.openUmbrella(repo, cfg.stackBranch),
+  if (unread) {
+    out.push(`> ⚠️ **GitHub couldn't be read, so this digest is incomplete, not an all-clear:** ${github.error}. Issues waiting on you, decisions and PRs to review are missing below. Check \`gh auth status\`, then run \`agentctl digest\` again.`, "");
+  }
+
+  const repoStates = io.freshRepoStates(state.repos, state.repoCache?.repos ?? [], cfg, new Date(now));
+  const ciBlocked = recentCiBlocked(io.readCiBlocked(), now);
+  const excluded = (repo: string) => isExcluded(cfg, repo);
+  const attention = unread ? localHolds(repoStates, ciBlocked, excluded) : ownerAttention({
+    ...github, repoStates, ciBlocked, excluded,
+    umbrellaFor: (repo) => {
+      try {
+        return io.openUmbrella(repo, cfg.stackBranch);
+      } catch (e) {
+        return { error: causeOf(e) }; // costs this repo its PR link, not the digest
+      }
+    },
     taskPrFor: (repo, issue) => io.taskPr(repo, issue),
-    excluded: (repo) => isExcluded(cfg, repo),
     stackCap: cfg.maxStackedPerRepo,
     now,
   });
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
   const stuck = of("umbrella").filter((a) => a.stuck);
   const needsYou = [...of("needs-human"), ...of("local-checkout"), ...of("ci-blocked")];
-  const faults = faultsFrom(status, state, jobs, now, hours, (repo) => isExcluded(cfg, repo));
-  out.push(`## ⚠️ Needs you (${faults.length + needsYou.length + stuck.length})`, ...faultLines(faults));
+  const faults = faultsFrom(status, state, jobs, now, hours, excluded);
+  const count = faults.length + needsYou.length + stuck.length;
+  out.push(`## ⚠️ Needs you (${!unread ? count : count ? `at least ${count}` : "unknown"})`, ...faultLines(faults));
   for (const a of needsYou) {
     out.push(a.kind === "needs-human"
       ? `- [${a.repo}#${a.number}](${a.url}) ${a.title}${a.waitingOn ? ` — waiting on your decision ${a.waitingOn.map((n) => `#${n}`).join(", ")} below` : ""}`
@@ -183,20 +222,24 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
         : `- **${a.repo}** local checkout: ${a.detail}${a.blocking ? " — agents skip this repo until it's fixed" : ""}`);
   }
   out.push(...stuckLines(stuck));
-  if (!faults.length && !needsYou.length && !stuck.length) out.push("- nothing");
+  if (unread) out.push("- Blocked issues and stuck stacks couldn't be read from GitHub.");
+  else if (!count) out.push("- nothing");
   out.push("");
 
-  out.push(...renderDecisions(decisions));
-  const pending = Object.entries(io.pendingDecisions()).filter(([r]) => !isExcluded(cfg, r));
+  out.push(...(unread
+    ? ["## ❓ Decisions for you (unknown)", "- Open decisions couldn't be read from GitHub. A number in a reply still means the last list you were shown.", ""]
+    : renderDecisions(github.decisions)));
+  const pending = Object.entries(io.pendingDecisions()).filter(([r]) => !excluded(r));
   if (pending.length) {
     const n = pending.reduce((a, [, v]) => a + v.length, 0);
     out.splice(out.length - 1, 0, `_Agents are acting on ${n} answer(s) you already gave: ${pending.map(([r, v]) => `${r.split("/")[1]} (${v.map((d) => `#${d.number}`).join(", ")})`).join("; ")}._`);
   }
 
   out.push(`## 👀 Ready for your review`);
-  for (const a of of("umbrella")) out.push(a.url ? `- **${a.repo}**: [${a.title}](${a.url}) — merge to land them` : `- **${a.repo}**: ${a.title} (umbrella PR not open yet)`);
+  out.push(...of("umbrella").map(umbrellaLine));
   for (const a of of("review")) out.push(reviewLine(a));
-  if (!of("umbrella").length && !of("review").length) out.push("- nothing");
+  if (unread) out.push("- Stacked improvements and agent PRs couldn't be read from GitHub.");
+  else if (!of("umbrella").length && !of("review").length) out.push("- nothing");
   out.push("");
 
   out.push(...lastWindowLines(finished, hours), "");
