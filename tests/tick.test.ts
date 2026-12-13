@@ -3,6 +3,7 @@ import { mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
+import { faultsFrom } from "../src/faults";
 import { kickedAt } from "../src/pump";
 
 // The pass writes status.json, state.json and job records, so it runs in its own process on a scratch state folder,
@@ -34,12 +35,14 @@ let gaps: Record<string, ReapOut>;
 let earlyEnds: Record<string, { passes: ReapOut[]; last: ReapOut }>;
 let days: { oldDay: string; recentDay: string };
 let oldUnknown: string;
+let login: Record<string, Out & { jobs: Record<string, string>; launchLabels: string[] }>;
+let loginNow: number;
 beforeAll(() => {
   const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, oldUnknown, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, login, loginNow, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -680,5 +683,88 @@ describe("kickedAt", () => {
   });
   test("no KICK file gives 0", () => {
     expect(kickedAt(join(dir, "missing"))).toBe(0);
+  });
+});
+
+describe("tickOnce: this machine's Claude sign-in (#125)", () => {
+  const HELD = "holding launches: this machine's Claude sign-in has ended (run `claude auth login`)";
+  const iso = (hours: number) => new Date(loginNow + hours * 3_600_000).toISOString();
+  const fault = (o: Out, now = loginNow) => faultsFrom(o.status ?? { at: iso(0) }, o.state as any, [], now).find((f) => f.kind === "claude-login");
+  const launched = (o: Out) => o.launches.flat().map((l) => `${l.mode} ${l.repo}`);
+
+  test.each(["later", "soon", "noDate", "unknown", "switchedOff", "renewed", "pastThenUnknown"])("%s: launches go on", (key) => {
+    const o = login[key]!;
+    expect(o.status!.decision).toBe("launched 1 job(s)");
+    expect(launched(o)).toEqual(["implement o/a"]);
+    expect(Object.keys(o.jobs)).toHaveLength(1);
+    expect(o.launchLabels).toEqual(["o/a#1 +agent:working"]);
+  });
+
+  test("a plan turn that would launch is taken only while signed in: an ended sign-in uses neither the turn nor the daily count", () => {
+    const [ok, past] = [login.planLater!, login.planPast!];
+    expect(launched(ok)).toEqual(["plan o/a"]);
+    expect(ok.state!.repos["o/a"].lastPlannedAt).toEqual(expect.any(String));
+    expect(Object.values(ok.state!.plansByDay)).toEqual([2, 1]);
+    expect(past).toMatchObject({ jobs: {}, launches: [] });
+    expect(past.state!.repos["o/a"]?.lastPlannedAt).toBeUndefined();
+    expect(past.state!.plansByDay).toEqual({ [days.recentDay]: 2 });
+  });
+
+  test.each([["its end date has passed, though the CLI still says loggedIn: true", "past"], ["signed out (exit code 1)", "signedOut"]])("%s: launches nothing and uses nothing up, while the answer sync and the reaper still run", (_what, key) => {
+    const o = login[key]!;
+    expect(o).toMatchObject({ ret: false, threw: null, jobs: {}, labelEdits: [], launchLabels: [], comments: [] });
+    expect(o.status!.decision).toBe(HELD);
+    expect(called(o, ...LAUNCHING)).toEqual([]);
+    expect(called(o, "syncAnswers", "sweepWorktrees", "reap", "reconcileUmbrellas", "fetchQuota")).toHaveLength(5);
+    expect(fault(o)!.title).toBe("This machine's Claude sign-in has ended, and launches are held");
+    expect(fault(o)).not.toHaveProperty("severity");
+  });
+
+  test("the hold keeps its start over later passes, and the probe runs once per pass", () => {
+    expect(login.past!.state!.claudeLogin).toEqual({ endsAt: iso(-1), heldSince: iso(0) });
+    expect(login.pastAgain!.status!.decision).toBe(HELD);
+    expect(login.pastAgain!.state!.claudeLogin).toEqual({ endsAt: iso(-1), heldSince: iso(0) });
+    for (const o of Object.values(login)) expect(o.calls.filter((c) => c === "claudeLogin")).toHaveLength(1);
+  });
+
+  test.each([["before the probe", "endsBeforeProbe"], ["after the probe, while the pass works", "endsMidPass"]])("a sign-in that ends during the pass, %s, launches nothing", (_when, key) => {
+    const o = login[key]!;
+    expect(o).toMatchObject({ jobs: {}, launchLabels: [], launches: [] });
+    expect(o.status!.decision).toBe(HELD);
+    expect(o.syncs).toHaveLength(key === "endsMidPass" ? 1 : 0);
+    expect(o.state!.claudeLogin).toEqual({ endsAt: iso(5 / 60), heldSince: iso(10 / 60) });
+  });
+
+  test("a new sign-in clears the hold and the fault by itself", () => {
+    expect(login.renewed!.state!.claudeLogin).toEqual({ endsAt: iso(24 * 30) });
+    expect(fault(login.renewed!)).toBeUndefined();
+  });
+
+  test("71h left warns, 73h doesn't; no end date or an unreadable answer records nothing", () => {
+    expect(fault(login.soon!)).toMatchObject({ severity: "warn" });
+    expect(fault(login.later!)).toBeUndefined();
+    for (const key of ["noDate", "unknown"]) expect(login[key]!.state).not.toHaveProperty("claudeLogin");
+  });
+
+  test("an unreadable answer after a recorded end: the fault follows the recorded date and says nothing is held", () => {
+    const f = fault(login.pastThenUnknown!)!;
+    expect(f).toMatchObject({ title: "This machine's Claude sign-in has ended", since: iso(-1) });
+    expect(f.detail).toContain("launches aren't held");
+  });
+
+  test("claudeLoginHold false: no hold, but the fault still shows", () => {
+    expect(fault(login.switchedOff!)).toMatchObject({ title: "This machine's Claude sign-in has ended", detail: expect.stringContaining("claudeLoginHold is false") });
+  });
+
+  test("read while paused too, reported by a dry run that saves nothing, and a self-update's hold keeps its own reason", () => {
+    expect(login.paused!.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(fault(login.paused!)).toBeDefined();
+    expect(login.dryRun!.printed!.decision).toBe(HELD);
+    expect(login.dryRun!.stateUnchanged).toBe(true);
+    expect(login.selfUpdateHold!.status!.decision).toBe("holding launches to update to bbbbbbb");
+  });
+
+  test("nothing else from the CLI's output reaches state.json, status.json, pump.log, the job records or a fault", () => {
+    expect(JSON.stringify([login, Object.values(login).map((o) => fault(o))])).not.toContain("MARKER");
   });
 });

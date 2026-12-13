@@ -1,4 +1,5 @@
 import type { QuotaState } from "./quota";
+import type { ClaudeLoginState } from "./claudelogin";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveCheckoutState } from "./livecheckout";
@@ -11,6 +12,8 @@ import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWo
  *  - pump-not-ticking: status.json hasn't been written for 3 timer intervals (the digest runs from T3, not the pump)
  *  - tick-failing:     the pump's ticks keep throwing (a GitHub rate limit, an expired `gh` login, an outage): 3 in a
  *                      row, or for PUMP_STALE_MINUTES. While they're recent it stands in for pump-not-ticking
+ *  - claude-login:     this machine's Claude sign-in has ended, so no worker can run and launches are held; a warning
+ *                      from CLAUDE_LOGIN_WARN_HOURS before its end. A new `claude auth login` clears it
  *  - quota-unknown:    the quota feed has read `unknown` for an hour, so the pump runs one worker and plans nothing
  *  - repeated-stalls:  the reaper stalled 2+ jobs in the window, which usually means a broken worker setup
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
@@ -28,7 +31,7 @@ import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWo
  *                      last good entry meanwhile, or none if it never had one); a warning, a successful view clears it
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -50,6 +53,8 @@ export const PUMP_STALE_MINUTES = 3 * PUMP_INTERVAL_MINUTES;
 export const TICK_FAILURES_THRESHOLD = 3;
 /** The longest error text a tick failure keeps. */
 export const TICK_ERROR_MAX = 300;
+/** The Claude sign-in's end is announced this long before it. */
+export const CLAUDE_LOGIN_WARN_HOURS = 72;
 /** The quota feed must have read `unknown` this long before it's a fault: one failed fetch isn't. */
 export const QUOTA_UNKNOWN_MINUTES = 60;
 /** This many stalled jobs within the window make a fault. */
@@ -74,6 +79,8 @@ export type FaultInput = {
   now: number;
   /** status.json's `at`: when the pump last finished a tick. */
   statusAt?: string | null;
+  /** state.json's `claudeLogin` (src/claudelogin.ts trackClaudeLogin). */
+  claudeLogin?: ClaudeLoginState;
   /** state.json's `quotaUnknownSince` (trackQuotaUnknown). */
   quotaUnknownSince?: string;
   /** Why the last reading was unknown (status.json's quota.detail), if the pump recorded it. */
@@ -146,6 +153,32 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       detail: `${tf!.count} tick(s) in a row failed since ${utc(tf!.since)}, the last at ${utc(tf!.lastAt)}: ${error || "no error recorded"}; meanwhile no jobs are launched`,
       action: tickFailureAction(error),
       since: tf!.since,
+    });
+  }
+
+  const cl = inp.claudeLogin;
+  const loginEnd = cl ? Date.parse(cl.endsAt) : NaN;
+  if (loginEnd <= now) {
+    const { heldSince, notHeld } = cl!;
+    out.push({
+      kind: "claude-login",
+      title: `This machine's Claude sign-in has ended${heldSince ? ", and launches are held" : ""}`,
+      detail: `Ended ${utc(cl!.endsAt)}; `
+        + (heldSince ? `launches have been held since ${utc(heldSince)}, because no Claude worker can run without it`
+          : notHeld === "off" ? "launches go on, since claudeLoginHold is false, but workers that use this sign-in can't run"
+          : notHeld === "unread" ? "that's from an earlier reading: the last `claude auth status` couldn't be read, so launches aren't held"
+          : "the pump holds launches from its next run"),
+      action: "Run `claude auth login` on this machine",
+      since: cl!.endsAt,
+    });
+  } else if (loginEnd - now <= CLAUDE_LOGIN_WARN_HOURS * 60 * MIN) {
+    out.push({
+      kind: "claude-login",
+      title: `This machine's Claude sign-in ends ${utc(cl!.endsAt)}`,
+      detail: `That's in ${ago(loginEnd - now)}; after it no Claude worker can run`
+        + (cl!.notHeld === "off" ? ", and launches go on, since claudeLoginHold is false" : ", so the pump holds launches until there's a new sign-in"),
+      action: "Run `claude auth login` on this machine",
+      severity: "warn",
     });
   }
 
@@ -458,11 +491,12 @@ export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
  * `excluded` (the config's exclude list) keeps repos out of scope now out of the repo-lookup fault, even before the
  * cached repo list catches up.
  */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache" | "claudeLogin">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
     statusAt: typeof status?.at === "string" ? status.at : null,
+    claudeLogin: state.claudeLogin,
     quotaUnknownSince: state.quotaUnknownSince,
     stuckWorktrees: state.stuckWorktrees,
     selfUpdate: state.selfUpdate,

@@ -338,6 +338,7 @@ describe("doctor: pipeline faults and repos on hold", () => {
   /** One input per fault kind but self-update, each enough to raise it. */
   const FAULT_INPUTS: Record<Exclude<PipelineFaultKind, "self-update">, Partial<DoctorIO>> = {
     "pump-not-ticking": { readStatus: () => ({ at: minsAgo(45) }) },
+    "claude-login": { loadState: () => ({ claudeLogin: { endsAt: minsAgo(60), heldSince: minsAgo(55) } }) },
     "quota-unknown": { loadState: () => ({ quotaUnknownSince: minsAgo(120) }) },
     "repeated-stalls": { listJobs: () => [stalled("j1", 300), stalled("j2", 60)] },
     "leftover-worktrees": { loadState: () => ({ stuckWorktrees: [{ path: "/w/j9", jobId: "j9", error: "EACCES", since: minsAgo(90) }] }) },

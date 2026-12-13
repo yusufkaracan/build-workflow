@@ -60,6 +60,12 @@ describe("this machine's config", () => {
     expect(readConfig(undefined, null, write({ t3WorktreePrune: false })).t3WorktreePrune).toBe(false);
   });
 
+  test("can turn the Claude sign-in hold off; the repo's config.json leaves it on (unset)", () => {
+    expect(readConfig(undefined, null, null).claudeLoginHold).toBeUndefined();
+    expect(readConfig(undefined, null, write({ claudeLoginHold: false })).claudeLoginHold).toBe(false);
+    expect(() => readConfig(undefined, null, write({ claudeLoginHold: "no" }))).toThrow(/"claudeLoginHold" must be true or false/);
+  });
+
   test("overrides any config.json value, one level deep, under the owner's settings", () => {
     const base = readConfig(undefined, null, null);
     const machine = write({ maxWorkers: 2, quota: { url: "http://127.0.0.1:1/quotas" }, stackBranch: "bot/stack" });
