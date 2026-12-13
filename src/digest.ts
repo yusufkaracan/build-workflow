@@ -227,7 +227,7 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   out.push("");
 
   out.push(...(unread
-    ? ["## ❓ Decisions for you (unknown)", "- Open decisions couldn't be read from GitHub. To answer one anyway, name its issue, e.g. `resume#7: B`: a bare number means the last list `agentctl` printed, and running it again can renumber.", ""]
+    ? ["## ❓ Decisions for you (unknown)", "- Open decisions couldn't be read from GitHub. To answer one anyway, name its issue, e.g. `owner/resume#7: B`: a bare number means the last list `agentctl` printed, and running it again can renumber.", ""]
     : renderDecisions(github.decisions)));
   const pending = Object.entries(io.pendingDecisions()).filter(([r]) => !excluded(r));
   if (pending.length) {

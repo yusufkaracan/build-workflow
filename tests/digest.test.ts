@@ -373,7 +373,7 @@ describe("digest: GitHub can't be read (#127)", () => {
       expect(needs.slice(4)).toEqual(["- Blocked issues and stuck stacks couldn't be read from GitHub.", ""]);
       expect(section(lines, "❓ Decisions for you")).toEqual([
         "## ❓ Decisions for you (unknown)",
-        "- Open decisions couldn't be read from GitHub. To answer one anyway, name its issue, e.g. `resume#7: B`: a bare number means the last list `agentctl` printed, and running it again can renumber.",
+        "- Open decisions couldn't be read from GitHub. To answer one anyway, name its issue, e.g. `owner/resume#7: B`: a bare number means the last list `agentctl` printed, and running it again can renumber.",
         "_Agents are acting on 1 answer(s) you already gave: a (#3)._",
         "",
       ]);
