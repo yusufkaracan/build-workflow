@@ -325,8 +325,11 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
 
   // This machine's Claude sign-in, also while paused, so its fault stays current. Once it has ended no worker can run,
   // so like the self-update's hold the pass does everything but launch; the first pass after a new sign-in launches again.
-  const loginEnded = trackClaudeLogin(state, io.claudeLogin(now), cfg.claudeLoginHold !== false, now);
-  if (loginEnded) hold ??= "holding launches: this machine's Claude sign-in has ended (run `claude auth login`)";
+  // By the clock, not the pass's start: the self-update's work above can take minutes, and so can the rest of the pass.
+  const login = io.claudeLogin(Date.now());
+  const loginEnded = () => trackClaudeLogin(state, login, cfg.claudeLoginHold !== false, Date.now());
+  const loginHold = "holding launches: this machine's Claude sign-in has ended (run `claude auth login`)";
+  if (loginEnded()) hold ??= loginHold;
 
   if (!dryRun) {
     // Answers the owner wrote on decision issues on GitHub. Recorded even while paused (it only records),
@@ -488,6 +491,8 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
     localSync: Object.fromEntries([...synced].map(([k, v]) => [k, `${v.status}: ${v.detail}`])),
     launches: sel.launches,
   });
+  // It may have ended while the pass worked.
+  if (loginEnded()) return done(loginHold);
   if (dryRun) return done(sel.launches.length ? `would launch ${sel.launches.length}` : "nothing to launch");
   const { launched, held } = await io.launchAll(cfg, state, sel.launches, quota, webhook!, repos);
   for (const d of Object.keys(state.plansByDay)) if (Date.parse(d) < now - 14 * 86_400_000) delete state.plansByDay[d];

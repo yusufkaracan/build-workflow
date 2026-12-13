@@ -727,6 +727,14 @@ describe("tickOnce: this machine's Claude sign-in (#125)", () => {
     for (const o of Object.values(login)) expect(o.calls.filter((c) => c === "claudeLogin")).toHaveLength(1);
   });
 
+  test.each([["before the probe", "endsBeforeProbe"], ["after the probe, while the pass works", "endsMidPass"]])("a sign-in that ends during the pass, %s, launches nothing", (_when, key) => {
+    const o = login[key]!;
+    expect(o).toMatchObject({ jobs: {}, launchLabels: [], launches: [] });
+    expect(o.status!.decision).toBe(HELD);
+    expect(o.syncs).toHaveLength(key === "endsMidPass" ? 1 : 0);
+    expect(o.state!.claudeLogin).toEqual({ endsAt: iso(5 / 60), heldSince: iso(10 / 60) });
+  });
+
   test("a new sign-in clears the hold and the fault by itself", () => {
     expect(login.renewed!.state!.claudeLogin).toEqual({ endsAt: iso(24 * 30) });
     expect(fault(login.renewed!)).toBeUndefined();

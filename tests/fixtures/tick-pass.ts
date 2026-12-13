@@ -681,6 +681,12 @@ login.switchedOff = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), 
 login.paused = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { paused: true });
 login.dryRun = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { dryRun: true });
 login.selfUpdateHold = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { io: { selfUpdateTick: async () => ({ action: "hold", decision: "holding launches to update to bbbbbbb" }) } });
+// It ends 5 minutes into the pass: while the checkout work before the probe runs, or after the probe, while a local
+// checkout syncs (run() puts the clock back).
+const tenMinLater = () => void (Date.now = () => NOW + 10 * MIN);
+const endsSoon = authStatus({ loginExpiresAt: at(NOW + 5 * MIN) });
+login.endsBeforeProbe = await loginPass(endsSoon, { io: { liveCheckoutTick: async () => (tenMinLater(), "recent") } });
+login.endsMidPass = await loginPass(endsSoon, { io: { syncLocalCheckout: () => (tenMinLater(), sync("in-sync")) } });
 out.login = login as unknown;
 out.loginNow = NOW as unknown;
 

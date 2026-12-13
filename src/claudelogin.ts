@@ -26,7 +26,14 @@ export type ClaudeLoginState = {
 /** `claude auth status` takes ~0.1s; past this it counts as unknown. */
 export const CLAUDE_STATUS_TIMEOUT_MS = 10_000;
 
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+const ISO_TIME = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/** An ISO time in ms, or NaN for anything else. Date.parse turns a day that doesn't exist (Feb 30) into a later one, so the day is checked. */
+function parseIso(v: unknown): number {
+  const day = typeof v === "string" ? ISO_TIME.exec(v)?.[1] : undefined;
+  const midnight = day ? Date.parse(`${day}T00:00:00Z`) : NaN;
+  return Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(day!) ? Date.parse(v as string) : NaN;
+}
 
 /**
  * Reads the sign-in. Only `loggedIn` and `loginExpiresAt` are looked at, and the date is rebuilt from its parsed value:
@@ -38,11 +45,11 @@ export function readClaudeLogin(now: number, exec: (cmd: string[], opts: { timeo
     // run()'s code for a timeout. Any other code is read: signed out, the CLI prints its JSON and exits 1.
     if (r.code === 124) return { state: "unknown" };
     const { loggedIn, loginExpiresAt: date } = JSON.parse(r.stdout) as Record<string, unknown>;
-    const end = typeof date === "string" && ISO_TIME.test(date) ? Date.parse(date) : NaN;
+    if (typeof loggedIn !== "boolean") return { state: "unknown" };
+    const end = parseIso(date);
     // The date first: past its end, the CLI still says `loggedIn: true`.
     if (end <= now) return { state: "ended", endsAt: new Date(end).toISOString() };
-    if (loggedIn === false) return { state: "ended" };
-    if (loggedIn !== true) return { state: "unknown" };
+    if (!loggedIn) return { state: "ended" };
     if (Number.isFinite(end)) return { state: "ok", endsAt: new Date(end).toISOString() };
     // A sign-in without an end date is fine; a date in a form we don't know isn't an answer.
     return { state: date === null || date === undefined ? "ok" : "unknown" };
@@ -54,9 +61,11 @@ export function readClaudeLogin(now: number, exec: (cmd: string[], opts: { timeo
 /**
  * Record a pass's reading in state.claudeLogin and say whether the pass holds its launches: only while the sign-in has
  * `ended` and `holdOn` (the config's claudeLoginHold). An `unknown` reading keeps the recorded date, so the fault still
- * follows it, but holds nothing. An `ok` one replaces or clears the record, which ends the hold.
+ * follows it, but holds nothing. An `ok` one replaces or clears the record, which ends the hold, unless its date has
+ * passed by `now`: so the pass can ask again with the same reading right before it launches.
  */
-export function trackClaudeLogin(state: Pick<State, "claudeLogin">, login: ClaudeLogin, holdOn: boolean, now: number): boolean {
+export function trackClaudeLogin(state: Pick<State, "claudeLogin">, reading: ClaudeLogin, holdOn: boolean, now: number): boolean {
+  const login: ClaudeLogin = reading.state === "ok" && Date.parse(reading.endsAt ?? "") <= now ? { ...reading, state: "ended" } : reading;
   const prev = state.claudeLogin;
   const at = new Date(now).toISOString();
   const endsAt =

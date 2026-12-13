@@ -32,8 +32,8 @@ describe("readClaudeLogin", () => {
     expect(readClaudeLogin(NOW, () => { throw new Error("ENOENT: claude"); })).toEqual({ state: "unknown" });
     // A timed-out call counts as unknown whatever it printed before it was stopped.
     expect(says({ loggedIn: false }, 124)).toEqual({ state: "unknown" });
-    for (const out of ["", "Not logged in", "null", "[]", "{}", '"x"', { loggedIn: "false" }, { loggedIn: null, loginExpiresAt: iso(5) }]) expect(says(out, 1)).toEqual({ state: "unknown" });
-    for (const date of ["soon", "", "1", "2026", "2026-13-45T00:00:00Z", 1, 1765962359000, {}, true]) expect(says({ loggedIn: true, loginExpiresAt: date })).toEqual({ state: "unknown" });
+    for (const out of ["", "Not logged in", "null", "[]", "{}", '"x"', { loggedIn: "false" }, { loggedIn: null, loginExpiresAt: iso(5) }, { loginExpiresAt: iso(-1) }, { loggedIn: "true", loginExpiresAt: iso(-1) }]) expect(says(out, 1)).toEqual({ state: "unknown" });
+    for (const date of ["soon", "", "1", "2026", "2026-13-45T00:00:00Z", "2026-02-30T10:00:00Z", "2026-02-30T10:00:00+02:00", 1, 1765962359000, {}, true]) expect(says({ loggedIn: true, loginExpiresAt: date })).toEqual({ state: "unknown" });
   });
 });
 
@@ -57,6 +57,11 @@ describe("trackClaudeLogin", () => {
   test("ok replaces the record, or clears it when there's no date", () => {
     expect(track({ endsAt: iso(-3), heldSince: iso(-2) }, { state: "ok", endsAt: iso(700) })).toEqual({ held: false, s: { endsAt: iso(700) } });
     expect(track({ endsAt: iso(-3), heldSince: iso(-2) }, { state: "ok" })).toEqual({ held: false, s: undefined });
+  });
+
+  test("an ok reading whose date has passed since counts as ended", () => {
+    expect(track(undefined, { state: "ok", endsAt: iso(-1) })).toEqual({ held: true, s: { endsAt: iso(-1), heldSince: iso(0) } });
+    expect(track(undefined, { state: "ok", endsAt: iso(-1) }, false)).toEqual({ held: false, s: { endsAt: iso(-1), notHeld: "off" } });
   });
 
   test("with the hold off, it only records", () => {
