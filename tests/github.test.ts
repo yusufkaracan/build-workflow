@@ -123,6 +123,17 @@ describe("labelScopesQuery", () => {
     expect(query).toContain("labels(first: 100)");
   });
 
+  test("pages shrink with many scopes, so one query stays within GitHub's 500,000 nodes", () => {
+    const pages = (n: number) => [...labelScopesQuery(Array.from({ length: n }, (_, i) => `team/r${i}`), FIVE).matchAll(/type: ISSUE, first: (\d+)/g)].map((m) => Number(m[1]));
+    expect(new Set(pages(49))).toEqual(new Set([100]));
+    for (const n of [50, 200, 1000]) {
+      expect(pages(n)).toHaveLength(n);
+      expect(pages(n).every((p) => p >= 1)).toBe(true);
+      // Each issue counts as itself plus up to 100 labels.
+      expect(pages(n).reduce((sum, p) => sum + p * 101, 0)).toBeLessThanOrEqual(500_000);
+    }
+  });
+
   test("refuses the same labels labelSearchCommand does", () => {
     expect(() => labelScopesQuery(["o"], [])).toThrow("no labels");
     expect(() => labelScopesQuery(["o"], [...FIVE, "agent:vision"])).toThrow("at most 5 labels");

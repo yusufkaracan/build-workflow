@@ -99,20 +99,26 @@ export function searchScopeByLabels(scope: string, labels: string[], withBody = 
   return new Map(labels.map((l) => [l, search([l])]));
 }
 
+/** GitHub refuses a GraphQL query that could return more nodes than this. */
+const GRAPHQL_MAX_NODES = 500_000;
+
 /**
  * The GraphQL query for open issues carrying any of `labels` in every scope (see searchScopes): for scope `i`, the search
  * (`s<i>`) and the account or repo itself (`o<i>`). A search in an account or repo that is gone, renamed or not readable
  * comes back empty without an error, where `gh search` fails, so `o<i>` is what tells that from an empty queue.
  * `followRenames: false` because a search doesn't follow a rename either. An issue holds at most 100 labels.
+ * A page is GitHub's most, 100 issues, up to 49 scopes; with more it shrinks, so the query stays within GitHub's node limit.
  */
 export function labelScopesQuery(scopes: string[], labels: string[]): string {
   const q = (v: string) => JSON.stringify(v);
   const term = labelTerm(labels);
+  // Each issue counts as itself plus its 100 labels.
+  const page = Math.max(1, Math.min(100, Math.floor(GRAPHQL_MAX_NODES / (scopes.length * 101))));
   const blocks = scopes.flatMap((scope, i) => {
     const [owner, name] = scope.split("/");
     return [
       `o${i}: ${name === undefined ? `repositoryOwner(login: ${q(owner!)})` : `repository(owner: ${q(owner!)}, name: ${q(name)}, followRenames: false)`} { id }`,
-      `s${i}: search(type: ISSUE, first: 100, query: ${q(`${term} state:open type:issue ${name === undefined ? "user" : "repo"}:${scope}`)}) { issueCount nodes { ...Hit } }`,
+      `s${i}: search(type: ISSUE, first: ${page}, query: ${q(`${term} state:open type:issue ${name === undefined ? "user" : "repo"}:${scope}`)}) { issueCount nodes { ...Hit } }`,
     ];
   });
   return `query {
