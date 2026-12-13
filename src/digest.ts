@@ -163,10 +163,22 @@ function umbrellaLine(a: Attention): string {
   return a.url ? `- **${a.repo}**: [${a.title}](${a.url}) — merge to land them` : `- **${a.repo}**: ${a.title} (umbrella PR not open yet)`;
 }
 
+/** How the digest's own closing line starts. `t3/digest-prompt.md` names it, so the thread posting the digest adds no line of its own. */
+export const CLOSING_MARK = "**Today:**";
+
+/**
+ * The last line of a digest that couldn't read GitHub: what to do first, and that nothing here is an all-clear. Without
+ * it, the thread that posts the digest would add its own closing line, possibly a false "Nothing needs you today.".
+ */
+function unreadClosingLine(listed: boolean): string {
+  return `${CLOSING_MARK} get GitHub readable again first: check \`gh auth status\` (an outage or a rate limit passes on its own), then run \`agentctl digest\` again.` +
+    `${listed ? ' Then see what is listed under "Needs you" above.' : ""} This digest can't tell whether anything else needs you.`;
+}
+
 /**
  * Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what
  * happened. When GitHub can't be read it still reports everything known locally (faults, holds, jobs, capacity), and
- * says which lists are missing and why.
+ * says which lists are missing and why, ending with a closing line of its own (unreadClosingLine).
  */
 export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestIO): Promise<string> {
   const now = io.now();
@@ -253,5 +265,6 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   const pruned = t3PruneLine(cfg, state, now, hours);
   if (pruned) out.push(pruned);
   if (status.decision) out.push(`- Last pump decision (${String(status.at).slice(11, 16)} UTC): ${status.decision}`);
+  if (unread) out.push("", unreadClosingLine(count > 0));
   return out.join("\n");
 }

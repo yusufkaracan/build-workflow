@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { readConfig, type Config } from "../src/config";
 import type { Decision, Recorded } from "../src/decisions";
-import { digest, type DigestIO } from "../src/digest";
+import { CLOSING_MARK, digest, type DigestIO } from "../src/digest";
 import type { IssueRef, TaskPrInfo } from "../src/github";
 import type { CiBlocked } from "../src/prwait";
 import { describeProjection, projectWeek, type QuotaView } from "../src/quota";
@@ -342,6 +344,8 @@ describe("digest: a review issue whose agent PR was closed or merged (#115)", ()
 
 describe("digest: GitHub can't be read (#127)", () => {
   const LOGIN = "gh search issues --owner o failed (4): To get started with GitHub CLI, please run:  gh auth login";
+  const CLOSING = "**Today:** get GitHub readable again first: check `gh auth status` (an outage or a rate limit passes on its own), then run `agentctl digest` again. This digest can't tell whether anything else needs you.";
+  const CLOSING_LISTED = CLOSING.replace("again. This", 'again. Then see what is listed under "Needs you" above. This');
   /** Local facts for every section that doesn't need GitHub, plus GitHub lists that must not show up half-read. */
   const local: Scenario = {
     issues: { "o agent:needs-human": [issue("o/a", 7, "agent:needs-human")], "o agent:stacked": [issue("o/c", 20, "agent:stacked")], "p agent:review": [issue("p/r", 40, "agent:review")] },
@@ -379,9 +383,10 @@ describe("digest: GitHub can't be read (#127)", () => {
       ]);
       expect(section(lines, "👀 Ready for your review")).toEqual(["## 👀 Ready for your review", "- Stacked improvements and agent PRs couldn't be read from GitHub.", ""]);
       expect(md).not.toContain("nothing");
-      // Everything from here on is what a digest that read GitHub shows.
+      // Everything from here on is what a digest that read GitHub shows, then the closing line.
       const healthy = (await run(local)).lines;
-      for (const h of ["Last 24h", "Running now", "Capacity"]) expect(section(lines, h)).toEqual(section(healthy, h));
+      for (const h of ["Last 24h", "Running now"]) expect(section(lines, h)).toEqual(section(healthy, h));
+      expect(section(lines, "Capacity")).toEqual([...section(healthy, "Capacity"), "", CLOSING_LISTED]);
       expect("saved" in calls).toBe(false);
       expect(calls.umbrella).toEqual([]);
     });
@@ -390,6 +395,32 @@ describe("digest: GitHub can't be read (#127)", () => {
   test("with no fault or local hold, Needs you doesn't count zero", async () => {
     const { lines } = await run({ searchError: new Error(LOGIN) });
     expect(section(lines, "⚠️ Needs you")).toEqual(["## ⚠️ Needs you (unknown)", "- Blocked issues and stuck stacks couldn't be read from GitHub.", ""]);
+  });
+
+  test("the last line is the closing line, pointing to Needs you only when a fault or a hold is listed there (#131)", async () => {
+    const searchError = new Error(LOGIN);
+    const closing = async (s: Scenario) => (await run({ ...s, searchError })).lines.slice(-2);
+    expect(await closing({})).toEqual(["", CLOSING]);
+    expect(await closing({ status: { at: iso(NOW - HOUR) } })).toEqual(["", CLOSING_LISTED]); // a fault: the pump isn't ticking
+    expect(await closing({ ciBlocked: local.ciBlocked })).toEqual(["", CLOSING_LISTED]); // a local hold
+    for (const line of [CLOSING, CLOSING_LISTED]) expect(line).not.toContain("Nothing needs you");
+  });
+
+  test("a digest that read GitHub has no closing line of its own, even when one umbrella lookup failed (#131)", async () => {
+    const umbrellas = { "o/c": new Error("gh pr list failed (1): HTTP 502") };
+    for (const s of [{}, local, { ...local, umbrellas }]) {
+      const { lines, md } = await run(s);
+      expect(md).not.toContain(CLOSING_MARK);
+      expect(lines.at(-1)).toStartWith("- ");
+    }
+  });
+
+  test("the digest prompt names the closing line's marker, and covers a partly read digest and a failed command (#131)", () => {
+    const prompt = readFileSync(join(import.meta.dir, "..", "t3", "digest-prompt.md"), "utf8");
+    expect(CLOSING.startsWith(`${CLOSING_MARK} `)).toBe(true);
+    expect(prompt).toContain(`ends with a line starting with \`${CLOSING_MARK}\``);
+    expect(prompt).toContain("Never write 'Nothing needs you today.' when the digest says something couldn't be read");
+    expect(prompt).toContain("If `agentctl digest` fails");
   });
 
   test("the notice comes after the pause banner, and keeps excluded repos' holds out", async () => {
