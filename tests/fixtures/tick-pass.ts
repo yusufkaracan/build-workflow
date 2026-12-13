@@ -5,6 +5,7 @@
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { readClaudeLogin } from "../../src/claudelogin";
 import { PATHS, readConfig, type Config } from "../../src/config";
 import { syncAnswers as realSyncAnswers, type SyncAnswersIO } from "../../src/decisions";
 import type { IssueRef } from "../../src/github";
@@ -88,6 +89,7 @@ async function run(s: Scenario) {
     selfUpdateTick: async (): Promise<SelfUpdateOutcome> => ({ action: "off" }),
     realSelfUpdateIO: () => ({}) as SelfUpdateIO,
     liveCheckoutTick: async () => "recent",
+    claudeLogin: () => ({ state: "ok" }),
     syncAnswers: () => [],
     sweepWorktrees: () => ({ removed: [], failed: [] }),
     readWebhook: () => URL,
@@ -639,6 +641,48 @@ for (const [k, s] of Object.entries(early)) {
   earlyOut[k] = { passes, last: await reapPass({ keep: true, at: BACK }) };
 }
 out.earlyEnds = earlyOut as unknown;
+
+// This machine's Claude sign-in (#125): the real probe on a fake `claude auth status`, with the real launchAll on a fake
+// webhook. An improvement waits in o/a; without it (planTurn) the queue is empty, so the pass would start a plan.
+const authOutput = (over: Record<string, unknown>) => JSON.stringify({ loggedIn: true, authMethod: "claude.ai", email: "MARKER-email@example.test", orgName: "MARKER-org", accessToken: "MARKER-token", ...over });
+const authStatus = (over: Record<string, unknown>, code = 0): Partial<TickIO> => ({ claudeLogin: (now) => readClaudeLogin(now, () => ({ code, stdout: authOutput(over), stderr: "MARKER-stderr" })) });
+const endsIn = (hours: number) => at(NOW + hours * HOUR);
+const launchLabels: string[] = [];
+const launchOK: LaunchIO = { fetch: async () => new Response("{}", { status: 200 }), editLabels: (r, n, add) => void launchLabels.push(`${r}#${n} +${add.join(",")}`), ensureLabels: () => null };
+const loginPass = async (login: Partial<TickIO>, s: Scenario = {}) => {
+  launchLabels.length = 0;
+  const o = await run({
+    at: NOW,
+    issues: { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z")] },
+    ...(s.keep ? {} : { state: { repos: {}, plansByDay: { [recentDay]: 2 } } }),
+    ...s,
+    io: { fetchQuota: async () => quota({ week: goodWeek }), launchAll: (c, st, l, q, w, rs) => launchAll(c, st, l, q, w, rs, launchOK), ...login, ...s.io },
+  });
+  return { ...o, launchLabels: [...launchLabels] };
+};
+const garbled: Partial<TickIO> = { claudeLogin: (now) => readClaudeLogin(now, () => ({ code: 0, stdout: "MARKER-email: not JSON", stderr: "" })) };
+const login: Record<string, unknown> = {
+  past: await loginPass(authStatus({ loginExpiresAt: endsIn(-1) })),
+  // The next passes on the same state: still ended, then unreadable.
+  pastAgain: await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { keep: true, at: NOW + 10 * MIN }),
+  pastThenUnknown: await loginPass(garbled, { keep: true, at: NOW + 20 * MIN }),
+};
+await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }));
+login.renewed = await loginPass(authStatus({ loginExpiresAt: endsIn(24 * 30) }), { keep: true, at: NOW + 10 * MIN });
+login.signedOut = await loginPass(authStatus({ loggedIn: false, loginExpiresAt: null }, 1));
+login.soon = await loginPass(authStatus({ loginExpiresAt: endsIn(71) }));
+login.later = await loginPass(authStatus({ loginExpiresAt: endsIn(73) }));
+const planTurn: Scenario = { issues: {} };
+login.planPast = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), planTurn);
+login.planLater = await loginPass(authStatus({ loginExpiresAt: endsIn(73) }), planTurn);
+login.noDate = await loginPass(authStatus({ loginExpiresAt: null }));
+login.unknown = await loginPass(garbled);
+login.switchedOff = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { cfg: { claudeLoginHold: false } });
+login.paused = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { paused: true });
+login.dryRun = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { dryRun: true });
+login.selfUpdateHold = await loginPass(authStatus({ loginExpiresAt: endsIn(-1) }), { io: { selfUpdateTick: async () => ({ action: "hold", decision: "holding launches to update to bbbbbbb" }) } });
+out.login = login as unknown;
+out.loginNow = NOW as unknown;
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };

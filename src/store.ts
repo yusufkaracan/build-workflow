@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
+import type { ClaudeLoginState } from "./claudelogin";
 import type { QuotaState } from "./quota";
 import type { LiveCheckoutState } from "./livecheckout";
 import type { SelfUpdateState } from "./selfupdate";
@@ -90,6 +91,8 @@ export type State = {
   webhookError?: WebhookError;
   /** When the quota feed started reading `unknown` (src/faults.ts trackQuotaUnknown); cleared by the next good reading. */
   quotaUnknownSince?: string;
+  /** When this machine's Claude sign-in ends, as the pump's last pass read it (src/claudelogin.ts trackClaudeLogin). */
+  claudeLogin?: ClaudeLoginState;
   /** Job worktrees the pump's sweep couldn't delete (src/workspace.ts sweepWorktrees); an entry goes once its path is gone. */
   stuckWorktrees?: StuckWorktree[];
   /** The live checkout's self-update (src/selfupdate.ts): a hold on launches, the last failure or skip. Only with `selfUpdate` on. */

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { readClaudeLogin, trackClaudeLogin, type ClaudeLogin } from "./claudelogin";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
@@ -114,14 +115,15 @@ function recordTickFailure(e: unknown) {
 }
 
 /**
- * What one pass talks to outside the pump: config, GitHub, git, the quota dashboard, /proc, the self-update and the
- * webhook. State, job records and the files under PATHS stay real. Tests swap these out.
+ * What one pass talks to outside the pump: config, GitHub, git, the quota dashboard, /proc, the self-update, the
+ * `claude` CLI and the webhook. State, job records and the files under PATHS stay real. Tests swap these out.
  */
 export type TickIO = {
   loadConfig: typeof loadConfig;
   selfUpdateTick: typeof selfUpdateTick;
   realSelfUpdateIO: typeof realSelfUpdateIO;
   liveCheckoutTick: typeof liveCheckoutTick;
+  claudeLogin: (now: number) => ClaudeLogin;
   syncAnswers: typeof syncAnswers;
   sweepWorktrees: () => ReturnType<typeof sweepWorktrees>;
   readWebhook: typeof readWebhook;
@@ -147,6 +149,7 @@ export const realTickIO: TickIO = {
   selfUpdateTick,
   realSelfUpdateIO,
   liveCheckoutTick,
+  claudeLogin: (now) => readClaudeLogin(now),
   syncAnswers,
   sweepWorktrees: () => sweepWorktrees(),
   readWebhook,
@@ -319,6 +322,11 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       log(`live checkout check failed: ${(e as Error)?.message ?? e}`);
     }
   } else hold = recordedHold(cfg, state.selfUpdate);
+
+  // This machine's Claude sign-in, also while paused, so its fault stays current. Once it has ended no worker can run,
+  // so like the self-update's hold the pass does everything but launch; the first pass after a new sign-in launches again.
+  const loginEnded = trackClaudeLogin(state, io.claudeLogin(now), cfg.claudeLoginHold !== false, now);
+  if (loginEnded) hold ??= "holding launches: this machine's Claude sign-in has ended (run `claude auth login`)";
 
   if (!dryRun) {
     // Answers the owner wrote on decision issues on GitHub. Recorded even while paused (it only records),

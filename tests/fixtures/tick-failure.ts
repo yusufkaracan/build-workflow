@@ -31,6 +31,7 @@ const io: TickIO = {
   selfUpdateTick: async () => ({ action: "off" }),
   realSelfUpdateIO: () => ({}) as SelfUpdateIO,
   liveCheckoutTick: async () => "recent",
+  claudeLogin: () => ({ state: "ok" }),
   syncAnswers: () => [],
   sweepWorktrees: () => ({ removed: [], failed: [] }),
   readWebhook: () => "https://hooks.example.test/secret-token",
