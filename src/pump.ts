@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
-import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
+import { PUMP_INTERVAL_MINUTES, tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { housekeep } from "./prune";
@@ -186,14 +186,60 @@ export function outsideProbe(cfg: Config, state: Pick<State, "webhookError">, io
 /** The labels a pass picks launches from. */
 const LAUNCH_LABELS = ["agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
 
+/** A gap between two passes longer than this means the pump was down. A tick runs at most 15 min (agent-pump.service), so normal gaps stay below it. */
+export const PUMP_DOWN_MINUTES = 2 * PUMP_INTERVAL_MINUTES;
+
+type PassTimes = Pick<State, "lastPassAt" | "pumpResumedAt">;
+
+/** How long the pump had been down at `now`, in ms: the machine was off or asleep, or the timer was stopped. 0 when it wasn't. */
+function pumpDownMs(state: PassTimes, now: number): number {
+  // No pass on record or a malformed time gives NaN, and a time in the future (the clock moved back) a negative gap.
+  const gap = now - Date.parse(state.lastPassAt ?? "");
+  return gap > PUMP_DOWN_MINUTES * 60_000 ? gap : 0;
+}
+
+/**
+ * When the pump last came back from being down, in ms since the epoch; 0 when that isn't known. While it's still down
+ * at `now`, that is `now`: a pass starting now would record it. Workers can't beat while the machine is off, so a job's
+ * silence counts only from here (stallReason).
+ */
+export function pumpResumed(state: PassTimes, now: number): number {
+  if (pumpDownMs(state, now)) return now;
+  const at = Date.parse(state.pumpResumedAt ?? "");
+  return at <= now ? at : 0;
+}
+
+/** Note in `state` that a pass starts at `now`, and whether the pump was down before it. */
+function trackPass(state: State, now: number) {
+  const down = pumpDownMs(state, now);
+  if (down) {
+    const active = listJobs().filter((j) => ACTIVE.includes(j.status)).length;
+    if (active) log(`pump was down ${Math.round(down / 60_000)} min (last pass ${state.lastPassAt}); ${active} active job(s) get a fresh heartbeat window`);
+    state.pumpResumedAt = new Date(now).toISOString();
+  }
+  state.lastPassAt = new Date(now).toISOString();
+}
+
 export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promise<boolean> {
-  const cfg = io.loadConfig();
+  const now = Date.now();
   const state = loadState();
   // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile. `base` moves
   // forward with each save, and `saved` is set once the pass's final save is done.
   const pass: PassSave = { base: structuredClone(state), saved: false };
+  if (!dryRun) {
+    trackPass(state, now);
+    // Saved before anything else, so a pass that can't load its config, is killed or is cut off by a shutdown still
+    // counts as one. If this save fails, the pass's own save writes it.
+    try {
+      commitState(pass.base, state);
+      pass.base = structuredClone(state);
+    } catch (e) {
+      log(`recording the pass failed: ${(e as Error).message}`);
+    }
+  }
+  const cfg = io.loadConfig();
   try {
-    return await runPass(dryRun, io, cfg, state, pass);
+    return await runPass(dryRun, io, cfg, state, pass, now);
   } catch (e) {
     // A pass that throws still saves what it did so far (a reaped plan's cooldown, plan turns already taken, local
     // sync results), as an early end would. The error then goes on to tick() unchanged, even if this save fails too.
@@ -211,8 +257,7 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
 /** Where a pass's state save stands: what it was last saved on top of, and whether its final save is done. */
 type PassSave = { base: State; saved: boolean };
 
-async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, pass: PassSave): Promise<boolean> {
-  const now = Date.now();
+async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, pass: PassSave, now: number): Promise<boolean> {
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
   // Every label the pass reads, in every search scope (each owner, then each contributor repo no owner covers), comes
   // from one GitHub request: back-to-back searches tripped GitHub's secondary rate limit. Each pass searches afresh,
@@ -726,11 +771,14 @@ export type ReapIO = {
 };
 const realReapIO: ReapIO = { editLabels, comment, removeWorkspace };
 
-/** Why an active job counts as stalled at `now`, or null while it's inside its limits (or not active). */
-export function stallReason(job: Job, cfg: Config, now: number): string | null {
+/**
+ * Why an active job counts as stalled at `now`, or null while it's inside its limits (or not active). Its silence counts
+ * from `resumed` at the earliest (pumpResumed). Also the overview's definition of a stale job.
+ */
+export function stallReason(job: Job, cfg: Config, now: number, resumed: number): string | null {
   // A plan job waiting on its council can't beat; council-check gave it a lease.
-  const hb = Math.max(Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt), job.councilUntil ? Date.parse(job.councilUntil) : 0);
-  if (job.status === "launched" && now - Date.parse(job.createdAt) > cfg.launchTimeoutMinutes * 60_000)
+  const hb = Math.max(Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt), job.councilUntil ? Date.parse(job.councilUntil) : 0, resumed);
+  if (job.status === "launched" && now - Math.max(Date.parse(job.createdAt), resumed) > cfg.launchTimeoutMinutes * 60_000)
     return `its thread never started within ${cfg.launchTimeoutMinutes} min`;
   if (job.status === "running" && now - hb > cfg.staleMinutes * 60_000)
     return `no heartbeat for ${cfg.staleMinutes} min${job.councilUntil ? "; its council members may still be running" : ""}`;
@@ -739,12 +787,13 @@ export function stallReason(job: Job, cfg: Config, now: number): string | null {
 
 /** Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. */
 export function reap(cfg: Config, state: State, now: number, io: ReapIO = realReapIO) {
-  for (const listed of (io.listJobs ?? listJobs)().filter((j) => ACTIVE.includes(j.status) && stallReason(j, cfg, now))) {
+  const resumed = pumpResumed(state, now);
+  for (const listed of (io.listJobs ?? listJobs)().filter((j) => ACTIVE.includes(j.status) && stallReason(j, cfg, now, resumed))) {
     // Stall it only if the fresh record still qualifies: a beat or a finish that landed since listJobs() wins.
     // Set inside the callback, which TS doesn't follow: the cast keeps it from narrowing to null.
     let reason = null as string | null;
     const job = updateJob(listed.id, (j) => {
-      reason = stallReason(j, cfg, now);
+      reason = stallReason(j, cfg, now, resumed);
       if (!reason) return false;
       Object.assign(j, { status: "stalled", finishedAt: new Date(now).toISOString(), summary: reason });
     });

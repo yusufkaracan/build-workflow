@@ -10,12 +10,12 @@ import { syncAnswers as realSyncAnswers, type SyncAnswersIO } from "../../src/de
 import type { IssueRef } from "../../src/github";
 import { liveCheckoutTick } from "../../src/livecheckout";
 import type { LocalSync } from "../../src/localsync";
-import { launchAll, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
+import { launchAll, reap, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
 import type { QuotaView } from "../../src/quota";
 import { reconcileRoadmaps } from "../../src/roadmap";
 import type { Launch } from "../../src/select";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
-import { dayKey, ensureDirs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
+import { dayKey, ensureDirs, listJobs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
 
 // Each scenario deletes state, status, the pause marker and job records, so only ever in a folder made for this run.
 // Resolved first, as PATHS resolves it, so `..` can't lead out of the temp folder.
@@ -57,12 +57,16 @@ type Scenario = {
   rawJobFiles?: Record<string, string>;
   issues?: Record<string, IssueRef[]>;
   dryRun?: boolean;
+  /** The pass's time (Date.now() during it), instead of the real one. */
+  at?: number;
+  /** Go on from the state folder the previous scenario left, instead of a fresh one. */
+  keep?: boolean;
 };
 
 /** A fresh state folder, then one pass with every outside call faked and recorded. */
 async function run(s: Scenario) {
-  for (const f of [PATHS.state, PATHS.status, PATHS.paused]) rmSync(f, { force: true });
-  for (const f of readdirSync(PATHS.jobs)) rmSync(join(PATHS.jobs, f), { force: true });
+  for (const f of s.keep ? [PATHS.paused] : [PATHS.state, PATHS.status, PATHS.paused]) rmSync(f, { force: true });
+  if (!s.keep) for (const f of readdirSync(PATHS.jobs)) rmSync(join(PATHS.jobs, f), { force: true });
   if (s.state) writeFileSync(PATHS.state, JSON.stringify(s.state));
   if (s.paused) writeFileSync(PATHS.paused, "now");
   for (const j of s.jobs ?? []) saveJob(j);
@@ -128,12 +132,15 @@ async function run(s: Scenario) {
   console.log = (...a: unknown[]) => void printed.push(a.map(String).join(" "));
   let ret: boolean | null = null;
   let threw: string | null = null;
+  const realNow = Date.now;
+  if (s.at !== undefined) Date.now = () => s.at!;
   try {
     ret = await tickOnce(!!s.dryRun, io);
   } catch (e) {
     threw = (e as Error).message;
   } finally {
     console.log = log;
+    Date.now = realNow;
   }
   const read = (p: string) => (existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null);
   return {
@@ -152,6 +159,7 @@ async function run(s: Scenario) {
     answersFrom,
     labelEdits,
     comments,
+    jobs: Object.fromEntries(listJobs().map((j) => [j.id, j.status])),
   };
 }
 
@@ -564,6 +572,73 @@ out.healSnapshots = await run({
 });
 // A dry run changes nothing.
 out.healDryRun = await run({ dryRun: true, cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });
+
+// The machine was off overnight (#122): build-workflow#102's times. The real reaper, with GitHub and the worktree removal
+// faked, runs every 10 min from the first tick after the boot. The workers never beat again here.
+const MIN = 60_000;
+const OFF = Date.parse("2026-12-06T13:30:00Z"); // the last beat
+const BACK = Date.parse("2026-12-07T09:46:10Z"); // the first tick after the boot
+const at = (ms: number) => new Date(ms).toISOString();
+const reapedBy: string[] = [];
+const realReap: Partial<TickIO> = {
+  reap: (c, st, now) => reap(c, st, now, {
+    editLabels: (r, n, add, remove = []) => void reapedBy.push(`labels ${r}#${n} +${add.join(",")} -${remove.join(",")}`),
+    comment: (r, n, body) => void reapedBy.push(`comment ${r}#${n} ${body}`),
+    removeWorkspace: (j) => void reapedBy.push(`remove ${j.id}`),
+  }),
+};
+const beatAt = (id: string, repoSlug: string, ms: number, over: Partial<Job> = {}): Job =>
+  ({ ...runningJob(id, repoSlug), createdAt: at(ms - HOUR), startedAt: at(ms - HOUR), heartbeatAt: at(ms), ...over });
+const offJobs = (): Job[] => [
+  beatAt("20261206-1230-implement-a-102-beat", "o/a", OFF, { issue: 102 }),
+  beatAt("20261206-1230-plan-b-plan", "o/b", OFF, { mode: "plan", issue: undefined }),
+  beatAt("20261206-1329-implement-c-5-lnch", "o/c", OFF, { issue: 5, status: "launched", createdAt: at(OFF - MIN), startedAt: undefined, heartbeatAt: undefined }),
+];
+const passed = (ms: number, over: Partial<State> = {}): State => ({ repos: {}, plansByDay: {}, lastPassAt: at(ms), ...over });
+const offCfg = { maxWorkers: 3, staleMinutes: 60, launchTimeoutMinutes: 15, maxAttempts: 2, planCooldownHours: 6 };
+/** One pass, with what its reaper did. */
+const reapPass = async (s: Scenario) => {
+  reapedBy.length = 0;
+  const o = await run({ ...s, cfg: { ...offCfg, ...s.cfg }, io: { ...realReap, ...s.io } });
+  return { ...o, reaped: [...reapedBy] };
+};
+const off: unknown[] = [await reapPass({ at: BACK, state: passed(OFF + 10_000), jobs: offJobs() })];
+for (const min of [10, 20, 30, 40, 50, 60, 70]) off.push(await reapPass({ keep: true, at: BACK + min * MIN }));
+out.machineOff = off as unknown;
+// No active jobs: the gap is recorded without a log line.
+out.machineOffIdle = await reapPass({ at: BACK, state: passed(OFF) });
+out.machineOffDryRun = await reapPass({ dryRun: true, at: BACK, state: passed(OFF), jobs: offJobs() });
+// One job, silent for 61 min, and what the state says about earlier passes.
+const silent = () => [beatAt("20261206-1230-implement-a-102-beat", "o/a", BACK - 61 * MIN, { issue: 102 })];
+const gaps: Record<string, State> = {
+  "10 min": passed(BACK - 10 * MIN),
+  "15 min": passed(BACK - 15 * MIN),
+  "20 min": passed(BACK - 20 * MIN),
+  "21 min": passed(BACK - 21 * MIN),
+  "no previous pass": { repos: {}, plansByDay: {} },
+  "malformed times": { repos: {}, plansByDay: {}, lastPassAt: "yesterday-ish", pumpResumedAt: "soon" },
+  "times in the future": passed(BACK + HOUR, { pumpResumedAt: at(BACK + HOUR) }),
+  "an older resume": passed(BACK - 10 * MIN, { pumpResumedAt: at(BACK - 70 * MIN) }),
+};
+const gapOut: Record<string, unknown> = {};
+for (const [k, state] of Object.entries(gaps)) gapOut[k] = await reapPass({ at: BACK, state, jobs: silent() });
+out.gaps = gapOut as unknown;
+// 40 min of passes that end early or throw, then one that reaps: the timer ran all along, so that's no downtime.
+const early: Record<string, Scenario> = {
+  paused: { paused: true },
+  "not configured": { io: { readWebhook: () => null } },
+  "held by self-update": { io: { selfUpdateTick: async () => ({ action: "hold", decision: "holding launches" }) } },
+  "updated by self-update": { io: { selfUpdateTick: async () => ({ action: "updated", from: "a".repeat(40), to: "b".repeat(40), decision: "updated" }) } },
+  throwing: { paused: true, io: searchDown },
+  "throwing on its config": { io: { loadConfig: boom("loadConfig") } },
+};
+const earlyOut: Record<string, unknown> = {};
+for (const [k, s] of Object.entries(early)) {
+  const passes = [await reapPass({ ...s, at: BACK - 40 * MIN, state: passed(BACK - 50 * MIN), jobs: silent() })];
+  for (const min of [30, 20, 10]) passes.push(await reapPass({ ...s, keep: true, at: BACK - min * MIN }));
+  earlyOut[k] = { passes, last: await reapPass({ keep: true, at: BACK }) };
+}
+out.earlyEnds = earlyOut as unknown;
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };
