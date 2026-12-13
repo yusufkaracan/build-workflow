@@ -131,7 +131,7 @@ export type TickIO = {
   allRepos: typeof allRepos;
   fetchQuota: (cfg: Config, nowMs: number) => Promise<QuotaView>;
   memAvailableMb: typeof memAvailableMb;
-  searchOpenIssuesByLabels: (scope: string, labels: string[]) => Map<string, IssueRef[]>;
+  searchOpenIssuesByLabels: (scopes: string[], labels: string[]) => Map<string, IssueRef[]>;
   issueView: typeof issueView;
   syncLocalCheckout: typeof syncLocalCheckout;
   pendingCounts: typeof pendingCounts;
@@ -156,7 +156,7 @@ export const realTickIO: TickIO = {
   allRepos,
   fetchQuota: (cfg, nowMs) => fetchQuota(cfg, nowMs),
   memAvailableMb,
-  searchOpenIssuesByLabels: (scope, labels) => searchOpenIssuesByLabels(scope, labels),
+  searchOpenIssuesByLabels: (scopes, labels) => searchOpenIssuesByLabels(scopes, labels),
   issueView,
   syncLocalCheckout,
   pendingCounts,
@@ -214,14 +214,10 @@ type PassSave = { base: State; saved: boolean };
 async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, pass: PassSave): Promise<boolean> {
   const now = Date.now();
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
-  // Every label the pass reads comes from one GitHub search per search scope (each owner, then each contributor repo
-  // no owner covers): back-to-back searches tripped GitHub's secondary rate limit. Each pass searches afresh, since a
-  // finished worker changes labels between passes.
-  const searchLabels = (labels: string[]): Map<string, IssueRef[]> => {
-    const all = new Map(labels.map((l) => [l, [] as IssueRef[]]));
-    for (const scope of searchScopes(cfg)) for (const [l, found] of io.searchOpenIssuesByLabels(scope, labels)) all.get(l)?.push(...found);
-    return all;
-  };
+  // Every label the pass reads, in every search scope (each owner, then each contributor repo no owner covers), comes
+  // from one GitHub request: back-to-back searches tripped GitHub's secondary rate limit. Each pass searches afresh,
+  // since a finished worker changes labels between passes.
+  const searchLabels = (labels: string[]): Map<string, IssueRef[]> => io.searchOpenIssuesByLabels(searchScopes(cfg), labels);
   let labeled: Map<string, IssueRef[]> | undefined;
   // Set when the pass itself changed labels after that search (an answer closed a decision issue and unblocked
   // others, an umbrella check closed an issue), so selection searches the launch labels again. Rare, so most passes

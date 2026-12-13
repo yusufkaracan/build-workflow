@@ -56,7 +56,7 @@ const fine: TickPass = async () => false;
 /** The real tickOnce, with the config or some outside calls changed from those above. */
 const passWith = (over: Partial<TickIO>, cfgOver: Partial<Config> = {}): TickPass => (dryRun) =>
   tickOnce(dryRun, { ...io, loadConfig: () => ({ ...cfg, ...cfgOver }), ...over });
-const searchOk: Partial<TickIO> = { searchOpenIssuesByLabels: (_scope, labels) => new Map(labels.map((l) => [l, []])) };
+const searchOk: Partial<TickIO> = { searchOpenIssuesByLabels: (_scopes, labels) => new Map(labels.map((l) => [l, []])) };
 const busyJob: Job = {
   id: "20261203-0000-implement-a-99-busy", mode: "implement", repo: "o/a", issue: 99, defaultBranch: "main", status: "running", attempt: 1,
   quotaState: "normal", teamAllowed: false, codexReview: true, createdAt: new Date().toISOString(), startedAt: new Date().toISOString(),
