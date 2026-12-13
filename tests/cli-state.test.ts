@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
@@ -72,5 +72,20 @@ describe("CLI commands that change state.json", () => {
   test("agentctl.ts saves state only through the locked helpers", () => {
     const lines = readFileSync(join(REPO_ROOT, "agentctl.ts"), "utf8").split("\n").filter((l) => l.includes("saveState("));
     expect(lines).toEqual([]);
+  });
+});
+
+describe("agentctl tick", () => {
+  test("a tick whose config can't be loaded exits non-zero, launches nothing, and still records its pass and the failure (#122)", () => {
+    const home = scratch("cli-tick");
+    // No repos folder is set, so loadConfig throws. The T3 worktree prune is off: it must not look at this machine's T3.
+    writeFileSync(join(home, "config.json"), JSON.stringify({ owners: ["o"], t3WorktreePrune: false, t3Home: scratch("cli-tick-t3") }));
+    const before = Date.now();
+    const p = Bun.spawnSync([process.execPath, join(REPO_ROOT, "agentctl.ts"), "tick"], { env: { ...process.env, AGENT_HOME: home }, stdout: "pipe", stderr: "pipe" });
+    expect(p.exitCode).not.toBe(0);
+    const s = JSON.parse(readFileSync(join(home, "state.json"), "utf8"));
+    expect(Date.parse(s.lastPassAt)).toBeGreaterThanOrEqual(before);
+    expect(s.tickFailure).toMatchObject({ count: 1, error: expect.stringContaining("no repos folder is set") });
+    expect(readdirSync(join(home, "jobs"))).toEqual([]);
   });
 });
