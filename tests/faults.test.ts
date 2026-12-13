@@ -201,6 +201,15 @@ describe("launch-failing", () => {
     expect(count([plan(90, { ...setup, status: "failed" }), plan(60, { ...setup, status: "failed" }), bad(30, setup)])).toBe(1);
   });
 
+  test("a launch whose label edit is under way, or was cut off, neither clears it nor counts", () => {
+    const pending = (m: number, status: Job["status"]) => ok(m, status, { labelsPending: true });
+    for (const status of ["launched", "stalled"] as const) {
+      expect(count([bad(90), bad(60), bad(30), pending(10, status)])).toBe(1);
+      expect(count([bad(90), bad(60), pending(10, status)])).toBe(0);
+    }
+    expect(faults([bad(90), bad(60), pending(45, "stalled"), bad(30)])[0].detail).toStartWith("3 launches in a row");
+  });
+
   test("only failures in the window count, and an excluded repo has none", () => {
     expect(count([bad(25 * 60), bad(60), bad(30)])).toBe(0);
     expect(count([bad(25 * 60), bad(60), bad(30)], { windowHours: 48 })).toBe(1);

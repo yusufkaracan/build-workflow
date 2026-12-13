@@ -379,6 +379,7 @@ const endedAt = (j: Job) => j.finishedAt ?? j.createdAt;
  * Per repo, its latest launches in a row that failed on GitHub labels (Job.labelStepFailed) since `from`, newest first;
  * repos whose latest launch got past its label step are left out. A plan launch has no issue to label, so one that went
  * through shows only that the repo's label setup works: it ends a run of failed setups, but not one of failed edits.
+ * So does an issue's launch whose label edit has no outcome (Job.labelsPending).
  */
 function labelFailureStreaks(jobs: Job[], from: number): { repo: string; failed: Job[] }[] {
   const byRepo = new Map<string, Job[]>();
@@ -393,7 +394,7 @@ function labelFailureStreaks(jobs: Job[], from: number): { repo: string; failed:
     let setupWorks = false;
     for (const j of launches) {
       if (!j.labelStepFailed) {
-        if (j.issue) break;
+        if (j.issue && !j.labelsPending) break;
         setupWorks = true;
       } else if ((j.labelStepFailed === "setup" && setupWorks) || !(Date.parse(endedAt(j)) >= from)) break;
       else failed.push(j);

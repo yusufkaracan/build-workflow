@@ -173,6 +173,9 @@ describe("launching through the webhook", () => {
     expect(o.runs[1].calls[0]).toBe("o/a#70 +agent:needs-human -agent:working");
     expect(o.runs[1].calls[1]).toContain("That was attempt 2 of 2");
   });
+  test("a record marks its label edit as pending only until the edit's outcome is known", () => {
+    expect(out.pending).toEqual({ atEdit: true, atPost: false, left: [] }); // left: after successes and failures alike
+  });
   test("no webhook URL is stored or logged", () => {
     expect(out.stored).toContain("hook_not_found"); // the log and the jobs were captured
     expect(out.stored).not.toContain("secret-token");

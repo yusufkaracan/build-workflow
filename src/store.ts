@@ -44,6 +44,11 @@ export type Job = {
    * edit. Absent when the webhook refused it, and on records from before this field. The launch-failing fault reads it.
    */
   labelStepFailed?: "setup" | "edit";
+  /**
+   * Saved before the launch's agent:working edit and removed once that succeeded or failed, so a record that still has
+   * it (an edit under way, or a pump that died in it) says nothing about labels to the launch-failing fault.
+   */
+  labelsPending?: boolean;
   workspace?: { path: string; branch: string | null; base: string };
   /**
    * The T3 worktree its worker's thread runs in, recorded by `job brief` when the worker's cwd is inside

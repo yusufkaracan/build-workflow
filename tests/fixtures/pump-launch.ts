@@ -212,6 +212,14 @@ const out: Record<string, unknown> = {};
     issueView: () => null,
   };
   const l = impl("o/a", 70);
+  // What the record says about labels while the edit runs, and when the POST goes out.
+  const pending: Record<string, boolean> = {};
+  const seen = io([200]);
+  const { editLabels, fetch } = seen.fake;
+  const read = () => listJobs().find((x) => x.issue === 71)!.labelsPending ?? false;
+  seen.fake.editLabels = (...a) => ((pending.atEdit = read()), editLabels(...a));
+  seen.fake.fetch = (...a) => ((pending.atPost = read()), fetch(...a));
+  await launchAll(cfg, state, [impl("o/b", 71)], quota, URL_B, repos, seen.fake);
   const attempts = () => failedAttempts(listJobs(), "o/a", 70);
   const label = io([], { labelsThrow: true });
   await launchAll(cfg, state, [l], quota, URL_B, repos, label.fake);
@@ -224,6 +232,7 @@ const out: Record<string, unknown> = {};
     finish(j.id, "failed", "tests broke", { ...cfg, maxAttempts: 2 }, [], [], finishIO);
     runs.push({ attempt: j.attempt, failed: attempts(), calls: calls.splice(0) });
   }
+  out.pending = { ...pending, left: listJobs().filter((x) => "labelsPending" in x).map((x) => x.id) };
   out.labelThenWorker = { cleanup: label.labels, afterLabelFailure, runs };
 }
 out.jobs = listJobs().map((j) => ({ issue: j.issue, mode: j.mode, status: j.status, attempt: j.attempt, launchFailed: j.launchFailed ?? false, labelStepFailed: j.labelStepFailed ?? null, summary: j.summary ?? "" }));

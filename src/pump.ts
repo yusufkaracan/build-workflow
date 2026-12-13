@@ -716,7 +716,9 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     log(`launch of ${job.id} failed: ${msg}`);
     return "failed";
   }
+  if (l.issue) job.labelsPending = true;
   saveJob(job);
+  const labelsSettled = { labelsPending: undefined }; // undefined, so it's left out of the saved JSON
   // A launch that may have started a thread uses up the repo's plan turn and a slot of the daily plan cap.
   const takePlanTurn = () => {
     if (l.mode !== "plan") return;
@@ -726,7 +728,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   // No thread started, so this isn't an attempt (launchFailed: failedAttempts skips it): fail the job and free its issue.
   const fail = (msg: string, why: "refused" | "labels"): LaunchResult => {
     // Only the fields it changes, applied to the fresh record.
-    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true, ...(why === "labels" ? { labelStepFailed: "edit" as const } : {}) };
+    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, launchFailed: true, ...labelsSettled, ...(why === "labels" ? { labelStepFailed: "edit" as const } : {}) };
     Object.assign(job, failed);
     updateJob(job.id, (j) => void Object.assign(j, failed));
     try {
@@ -745,6 +747,8 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   } catch (e) {
     return fail(scrubUrls((e as Error).message, webhook), "labels");
   }
+  // Before the POST, after which a worker writes to the record too.
+  if (l.issue) updateJob(job.id, (j) => void Object.assign(j, labelsSettled));
   try {
     res = await io.fetch(webhook, {
       method: "POST",
