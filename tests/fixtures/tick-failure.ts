@@ -45,6 +45,8 @@ const io: TickIO = {
     throw new Error(RATE_LIMIT);
   },
   issueView: () => null,
+  viewIssue: () => null,
+  prsForHead: () => [],
   syncLocalCheckout: () => ({ status: "in-sync", detail: "", ahead: 0, behind: 0, blocking: false }),
   pendingCounts: () => ({}),
   urgentPending: () => new Set<string>(),

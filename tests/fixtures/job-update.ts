@@ -56,6 +56,8 @@ const finishIO: FinishIO = {
   settleDecisions: () => ({ handled: [], left: [] }),
   reconcileVision: (repo) => void calls.push(`reconcileVision ${repo}`),
   issueView: () => null,
+  viewIssue: () => ({ state: "OPEN", labels: ["agent:improvement", "agent:stacked"], comments: [] }),
+  prsForHead: () => [],
 };
 const reapIO: ReapIO = {
   editLabels: (repo, n, add, remove = []) => void calls.push(`labels ${repo}#${n} +${add.join(",")} -${remove.join(",")}`),

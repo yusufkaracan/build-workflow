@@ -695,6 +695,11 @@ describe("tickOnce: clearing a stale agent:working (#110)", () => {
     expect(o.searches).toHaveLength(1);
     expect(o.launches).toEqual([[]]);
   });
+  test("an issue the heal marks agent:stacked counts toward the stack cap in the same pass (#141)", () => {
+    const o = out.healStackCap;
+    expect(o.labelEdits).toEqual(["o/a#3 +agent:stacked -", "o/a#3 + -agent:working"]);
+    expect(o.launches).toEqual([[expect.objectContaining({ mode: "plan", repo: "o/b" })]]);
+  });
   test("a dry run changes nothing", () => {
     expect(out.healDryRun.labelEdits).toEqual([]);
     expect(out.healDryRun.comments).toEqual([]);

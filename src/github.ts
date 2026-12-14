@@ -208,12 +208,12 @@ export function ensureLabels(repo: string, exec: (cmd: string[]) => Result = run
   return null;
 }
 
-export type PrInfo = { number: number; url: string; state: string; headRefOid: string; baseRefName: string; headRefName: string };
+export type PrInfo = { number: number; url: string; state: string; headRefOid: string; baseRefName: string; headRefName: string; mergedAt?: string | null };
 
 export function prsForHead(repo: string, head: string, state: "open" | "all"): PrInfo[] {
   const out = runOk([
     "gh", "pr", "list", "--repo", repo, "--head", head, "--state", state,
-    "--json", "number,url,state,headRefOid,baseRefName,headRefName", "--limit", "10",
+    "--json", "number,url,state,headRefOid,baseRefName,headRefName,mergedAt", "--limit", "10",
   ]);
   return (JSON.parse(out) as PrInfo[]).sort((a, b) => b.number - a.number);
 }
