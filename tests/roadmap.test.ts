@@ -328,6 +328,9 @@ describe("reconcileRoadmaps", () => {
       throw new Error("HTTP 502 (https://api.github.com/x)");
     };
     expect(outcomes(goodIssues(), visionsRead, { editBody })).toEqual({ "o/a": "HTTP 502 (<url>", "o/b": "HTTP 502 (<url>" });
+    // A Roadmap left for the next tick has no outcome, so the pump keeps a failure it has on record.
+    const readIssue = (slug: string) => ({ body: slug === "o/a" ? body.replace("see PR #74", "see PR #74\n2. **B.** Work: #15") : body, state: "OPEN" });
+    expect(outcomes(goodIssues(), visionsRead, { readIssue })).toEqual({ "o/b": null });
     // A vision read that fails for every repo throws with nothing reported: the pump counts it against them all.
     expect(outcomes(goodIssues(), { data: null, errors: [] })).toEqual({});
     // An issues read that throws counts only against the repos it asked about; o/b has no vision, so its check worked.

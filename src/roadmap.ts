@@ -170,7 +170,7 @@ const realRoadmapIO: RoadmapIO = {
  *
  * `report` gets each repo's outcome: its error, or null when its check worked. When the issues read throws, the repos
  * it asked about are reported as failed first; a repo whose Roadmap links nothing then gets no outcome, as it wasn't
- * checked through. A vision read that throws reports nothing: it covered every repo.
+ * checked through. Neither does one left for the next tick. A vision read that throws reports nothing: it covered every repo.
  */
 export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO = realRoadmapIO, report: UpkeepReport = () => {}): string[] {
   if (!slugs.length) return [];
@@ -209,8 +209,8 @@ export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO
       throw e;
     }
   }
-  /** One repo's Roadmap: null when it's in order (or was put in order), else why not. */
-  const update = (vi: (typeof visions)[number]): string | null => {
+  /** One repo's Roadmap: null when it's in order (or was put in order), undefined when it's left for the next tick, else what failed. */
+  const update = (vi: (typeof visions)[number]): string | null | undefined => {
     let statuses = new Map<number, WorkStatus>();
     if (vi.numbers.length) {
       const i = linked.indexOf(vi);
@@ -230,7 +230,7 @@ export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO
       }
       const fresh = io.readIssue(vi.slug, vi.number);
       if (fresh.state !== "OPEN") return null;
-      if (roadmapRefs(fresh.body ?? "").some((n) => n !== vi.number && !vi.numbers.includes(n))) return null;
+      if (roadmapRefs(fresh.body ?? "").some((n) => n !== vi.number && !vi.numbers.includes(n))) return undefined;
       const next = annotateRoadmap(fresh.body ?? "", statuses);
       if (next === fresh.body) return null;
       io.editBody(vi.slug, vi.number, next);
@@ -242,6 +242,9 @@ export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO
       return error;
     }
   };
-  for (const vi of visions) report(vi.slug, update(vi));
+  for (const vi of visions) {
+    const outcome = update(vi);
+    if (outcome !== undefined) report(vi.slug, outcome);
+  }
   return out;
 }
