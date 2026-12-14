@@ -104,6 +104,8 @@ async function run(s: Scenario) {
     searchOpenIssuesByLabels: (scopes, labels) =>
       new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => scopes.some((x) => (x.includes("/") ? i.repo === x : i.repo.startsWith(`${x}/`))))])),
     issueView: () => null,
+    viewIssue: () => null,
+    prsForHead: () => [],
     syncLocalCheckout: () => sync("in-sync"),
     pendingCounts: () => ({}),
     urgentPending: () => new Set<string>(),

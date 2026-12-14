@@ -210,6 +210,8 @@ const out: Record<string, unknown> = {};
     settleDecisions: () => ({ handled: [], left: [] }),
     reconcileVision: () => {},
     issueView: () => null,
+    viewIssue: () => null,
+    prsForHead: () => [],
   };
   const l = impl("o/a", 70);
   // What the record says about labels while the edit runs, and when the POST goes out.

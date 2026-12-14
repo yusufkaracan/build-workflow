@@ -222,7 +222,7 @@ function parseIssue(stdout: string): IssueFull {
   };
 }
 
-function viewIssue(repo: string, n: number): IssueFull | null {
+export function viewIssue(repo: string, n: number): IssueFull | null {
   const r = ghIssueView(repo, n);
   return r.code === 0 ? parseIssue(r.stdout) : null;
 }
@@ -392,6 +392,16 @@ export function hasDecisionComment(comments: IssueFull["comments"], owner: strin
   const prefix = `Owner decision on #${number} (`;
   const latest = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.trim().startsWith(prefix)).at(-1);
   return latest?.body.trim() === note.trim();
+}
+
+/**
+ * Whether decide() posted an owner decision on this issue at or after `since` (ISO): the issue was listed under that
+ * decision's `## Blocks`, so its agent:needs-human may be off because the owner answered.
+ */
+export function releasedSince(comments: IssueFull["comments"], owner: string, since: string): boolean {
+  // GitHub's times have whole seconds, so compare in those.
+  const from = Math.floor(Date.parse(since) / 1000) * 1000;
+  return comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && /^Owner decision on #\d+ \(/.test(c.body.trim()) && Date.parse(c.createdAt) >= from);
 }
 
 /** The owner's latest comment that isn't an agent's (🤖) and isn't a reply relayed by `decide`. */

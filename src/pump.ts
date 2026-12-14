@@ -1,9 +1,10 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readClaudeLogin, trackClaudeLogin, type ClaudeLogin } from "./claudelogin";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
-import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
-import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
+import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending, viewIssue } from "./decisions";
+import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, prsForHead, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { firstErrorLine, PUMP_INTERVAL_MINUTES, tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, trackUpkeep, type UpkeepReport } from "./faults";
+import { applyHandoff, needsHandoff, readHandoff, type Handoff, type HandoffIO } from "./handoff";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { housekeep } from "./prune";
@@ -143,6 +144,8 @@ export type TickIO = {
   editLabels: typeof editLabels;
   /** Posts an issue comment, throwing when it fails. */
   comment: (repo: string, n: number, body: string) => void;
+  viewIssue: HandoffIO["viewIssue"];
+  prsForHead: HandoffIO["prsForHead"];
 };
 
 export const realTickIO: TickIO = {
@@ -168,6 +171,8 @@ export const realTickIO: TickIO = {
   launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
   editLabels,
   comment: (repo, n, body) => commentChecked(repo, n, body),
+  viewIssue,
+  prsForHead,
 };
 
 /**
@@ -528,8 +533,11 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
 /** How long after a job on an issue ended the heal leaves the issue's agent:working alone: its finish may still be cleaning up. */
 export const HEAL_GRACE_MS = 10 * 60_000;
 
-/** The label edit that clears one stale agent:working, as its last job's own cleanup would have made it. */
-export type WorkingHeal = { issue: IssueRef; add: string[]; remove: string[]; capped?: { jobId: string; fails: number } };
+/**
+ * The label edit that clears one stale agent:working, as its last job's own cleanup would have made it. With `handoff`
+ * (that last job), the label to add isn't known from the search: it takes a fresh read (src/handoff.ts).
+ */
+export type WorkingHeal = { issue: IssueRef; add: string[]; remove: string[]; capped?: { jobId: string; fails: number }; handoff?: Job };
 
 /**
  * The issues among `issues` (in the `repos` slugs) that carry agent:working while no job is working on them: none
@@ -540,6 +548,8 @@ export type WorkingHeal = { issue: IssueRef; add: string[]; remove: string[]; ca
  *    no attempt, and the owner may have removed the label to allow this very try);
  *  - its last job was a task that finished done, and the issue has agent:ready without agent:review: that is the old
  *    approval (finish() clears it), not the owner's new request, so it comes off too;
+ *  - its last job finished blocked, or was an implement job that finished done: the label its worker hands off with has
+ *    to be there before agent:working comes off (`handoff`), or the issue would launch again every time;
  *  - otherwise only agent:working comes off.
  */
 export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], now: number, maxAttempts: number): WorkingHeal[] {
@@ -567,6 +577,7 @@ export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], n
       heals.push({ issue: i, add: i.labels.includes("agent:needs-human") ? [] : ["agent:needs-human"], remove: ["agent:working"], capped: { jobId: j.id, fails } });
     else if (j?.mode === "task" && j.status === "done" && i.labels.includes("agent:ready") && !i.labels.includes("agent:review"))
       heals.push({ issue: i, add: [], remove: ["agent:working", "agent:ready"] });
+    else if (j && needsHandoff(j)) heals.push({ issue: i, add: [], remove: ["agent:working"], handoff: j });
     else heals.push({ issue: i, add: [], remove: ["agent:working"] });
   }
   return heals;
@@ -581,7 +592,7 @@ export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], n
  * edit, so selection sees the issue as GitHub now does. A failed edit is logged and tried again next tick; nothing here
  * fails the pass.
  */
-function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "issueView">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, now: number) {
+function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "issueView" | "viewIssue" | "prsForHead">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, now: number) {
   try {
     // Every job record, read strictly: listJobs() leaves out one it can't read, and a running job left out would look
     // like no job at all. Then nothing is cleared this tick.
@@ -599,6 +610,20 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
       // The search may be minutes old, and agent:ready with agent:review is the owner's new request: decide on a fresh
       // read, as finish() does. Unreadable, nothing changes until a later tick, so the old approval can't launch.
       let fresh: string[] | undefined;
+      let handoff: Handoff | undefined;
+      if (h.handoff) {
+        try {
+          handoff = readHandoff(h.handoff, cfg, io);
+        } catch (e) {
+          log(`couldn't check the hand-off of ${h.handoff.id} on ${ref}: ${tickErrorText(e)}; trying again next tick`);
+          continue;
+        }
+        // A closed issue leaves every bucket, since selection takes what is in them as open.
+        fresh = handoff.open ? handoff.labels : [];
+        // agent:working came off since the search, so the cleanup did happen: a missing label is the owner's retry.
+        if (!handoff.labels.includes("agent:working")) handoff = undefined;
+        else h.add = handoff.add;
+      }
       if (h.remove.includes("agent:ready")) {
         try {
           fresh = io.issueView(repo, number)?.labels;
@@ -610,7 +635,8 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
         if (!fresh.includes("agent:ready") || fresh.includes("agent:review")) h.remove = ["agent:working"];
       }
       try {
-        io.editLabels(repo, number, h.add, h.remove);
+        if (!h.handoff) io.editLabels(repo, number, h.add, h.remove);
+        else if (handoff) applyHandoff(h.handoff, handoff, h.remove, io, log);
       } catch (e) {
         log(`couldn't clear stale agent:working on ${ref}: ${tickErrorText(e)}`);
         continue;
@@ -625,6 +651,7 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
         if (!edited(fresh ?? [label]).includes(label)) labeled.set(label, found.filter((x) => !same(x)));
         for (const x of found) if (same(x)) x.labels = edited(fresh ?? x.labels);
       }
+      if (h.handoff && !handoff) continue;
       const also = [...h.add.map((l) => `added ${l}`), ...h.remove.filter((l) => l !== "agent:working").map((l) => `removed ${l}`)];
       log(`cleared stale agent:working on ${ref} (no active job${also.length ? `; ${also.join(", ")}` : ""})`);
       if (h.capped && h.add.length)
