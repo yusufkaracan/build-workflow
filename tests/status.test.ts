@@ -116,6 +116,15 @@ describe("agentctl status: faults and holds", () => {
     expect(localSignals({ ...inp, excluded: (r: string) => r === "octo/app" }).faults).toEqual([]);
   });
 
+  test("localSignals: launches whose worker never starts list workers-not-starting under faults (#139)", () => {
+    const jobs = [90, 60].map((m) => ({ id: `j${m}`, repo: "octo/app", mode: "implement", issue: 7, status: "stalled", createdAt: minsAgo(m), finishedAt: minsAgo(m - 15), summary: "its thread never started within 15 min" }));
+    const { faults } = localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {} } as any, jobs: () => jobs as any, ciBlocked: () => ({}), now: NOW });
+    expect(signalLines(sig({ faults }))).toEqual([
+      "faults:",
+      "  The last 2 launches never started a worker in T3 — Open the newest \"Agent job\" thread in T3 to see why it didn't start; if its model is gone or there is no such thread, recreate the webhook with `t3/recreate-agent-job.md`",
+    ]);
+  });
+
   test("localSignals: upkeep that has failed for 3 hours lists upkeep-failing under faults, unless the repo is excluded", () => {
     const failure = { since: minsAgo(180), lastAt: minsAgo(5), count: 18, error: "umbrella read returned no data: HTTP 401: Bad credentials" };
     const inp = { status: () => ({ at: minsAgo(5) }), state: { repos: {}, upkeepFailures: { umbrella: { "octo/app": failure } } } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW };

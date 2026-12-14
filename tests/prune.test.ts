@@ -31,12 +31,13 @@ describe("pickPrunableJobs", () => {
 
   test("a counted failed attempt is kept, so failedAttempts gives the same count after pruning", () => {
     const jobs = [
-      job("failed", "failed", 90), job("stalled", "stalled", 90), job("stalled-2", "stalled", 90, { issue: 2 }),
+      job("failed", "failed", 90), job("stalled", "stalled", 90, { startedAt: ago(90) }), job("stalled-2", "stalled", 90, { issue: 2, startedAt: ago(90) }),
+      job("never-started", "stalled", 90),
       job("done", "done", 90), job("refused", "failed", 90, { launchFailed: true }),
       job("plan-failed", "failed", 90, { mode: "plan", issue: undefined }), job("plan-stalled", "stalled", 90, { mode: "plan", issue: undefined }),
     ];
     const pruned = new Set(pickPrunableJobs(jobs, NOW));
-    expect(ids([...pruned])).toEqual(["done", "plan-failed", "plan-stalled", "refused"]);
+    expect(ids([...pruned])).toEqual(["done", "never-started", "plan-failed", "plan-stalled", "refused"]);
     const kept = jobs.filter((j) => !pruned.has(j));
     for (const issue of [1, 2]) expect(failedAttempts(kept, "o/a", issue)).toBe(failedAttempts(jobs, "o/a", issue));
     expect(failedAttempts(kept, "o/a", 1)).toBe(2);
@@ -72,7 +73,7 @@ describe("pruneJobRecords", () => {
     const put = (j: Job) => writeFileSync(join(dir, `${j.id}.json`), JSON.stringify(j));
     put(job("old-done", "done", 31));
     put(job("new-done", "done", 29));
-    put(job("old-stalled", "stalled", 31));
+    put(job("old-stalled", "stalled", 31, { startedAt: ago(31) }));
     put(job("old-refused", "failed", 31, { launchFailed: true }));
     put(job("old-stuck-tree", "done", 31));
     put(job("old-stuck-sync", "done", 31));

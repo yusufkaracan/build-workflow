@@ -660,8 +660,18 @@ export function newJobId(mode: JobMode, repo: string, issue: number | undefined,
   return [stamp, mode, name, issue ? String(issue) : null, rand].filter(Boolean).join("-");
 }
 
-/** A failed or stalled run on an issue, which counts toward maxAttempts. A launch that failed before a thread could start (launchFailed) never ran, so it doesn't. */
-export const countsAsAttempt = (j: Job): boolean => j.issue !== undefined && j.issue !== null && FAILED.includes(j.status) && !j.launchFailed;
+/**
+ * A launch T3 accepted (or may have: the POST got no answer) whose worker never claimed it with `job brief`, which always
+ * sets startedAt: the reaper stalled it after launchTimeoutMinutes. Its worker had seen only the job id, so it says
+ * nothing about the job's issue or repo, only that T3 isn't starting workers (src/startstreak.ts).
+ */
+export const neverStarted = (j: Job): boolean => j.status === "stalled" && !j.startedAt && !j.launchFailed;
+
+/**
+ * A failed or stalled run on an issue, which counts toward maxAttempts. A launch that failed before a thread could start
+ * (launchFailed), or whose worker never started (neverStarted), never ran, so it doesn't.
+ */
+export const countsAsAttempt = (j: Job): boolean => j.issue !== undefined && j.issue !== null && FAILED.includes(j.status) && !j.launchFailed && !neverStarted(j);
 
 export function failedAttempts(jobs: Job[], repo: string, issue: number): number {
   return jobs.filter((j) => j.repo === repo && j.issue === issue && countsAsAttempt(j)).length;

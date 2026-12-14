@@ -725,6 +725,60 @@ login.endsMidPass = await loginPass(endsSoon, { io: { syncLocalCheckout: () => (
 out.login = login as unknown;
 out.loginNow = NOW as unknown;
 
+// T3 takes the launches but no worker claims them (#139): the real reaper and launchAll, over passes on one state folder.
+// Four repos, each with an improvement waiting.
+const fourImpls = { "agent:improvement": ["o/a", "o/b", "o/c", "o/d"].map((r, i) => issue(r, i + 1, "agent:improvement", `2026-11-0${i + 1}T00:00:00Z`)) };
+const posted: string[] = [];
+const startPass = async (min: number, s: Scenario = {}) => {
+  posted.length = 0;
+  const before = new Set(s.keep ? listJobs().map((j) => j.id) : (s.jobs ?? []).map((j) => j.id));
+  const o = await run({
+    at: NOW + min * MIN, issues: fourImpls, ...s, cfg: { ...offCfg, maxWorkers: 3, ...s.cfg },
+    io: {
+      ...realReap,
+      allRepos: () => [...REPOS, repo("o/c", "2026-11-30T00:00:00Z"), repo("o/d", "2026-11-29T00:00:00Z")],
+      fetchQuota: async () => quota({ week: goodWeek }),
+      launchAll: (c, st, l, q, w, rs) => (posted.push(...l.map((x) => `${x.repo}${x.issue ? `#${x.issue}` : ""}`)), launchAll(c, st, l, q, w, rs, launchOK)),
+      ...s.io,
+    },
+  });
+  // launch() stamps createdAt with the real clock, not the pass's: put this pass's launches at its own time, in order.
+  listJobs().filter((j) => !before.has(j.id)).forEach((j, i) => saveJob({ ...j, createdAt: at(NOW + min * MIN + i) }));
+  return { ...o, launched: [...posted] };
+};
+const steps = [await startPass(0)];
+// Passes every 10 min in between would read as downtime if left out, so each step sets lastPassAt itself.
+const step = async (min: number) => {
+  updateState((st) => void (st.lastPassAt = at(NOW + (min - 10) * MIN)));
+  steps.push(await startPass(min, { keep: true }));
+};
+for (const min of [20, 79, 80, 90, 100, 220]) await step(min);
+// The second probe's worker runs `job brief`.
+const probe = listJobs().find((j) => j.status === "launched")!;
+saveJob({ ...probe, status: "running", startedAt: at(NOW + 221 * MIN), heartbeatAt: at(NOW + 221 * MIN) });
+await step(230);
+const neverJob = (id: string, r: string, n: number | undefined, minsAgo: number): Job => ({ ...endedJob(id, r, n ?? 0, "stalled", minsAgo), issue: n, startedAt: undefined, heartbeatAt: undefined });
+const twoNever = (minsAgo: number) => [neverJob("20261209-0000-implement-a-9-nev1", "o/a", 9, minsAgo + 20), neverJob("20261209-0100-implement-b-9-nev2", "o/b", 9, minsAgo)];
+const modes: Record<string, unknown> = {};
+for (const [mode, issues] of Object.entries<Record<string, IssueRef[]>>({
+  task: { "agent:ready": [issue("o/a", 1, "agent:ready", "2026-11-01T00:00:00Z"), issue("o/b", 2, "agent:ready", "2026-11-01T00:00:00Z")] },
+  implement: fourImpls,
+  plan: {},
+})) modes[mode] = { early: await startPass(0, { issues, jobs: twoNever(29), cfg: { maxConcurrentPlans: 3 } }), due: await startPass(0, { issues, jobs: twoNever(30), cfg: { maxConcurrentPlans: 3 } }) };
+// The heal: two counted attempts on o/a#1, then a job that never started (or, to compare, one that was claimed).
+const healLast = (last: Job) => startPass(0, {
+  issues: { "agent:improvement": [working("o/a", 1)] },
+  jobs: [endedJob("20261201-0000-implement-a-1-try1", "o/a", 1, "failed", 900), endedJob("20261201-0100-implement-a-1-try2", "o/a", 1, "failed", 800), last],
+});
+out.notStarting = {
+  steps,
+  modes,
+  once: await startPass(0, { jobs: twoNever(5).slice(0, 1) }),
+  dryRun: await startPass(0, { jobs: twoNever(5), dryRun: true }),
+  healed: [await healLast(neverJob("20261202-0000-implement-a-1-nev", "o/a", 1, 60)), await healLast(endedJob("20261202-0000-implement-a-1-try3", "o/a", 1, "stalled", 60))],
+  now: NOW,
+} as unknown;
+
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };
 console.log(JSON.stringify(out));

@@ -10,7 +10,7 @@ const NOW = Date.parse("2026-12-03T09:00:00Z");
 const minAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
 const job = (id: string, status: Job["status"], finishedMinAgo: number, over: Partial<Job> = {}): Job => ({
   id, mode: "implement", repo: "o/a", issue: 1, defaultBranch: "main", status, attempt: 1, quotaState: "normal", teamAllowed: false,
-  codexReview: true, createdAt: minAgo(finishedMinAgo + 60), finishedAt: minAgo(finishedMinAgo), notes: [], ...over,
+  codexReview: true, createdAt: minAgo(finishedMinAgo + 60), startedAt: minAgo(finishedMinAgo + 59), finishedAt: minAgo(finishedMinAgo), notes: [], ...over,
 });
 const healthy: FaultInput = { now: NOW, statusAt: minAgo(5), jobs: [job("j-done", "done", 30), job("j-stall", "stalled", 60, { summary: "no heartbeat for 45 min" })] };
 const kinds = (inp: Partial<FaultInput>) => pipelineFaults({ ...healthy, ...inp }).map((f) => f.kind);
@@ -92,7 +92,7 @@ describe("pipelineFaults", () => {
   });
 
   test("repeated-stalls: 2 or more stalled jobs in the window, with ids, repos and reasons", () => {
-    const second = job("j-stall-2", "stalled", 300, { repo: "o/b", issue: 7, summary: "its thread never started within 20 min" });
+    const second = job("j-stall-2", "stalled", 300, { repo: "o/b", issue: 7, summary: "no heartbeat for 60 min" });
     expect(kinds({})).toEqual([]); // 1 stall
     expect(kinds({ jobs: [...healthy.jobs, second] })).toEqual(["repeated-stalls"]);
     expect(kinds({ jobs: [...healthy.jobs, job("j-old", "stalled", 25 * 60)] })).toEqual([]); // outside 24h
@@ -100,7 +100,33 @@ describe("pipelineFaults", () => {
     expect(kinds({ jobs: [...healthy.jobs, job("j-fail", "failed", 10)] })).toEqual([]); // failed isn't stalled
     const [f] = pipelineFaults({ ...healthy, jobs: [...healthy.jobs, second] });
     expect(f).toMatchObject({ title: "2 jobs stalled in the last 24h", since: minAgo(300) });
-    expect(f.detail).toBe("j-stall-2 (o/b#7): its thread never started within 20 min; j-stall (o/a#1): no heartbeat for 45 min");
+    expect(f.detail).toBe("j-stall-2 (o/b#7): no heartbeat for 60 min; j-stall (o/a#1): no heartbeat for 45 min");
+  });
+
+  test("workers-not-starting: from 2 launches in a row no worker claimed, with the count, since when, the next probe and what to do (#139)", () => {
+    // Launched 60 min before they ended. The last names an excluded repo and a URL; neither may show.
+    const never = (m: number, over: Partial<Job> = {}) => job(`n-${m}`, "stalled", m, { startedAt: undefined, summary: "see https://hooks.example.test/secret-token", ...over });
+    const two = [never(30), never(10, { repo: "x/excluded" })];
+    expect(kinds({ jobs: [never(10)] })).toEqual([]);
+    const fault = {
+      kind: "workers-not-starting",
+      title: "The last 2 launches never started a worker in T3",
+      detail: "None of the 2 launches since 2026-12-03 07:30 UTC started a worker; they don't count as attempts, and the pump now launches one job at a time as a probe; the next is due at 2026-12-03 09:20 UTC",
+      action: 'Open the newest "Agent job" thread in T3 to see why it didn\'t start; if its model is gone or there is no such thread, recreate the webhook with `t3/recreate-agent-job.md`',
+      since: minAgo(90),
+    };
+    const fs = pipelineFaults({ ...healthy, jobs: two, excluded: (r) => r === "x/excluded" });
+    expect(fs).toEqual([fault] as typeof fs); // not repeated-stalls too
+    expect(JSON.stringify(fs)).not.toMatch(/:\/\/|excluded/);
+    expect(faultLines(fs)[0]).toStartWith("- 🛠 **Pipeline: The last 2 launches never started a worker in T3.**");
+    const detail = (jobs: Job[], now = NOW) => pipelineFaults({ ...healthy, now, statusAt: new Date(now).toISOString(), jobs })[0]!.detail;
+    expect(detail(two, NOW + 20 * 60_000)).toEndWith("the next goes out on the next run that has a job to launch");
+    expect(detail([...two, job("probe", "launched", 0, { createdAt: minAgo(2), startedAt: undefined, finishedAt: undefined })])).toEndWith("one is out now, waiting for its worker to start");
+    // It lasts past the stall window, until a worker claims a job; what a worker had started stays with repeated-stalls.
+    expect(kinds({ jobs: [never(60 * 60), never(50 * 60)] })).toEqual(["workers-not-starting"]);
+    expect(kinds({ jobs: [...two, job("claimed", "running", 0, { createdAt: minAgo(5), startedAt: minAgo(4), finishedAt: undefined })] })).toEqual([]);
+    expect(kinds({ jobs: [job("s1", "stalled", 300), job("s2", "stalled", 290), ...two] })).toEqual(["workers-not-starting", "repeated-stalls"]);
+    expect(kinds({ jobs: [...healthy.jobs, never(20), never(10)] })).toEqual(["workers-not-starting"]); // plus 1 real stall, before them
   });
 
   test("leftover-worktrees: only once a path has been stuck for an hour; names job ids and error codes, not home paths", () => {

@@ -16,12 +16,14 @@ describe("attempts", () => {
     const jobs = [
       job("j1", "failed", { launchFailed: true }),
       job("j2", "failed", { launchFailed: true, labelStepFailed: "edit" }),
-      job("j3", "stalled"),
+      job("j3", "stalled", { startedAt: "2026-12-01T00:01:00Z" }),
       job("j4", "failed"),
       job("j5", "done"),
       job("j6", "blocked"),
       job("j7", "failed", { issue: 2 }),
       job("j8", "failed", { repo: "o/b" }),
+      job("j9", "stalled"), // T3 took it, but no worker claimed it (#139)
+      job("j10", "stalled"),
     ];
     expect(failedAttempts(jobs, "o/a", 1)).toBe(2);
     expect(failedAttempts(jobs.slice(0, 2), "o/a", 1)).toBe(0);

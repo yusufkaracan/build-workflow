@@ -91,7 +91,7 @@ run("plan-failed", "failed", "broke", [], [6]);
 // Implement jobs.
 job("impl-failed-1", "running", { issue: 11 });
 run("impl-failed-1", "failed", "tests broke");
-job("prior-stall-12", "stalled", { issue: 12 });
+job("prior-stall-12", "stalled", { issue: 12, startedAt: "2026-12-01T00:30:00.000Z" });
 job("impl-failed-12", "running", { issue: 12 });
 run("impl-failed-12", "failed", "tests broke again");
 job("prior-refused-13", "failed", { issue: 13, launchFailed: true });
