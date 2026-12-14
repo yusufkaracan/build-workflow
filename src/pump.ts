@@ -16,9 +16,10 @@ import { liveCheckoutTick } from "./livecheckout";
 import { failingOutsideChecks, ghAuthed, timerActive, type OutsideProbe } from "./outsidechecks";
 import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
+import { probeHold, probeNote, startStreak } from "./startstreak";
 import { log, memAvailableMb } from "./sh";
 import {
-  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, listJobsStrict, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
+  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, listJobsStrict, loadJob, loadState, neverStarted, newJobId, recordWebhookFailure, repoState,
   saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State, type UpkeepCheck,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
@@ -433,6 +434,10 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const slots = Math.min(limit - active.length, memSlots);
   Object.assign(status, { quota, projection: describeProjection(projection, quota.week?.budget), memMb: mem, limit, memSlots, slots, active: active.map(describe) });
   if (hold) return done(hold);
+  // T3 takes launches but its workers don't start: one probe at a time, with growing waits, until one is claimed.
+  const streak = startStreak(jobs, now);
+  const backoff = streak && probeHold(streak, now);
+  if (backoff) return done(backoff);
   if (slots <= 0)
     return done(quota.state === "exhausted" ? `quota exhausted, waiting: ${quota.detail}` : cfg.maxWorkers <= 0 ? "maxWorkers is 0, so nothing launches" : "all worker slots busy");
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
@@ -451,7 +456,7 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const blockedRepos = new Set<string>();
   const synced = new Map<string, LocalSync>();
   const select = () =>
-    selectLaunches({ cfg, now, slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, answered: io.pendingCounts(), answeredUrgent: io.urgentPending(), state });
+    selectLaunches({ cfg, now, slots: streak ? 1 : slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, answered: io.pendingCounts(), answeredUrgent: io.urgentPending(), state });
 
   // Pick launches, re-selecting whenever a candidate turns out to be unusable:
   //  - a plan whose repo's last filed improvement isn't stacked/closed yet (GitHub search can lag), or
@@ -502,9 +507,10 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
     localSync: Object.fromEntries([...synced].map(([k, v]) => [k, `${v.status}: ${v.detail}`])),
     launches: sel.launches,
   });
+  const probing = streak ? probeNote(streak) : "";
   // It may have ended while the pass worked.
   if (loginEnded()) return done(loginHold);
-  if (dryRun) return done(sel.launches.length ? `would launch ${sel.launches.length}` : "nothing to launch");
+  if (dryRun) return done(sel.launches.length ? `would launch ${sel.launches.length}${probing}` : "nothing to launch");
   const { launched, held } = await io.launchAll(cfg, state, sel.launches, quota, webhook!, repos);
   for (const d of Object.keys(state.plansByDay)) if (Date.parse(d) < now - 14 * 86_400_000) delete state.plansByDay[d];
   const idleWhy = !sel.pipelineEmpty || projection.planAllowed
@@ -515,7 +521,7 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const e = held >= 0 ? state.webhookError : undefined;
   const refused = e ? `the webhook ${e.status ? "refused" : "failed"} a launch (${describeWebhookError(e)})${held ? `; ${held} more held for the next tick` : ""}` : "";
   if (refused) status.webhookError = e;
-  done(launched ? `launched ${launched} job(s)${refused ? `; ${refused}` : ""}` : refused || (sel.launches.length ? "launch failed" : `nothing to launch${idleWhy}`));
+  done(launched ? `launched ${launched} job(s)${probing}${refused ? `; ${refused}` : ""}` : refused || (sel.launches.length ? "launch failed" : `nothing to launch${idleWhy}`));
   return held >= 0;
 }
 
@@ -530,7 +536,8 @@ export type WorkingHeal = { issue: IssueRef; add: string[]; remove: string[]; ca
  * launched or running for that repo and issue, and none that ended within HEAL_GRACE_MS. Each issue once, with the edit
  * the issue's last job's cleanup (finish() or the reaper) would have made, so a failed one is made good, not undone:
  *  - its last job failed or stalled at the attempt cap: agent:needs-human goes on as agent:working comes off, so the
- *    cap still stops the issue until the owner removes agent:needs-human;
+ *    cap still stops the issue until the owner removes agent:needs-human (not when its last job never started: that is
+ *    no attempt, and the owner may have removed the label to allow this very try);
  *  - its last job was a task that finished done, and the issue has agent:ready without agent:review: that is the old
  *    approval (finish() clears it), not the owner's new request, so it comes off too;
  *  - otherwise only agent:working comes off.
@@ -556,7 +563,7 @@ export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], n
     seen.add(k);
     const j = last.get(k);
     const fails = j ? failedAttempts(jobs, j.repo, i.number) : 0;
-    if (j && (j.status === "stalled" || (j.status === "failed" && !j.launchFailed)) && fails >= maxAttempts)
+    if (j && !neverStarted(j) && (j.status === "stalled" || (j.status === "failed" && !j.launchFailed)) && fails >= maxAttempts)
       heals.push({ issue: i, add: i.labels.includes("agent:needs-human") ? [] : ["agent:needs-human"], remove: ["agent:working"], capped: { jobId: j.id, fails } });
     else if (j?.mode === "task" && j.status === "done" && i.labels.includes("agent:ready") && !i.labels.includes("agent:review"))
       heals.push({ issue: i, add: [], remove: ["agent:working", "agent:ready"] });
@@ -688,7 +695,8 @@ function neverSent(e: unknown): boolean {
  * - webhook-unsure: no answer after the POST went out (timeout, dropped connection). T3 may have started the thread,
  *   so the job stays launched and the reaper settles it.
  * - failed: the repo's label setup or the issue's label edit failed before the POST: no thread started.
- * A refused or failed launch is saved with launchFailed, so it never counts as an attempt.
+ * A refused or failed launch is saved with launchFailed, so it never counts as an attempt. Neither does one whose
+ * worker never claims it (neverStarted), which the reaper settles.
  */
 export type LaunchResult = "launched" | "webhook-refused" | "webhook-unsure" | "failed";
 
@@ -734,7 +742,8 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   const takePlanTurn = () => {
     if (l.mode !== "plan") return;
     rs.lastPlannedAt = now;
-    state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
+    const day = dayKey(new Date(now)); // the job's createdAt, so the reaper can give the slot back
+    state.plansByDay[day] = (state.plansByDay[day] ?? 0) + 1;
   };
   // No thread started, so this isn't an attempt (launchFailed: failedAttempts skips it): fail the job and free its issue.
   const fail = (msg: string, why: "refused" | "labels"): LaunchResult => {
@@ -777,7 +786,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     recordWebhookFailure(state, webhook, null, msg);
     if (neverSent(e)) return fail(msg, "refused");
     // The POST may have reached T3, and its worker may already have claimed the job with `job brief`. Leave the job
-    // and its label as they are: if no thread started, the reaper's launch timeout fails it as an ordinary attempt.
+    // and its label as they are: if no thread started, the reaper's launch timeout stalls it, without counting an attempt.
     takePlanTurn();
     const onDisk = loadJob(job.id);
     log(`launch of ${job.id}: no answer from the webhook (${msg}); ${onDisk?.status === "launched" ? "left launched for the reaper in case its thread never started" : `its worker already claimed it (${onDisk?.status ?? "gone"})`}`);
@@ -818,7 +827,12 @@ export function stallReason(job: Job, cfg: Config, now: number, resumed: number)
   return null;
 }
 
-/** Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. */
+/**
+ * Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. One that never started
+ * uses nothing up, since neither its issue nor its repo can be the cause: no attempt, agent:needs-human or comment, no
+ * plan cooldown, and its slot of the daily plan cap comes back. What bounds those launches is the backoff in
+ * src/startstreak.ts, and the workers-not-starting fault tells the owner.
+ */
 export function reap(cfg: Config, state: State, now: number, io: ReapIO = realReapIO) {
   const resumed = pumpResumed(state, now);
   for (const listed of (io.listJobs ?? listJobs)().filter((j) => ACTIVE.includes(j.status) && stallReason(j, cfg, now, resumed))) {
@@ -836,6 +850,19 @@ export function reap(cfg: Config, state: State, now: number, io: ReapIO = realRe
     } catch (e) {
       // The pump's sweep retries it every tick, and reports it if it stays stuck.
       log(`reap ${job.id}: workspace removal failed: ${(e as Error).message}`);
+    }
+    if (neverStarted(job)) {
+      if (job.mode === "plan") {
+        const day = dayKey(new Date(job.createdAt));
+        if (state.plansByDay[day]! > 0) state.plansByDay[day]!--;
+      }
+      try {
+        if (job.issue) io.editLabels(job.repo, job.issue, [], ["agent:working"]);
+      } catch (e) {
+        log(`reap ${job.id}: label update failed: ${(e as Error).message}`);
+      }
+      log(`reaped ${job.id}: ${reason}; not counted as an attempt`);
+      continue;
     }
     if (job.mode === "plan") repoState(state, job.repo).cooldownUntil = new Date(now + cfg.planCooldownHours * 3_600_000).toISOString();
     if (job.issue) {

@@ -37,13 +37,15 @@ let days: { oldDay: string; recentDay: string };
 let oldUnknown: string;
 let login: Record<string, Out & { jobs: Record<string, string>; launchLabels: string[] }>;
 let loginNow: number;
+type NotStarting = Out & { jobs: Record<string, string>; launched: string[] };
+let notStarting: Record<"steps" | "healed", NotStarting[]> & { modes: Record<string, { early: NotStarting; due: NotStarting }>; once: NotStarting; dryRun: NotStarting; now: number };
 let upkeep: Record<"first" | "second" | "third" | "dryRun" | "oneRepo" | "gone" | "failsAgain" | "works", Out> & { writes: string[]; now: number };
 beforeAll(() => {
   const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, oldUnknown, login, loginNow, upkeep, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, notStarting, login, loginNow, upkeep, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -452,10 +454,7 @@ describe("tickOnce: the machine was off or asleep (#122)", () => {
   });
   test("a launched job gets launchTimeoutMinutes from the resume", () => {
     expect(machineOff.map((o) => o.jobs[LAUNCHED])).toEqual(["launched", "launched", ...Array(6).fill("stalled")]);
-    expect(machineOff[2]!.reaped).toEqual([
-      `remove ${LAUNCHED}`, "labels o/c#5 + -agent:working",
-      `comment o/c#5 🤖 Agent job \`${LAUNCHED}\` stalled (its thread never started within 15 min). It will be retried.`,
-    ]);
+    expect(machineOff[2]!.reaped).toEqual([`remove ${LAUNCHED}`, "labels o/c#5 + -agent:working"]); // no attempt, so no comment (#139)
   });
   test("running jobs that never beat again are stalled once staleMinutes pass after the resume, with the usual effects", () => {
     for (const id of [RUN, PLAN]) expect(machineOff.map((o) => o.jobs[id!])).toEqual([...Array(7).fill("running"), "stalled"]);
@@ -731,6 +730,50 @@ describe("kickedAt", () => {
   });
   test("no KICK file gives 0", () => {
     expect(kickedAt(join(dir, "missing"))).toBe(0);
+  });
+});
+
+describe("tickOnce: T3 takes launches but no worker starts (#139)", () => {
+  const at = (min: number) => new Date(notStarting.now + min * 60_000).toISOString().slice(0, 16).replace("T", " ");
+  const HOLD = (n: string) => `holding launches: the last ${n} never started a worker in T3; `;
+  const WAITING = "waiting to see whether the one now launched does";
+
+  test("over 4 repos: full width until it's seen, then a hold, one probe, a hold while it's unclaimed, a longer hold, and full width after a claim", () => {
+    const s = notStarting.steps;
+    expect(s.map((o) => o.launched)).toEqual([["o/a#1", "o/b#2", "o/c#3"], [], [], ["o/a#1"], [], [], ["o/a#1"], ["o/b#2", "o/c#3"]]);
+    expect(s.map((o) => o.status!.decision)).toEqual([
+      "launched 3 job(s)",
+      `${HOLD("3 launches")}next probe at ${at(80)} UTC`, // all 3 reaped at +20 min
+      `${HOLD("3 launches")}next probe at ${at(80)} UTC`,
+      "launched 1 job(s) (one at a time, as a probe: the last 3 launches never started a worker in T3)",
+      `${HOLD("3 launches")}${WAITING}`,
+      `${HOLD("4 launches")}next probe at ${at(220)} UTC`, // reaped at +100 min
+      "launched 1 job(s) (one at a time, as a probe: the last 4 launches never started a worker in T3)",
+      "launched 2 job(s)", // the probe's worker claimed it and runs in the third slot
+    ]);
+    // The hold is logged, and no attempt, cap or comment came of any of it.
+    expect(s[1]!.log).toContain(`tick: ${s[1]!.status!.decision}`);
+    expect(JSON.stringify(s.map((o) => [o.labelEdits, o.comments, o.state!.repos]))).not.toMatch(/needs-human|cooldownUntil|stalled/);
+  });
+  test.each(["task", "implement", "plan"])("a %s job waits for the backoff and then goes out alone", (mode) => {
+    const { early, due } = notStarting.modes[mode]!;
+    expect(early).toMatchObject({ launches: [], launched: [] });
+    expect(early.status!.decision).toStartWith(HOLD("2 launches"));
+    expect(due.launches.flat().map((l) => l.mode)).toEqual([mode]);
+  });
+  test("after a single one the next pass launches just one, without a wait", () => {
+    expect(notStarting.once.launched).toEqual(["o/a#1"]);
+    expect(notStarting.once.status!.decision).toContain("as a probe: the last launch never started");
+  });
+  test("a dry run shows the hold too", () => {
+    expect(notStarting.dryRun.printed!.decision).toStartWith(HOLD("2 launches"));
+    expect(notStarting.dryRun.stateUnchanged).toBe(true);
+  });
+  test("the heal only takes agent:working off when the last job never started, whatever older attempts there are", () => {
+    const [never, claimed] = notStarting.healed;
+    expect(never).toMatchObject({ labelEdits: ["o/a#1 + -agent:working"], comments: [] });
+    expect(claimed!.labelEdits).toEqual(["o/a#1 +agent:needs-human -agent:working"]);
+    expect(claimed!.comments).toHaveLength(1);
   });
 });
 

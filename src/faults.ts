@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { basename } from "node:path";
 import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveCheckoutState } from "./livecheckout";
 import { pendingRetry, recheckNote, retryNote, short, type SelfUpdateState } from "./selfupdate";
+import { startStreak } from "./startstreak";
+import { neverStarted } from "./store";
 import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWorktree, TickFailure, UpkeepCheck, UpkeepFailure } from "./store";
 
 /**
@@ -15,7 +17,10 @@ import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWo
  *  - claude-login:     this machine's Claude sign-in has ended, so no worker can run and launches are held; a warning
  *                      from CLAUDE_LOGIN_WARN_HOURS before its end. A new `claude auth login` clears it
  *  - quota-unknown:    the quota feed has read `unknown` for an hour, so the pump runs one worker and plans nothing
- *  - repeated-stalls:  the reaper stalled 2+ jobs in the window, which usually means a broken worker setup
+ *  - workers-not-starting: T3 took the last NOT_STARTING_THRESHOLD or more launches but no worker started, so the pump
+ *                      launches one probe at a time, up to 2h apart (src/startstreak.ts). A job a worker claims clears it
+ *  - repeated-stalls:  the reaper stalled 2+ jobs in the window that a worker had started, which usually means a broken
+ *                      worker setup. Those that never started belong to workers-not-starting
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
  *  - self-update:      the live checkout's self-update failed and holds launches, was skipped (uncommitted changes,
  *                      diverged history), or has held launches for SELF_UPDATE_HOLD_MINUTES waiting for jobs to finish;
@@ -36,7 +41,7 @@ import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWo
  *                      gets past its label step clears it. Webhook refusals have their own banner and don't count
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "upkeep-failing" | "launch-failing";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "workers-not-starting" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "upkeep-failing" | "launch-failing";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -62,6 +67,8 @@ export const TICK_ERROR_MAX = 300;
 export const CLAUDE_LOGIN_WARN_HOURS = 72;
 /** The quota feed must have read `unknown` this long before it's a fault: one failed fetch isn't. */
 export const QUOTA_UNKNOWN_MINUTES = 60;
+/** This many launches in a row whose worker never started make a fault. */
+export const NOT_STARTING_THRESHOLD = 2;
 /** This many stalled jobs within the window make a fault. */
 export const STALLS_THRESHOLD = 2;
 /** The window stalls are counted in when the caller doesn't give one (the digest's default). */
@@ -208,9 +215,23 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
     });
   }
 
+  const streak = startStreak(inp.jobs, now);
+  if (streak && streak.count >= NOT_STARTING_THRESHOLD) {
+    out.push({
+      kind: "workers-not-starting",
+      title: `T3 accepts launches, but the last ${streak.count} never started a worker`,
+      detail: `None of the ${streak.count} launches since ${utc(streak.since)} started a worker; they don't count as attempts, and the pump now launches one job at a time as a probe; `
+        + (streak.waiting ? "one is out now, waiting for its worker to start"
+          : streak.probeAt > now ? `the next is due at ${utc(new Date(streak.probeAt).toISOString())}`
+          : "the next goes out on the next run that has a job to launch"),
+      action: "Open the newest \"Agent job\" thread in T3 to see why it didn't start; if its model is gone, recreate the webhook with `t3/recreate-agent-job.md`",
+      since: streak.since,
+    });
+  }
+
   const from = now - (inp.windowHours ?? STALLS_WINDOW_HOURS) * 60 * MIN;
   const stalled = inp.jobs
-    .filter((j) => j.status === "stalled" && j.finishedAt && Date.parse(j.finishedAt) >= from)
+    .filter((j) => j.status === "stalled" && !neverStarted(j) && j.finishedAt && Date.parse(j.finishedAt) >= from)
     .sort((a, b) => a.finishedAt!.localeCompare(b.finishedAt!));
   if (stalled.length >= STALLS_THRESHOLD) {
     out.push({
@@ -218,7 +239,7 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       title: `${stalled.length} jobs stalled in the last ${inp.windowHours ?? STALLS_WINDOW_HOURS}h`,
       detail: stalled.slice(-5).map((j) => `${j.id} (${j.repo}${j.issue ? `#${j.issue}` : ""}): ${clean(j.summary ?? "no reason recorded", 120)}`).join("; ")
         + (stalled.length > 5 ? `; and ${stalled.length - 5} earlier` : ""),
-      action: "Open one of their T3 threads to see why the worker stopped (T3 down, the webhook schedule broken, or the worker failing to start)",
+      action: "Open one of their T3 threads to see why the worker stopped (T3 down, a usage limit, or a crash)",
       since: stalled[0].finishedAt!,
     });
   }

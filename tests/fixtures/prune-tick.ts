@@ -26,7 +26,7 @@ const job = (id: string, status: Job["status"], days: number, over: Partial<Job>
   return j;
 };
 job("20261001-0000-implement-a-1-old1", "done", 31);
-job("20261001-0000-implement-a-1-old2", "stalled", 40); // a counted attempt: kept
+job("20261001-0000-implement-a-1-old2", "stalled", 40, { startedAt: ago(41) }); // a counted attempt: kept
 job("20261001-0000-implement-a-1-new1", "done", 2);
 job("20261001-0000-implement-a-1-runn", "running", 60, { finishedAt: undefined });
 const pass = { calls: 0 };
