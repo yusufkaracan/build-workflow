@@ -104,6 +104,11 @@ describe("readHandoff", () => {
     expect(began()).toBe("05");
     expect(began(at(3, "stalled"), at(4, "failed"))).toBe("03"); // an attempt that merged and then stalled
     expect(began(at(1, "stalled"), at(2, "done"), at(3, "stalled"))).toBe("03");
+    // It stalled, and finished done only after its retry was launched: still the same work.
+    expect(began(at(3, "done", { finishedAt: "2026-12-01T05:30:00.000Z" }))).toBe("03");
+    expect(began(at(3, "done", { finishedAt: "2026-12-01T04:30:00.000Z" }))).toBe("05");
+    // Weeks old: a done job after it may have been pruned since.
+    expect(workBegan(last, [job({ id: "old", status: "stalled", createdAt: "2026-11-10T00:00:00.000Z" }), last])).toBe(last.createdAt);
     expect(began(at(2, "done"), at(6, "done"), at(1, "stalled", { issue: 2 }), at(1, "stalled", { repo: "o/b" }))).toBe("05");
   });
 });

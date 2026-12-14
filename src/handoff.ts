@@ -33,13 +33,21 @@ export const needsHandoff = (j: Pick<Job, "issue" | "mode" | "status">): boolean
 const notePrefix = (id: string) => `🤖 Agent job \`${id}\` finished as `;
 
 /**
+ * How far back workBegan looks for earlier attempts. Well under the 30 days a `done` record is kept (src/prune.ts), so a
+ * failed attempt, kept longer, is never counted after the `done` job that followed it has been pruned.
+ */
+const SAME_WORK_MS = 14 * 86_400_000;
+
+/**
  * When the work that `job` ended began (ISO): the launch of the first job on its issue since the last one that finished
  * `done`, or its own. A merge from before that belongs to an earlier round of work: the owner has reopened the issue, or
- * taken agent:stacked off, since. One by an attempt that merged and then stalled is after it.
+ * taken agent:stacked off, since. One by an attempt that merged and then stalled is after it, also when that attempt
+ * finished `done` after all once `job` was launched.
  */
 export function workBegan(job: Job, jobs: Job[]): string {
-  const earlier = jobs.filter((j) => j.repo === job.repo && j.issue === job.issue && j.createdAt < job.createdAt);
-  const lastDone = earlier.filter((j) => j.status === "done").map((j) => j.createdAt).sort().at(-1) ?? "";
+  const from = Date.parse(job.createdAt) - SAME_WORK_MS;
+  const earlier = jobs.filter((j) => j.repo === job.repo && j.issue === job.issue && j.createdAt < job.createdAt && Date.parse(j.createdAt) >= from);
+  const lastDone = earlier.filter((j) => j.status === "done" && (j.finishedAt ?? j.createdAt) < job.createdAt).map((j) => j.createdAt).sort().at(-1) ?? "";
   return earlier.map((j) => j.createdAt).filter((at) => at > lastDone).sort()[0] ?? job.createdAt;
 }
 
