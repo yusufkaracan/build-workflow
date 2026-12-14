@@ -110,15 +110,15 @@ describe("pipelineFaults", () => {
     expect(kinds({ jobs: [never(10)] })).toEqual([]);
     const fault = {
       kind: "workers-not-starting",
-      title: "T3 accepts launches, but the last 2 never started a worker",
+      title: "The last 2 launches never started a worker in T3",
       detail: "None of the 2 launches since 2026-12-03 07:30 UTC started a worker; they don't count as attempts, and the pump now launches one job at a time as a probe; the next is due at 2026-12-03 09:20 UTC",
-      action: 'Open the newest "Agent job" thread in T3 to see why it didn\'t start; if its model is gone, recreate the webhook with `t3/recreate-agent-job.md`',
+      action: 'Open the newest "Agent job" thread in T3 to see why it didn\'t start; if its model is gone or there is no such thread, recreate the webhook with `t3/recreate-agent-job.md`',
       since: minAgo(90),
     };
     const fs = pipelineFaults({ ...healthy, jobs: two, excluded: (r) => r === "x/excluded" });
     expect(fs).toEqual([fault] as typeof fs); // not repeated-stalls too
     expect(JSON.stringify(fs)).not.toMatch(/:\/\/|excluded/);
-    expect(faultLines(fs)[0]).toStartWith("- 🛠 **Pipeline: T3 accepts launches, but the last 2 never started a worker.**");
+    expect(faultLines(fs)[0]).toStartWith("- 🛠 **Pipeline: The last 2 launches never started a worker in T3.**");
     const detail = (jobs: Job[], now = NOW) => pipelineFaults({ ...healthy, now, statusAt: new Date(now).toISOString(), jobs })[0]!.detail;
     expect(detail(two, NOW + 20 * 60_000)).toEndWith("the next goes out on the next run that has a job to launch");
     expect(detail([...two, job("probe", "launched", 0, { createdAt: minAgo(2), startedAt: undefined, finishedAt: undefined })])).toEndWith("one is out now, waiting for its worker to start");

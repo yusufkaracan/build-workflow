@@ -27,6 +27,11 @@ describe("startStreak (#139)", () => {
       expect(startStreak([never(40), never(200), claimed(100, status), never(70)], NOW)).toMatchObject({ count: 2, since: ago(70) });
     expect(startStreak([never(200), never(100), claimed(50, "running")], NOW)).toBeNull();
   });
+  test("a late claim of a job launched before them doesn't end it; one of a later launch does", () => {
+    const early = job("running", 101, { startedAt: ago(1) });
+    expect(startStreak([early, never(100), never(99)], NOW)).toMatchObject({ count: 2 });
+    expect(startStreak([early, never(100), never(99), claimed(10, "running")], NOW)).toBeNull();
+  });
   test("a refused launch in between neither ends nor lengthens it", () => {
     expect(startStreak([never(90), job("failed", 60, { launchFailed: true, finishedAt: ago(60) }), never(40)], NOW)).toMatchObject({ count: 2 });
   });

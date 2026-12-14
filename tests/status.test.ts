@@ -121,7 +121,7 @@ describe("agentctl status: faults and holds", () => {
     const { faults } = localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {} } as any, jobs: () => jobs as any, ciBlocked: () => ({}), now: NOW });
     expect(signalLines(sig({ faults }))).toEqual([
       "faults:",
-      "  T3 accepts launches, but the last 2 never started a worker — Open the newest \"Agent job\" thread in T3 to see why it didn't start; if its model is gone, recreate the webhook with `t3/recreate-agent-job.md`",
+      "  The last 2 launches never started a worker in T3 — Open the newest \"Agent job\" thread in T3 to see why it didn't start; if its model is gone or there is no such thread, recreate the webhook with `t3/recreate-agent-job.md`",
     ]);
   });
 

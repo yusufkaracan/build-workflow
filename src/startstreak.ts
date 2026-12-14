@@ -1,9 +1,10 @@
 import { neverStarted, type Job } from "./store";
 
 /**
- * Launches in a row that T3 accepted but whose worker never started (store.ts neverStarted): the provider is broken in
- * T3, or the "Agent job" schedule's model is gone. The pump then launches one probe at a time with growing waits, and
- * src/faults.ts raises `workers-not-starting`. Worked out from the job records alone, so a claimed job ends it.
+ * Launches in a row that T3 accepted (or didn't answer) but whose worker never started (store.ts neverStarted): usually
+ * the provider is broken in T3, or the "Agent job" schedule's model is gone. The pump then launches one probe at a time
+ * with growing waits, and src/faults.ts raises `workers-not-starting`. Worked out from the job records alone. The next
+ * launch that is claimed ends it; a claim of one launched before them doesn't, since T3 failed to start those after it.
  */
 export type StartStreak = {
   count: number;

@@ -17,8 +17,9 @@ import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWo
  *  - claude-login:     this machine's Claude sign-in has ended, so no worker can run and launches are held; a warning
  *                      from CLAUDE_LOGIN_WARN_HOURS before its end. A new `claude auth login` clears it
  *  - quota-unknown:    the quota feed has read `unknown` for an hour, so the pump runs one worker and plans nothing
- *  - workers-not-starting: T3 took the last NOT_STARTING_THRESHOLD or more launches but no worker started, so the pump
- *                      launches one probe at a time, up to 2h apart (src/startstreak.ts). A job a worker claims clears it
+ *  - workers-not-starting: no worker claimed any of the last NOT_STARTING_THRESHOLD or more launches (T3 took them, or
+ *                      didn't answer), so the pump launches one probe at a time, up to 2h apart (src/startstreak.ts). A
+ *                      later launch that a worker claims clears it
  *  - repeated-stalls:  the reaper stalled 2+ jobs in the window that a worker had started, which usually means a broken
  *                      worker setup. Those that never started belong to workers-not-starting
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
@@ -219,12 +220,12 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
   if (streak && streak.count >= NOT_STARTING_THRESHOLD) {
     out.push({
       kind: "workers-not-starting",
-      title: `T3 accepts launches, but the last ${streak.count} never started a worker`,
+      title: `The last ${streak.count} launches never started a worker in T3`,
       detail: `None of the ${streak.count} launches since ${utc(streak.since)} started a worker; they don't count as attempts, and the pump now launches one job at a time as a probe; `
         + (streak.waiting ? "one is out now, waiting for its worker to start"
           : streak.probeAt > now ? `the next is due at ${utc(new Date(streak.probeAt).toISOString())}`
           : "the next goes out on the next run that has a job to launch"),
-      action: "Open the newest \"Agent job\" thread in T3 to see why it didn't start; if its model is gone, recreate the webhook with `t3/recreate-agent-job.md`",
+      action: "Open the newest \"Agent job\" thread in T3 to see why it didn't start; if its model is gone or there is no such thread, recreate the webhook with `t3/recreate-agent-job.md`",
       since: streak.since,
     });
   }
