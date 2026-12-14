@@ -27,7 +27,7 @@ export type DoctorIO = {
   loadConfig(): Config;
   exists(path: string): boolean;
   readWebhook(): string | null;
-  loadState(): Pick<State, "webhookError" | "selfUpdate" | "repoCache" | "quotaUnknownSince" | "stuckWorktrees" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "claudeLogin"> & { repos?: State["repos"] };
+  loadState(): Pick<State, "webhookError" | "selfUpdate" | "repoCache" | "quotaUnknownSince" | "stuckWorktrees" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "claudeLogin" | "upkeepFailures"> & { repos?: State["repos"] };
   readProxyKey(): string | null;
   fetch(url: string, init: { headers: Record<string, string>; signal: AbortSignal }): Promise<{ ok: boolean; status: number }>;
   fetchQuota(cfg: Config): Promise<Pick<QuotaView, "state" | "detail">>;

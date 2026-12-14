@@ -2,7 +2,8 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PATHS, type Config } from "./config";
-import { graphql, prsForHead, prView } from "./github";
+import { firstErrorLine, type UpkeepReport } from "./faults";
+import { dataOf, failedBlocks, graphql, prsForHead, prView, type GraphqlResult } from "./github";
 import { run, runOk } from "./sh";
 import { assertNotSelf } from "./repos";
 import { updateJob, type Job } from "./store";
@@ -209,11 +210,67 @@ export function parseUmbrellaFacts(node: any): UmbrellaFacts | null {
   };
 }
 
-/** Umbrella facts for several repos in one GraphQL call; a repo GitHub returned nothing for maps to null. */
-export function readUmbrellaFacts(slugs: string[], cfg: Config): (UmbrellaFacts | null)[] {
+/** Why one repo's umbrella facts couldn't be read. Nothing may be written from them. */
+export type UnreadFacts = { unread: string };
+
+/**
+ * What umbrella bookkeeping talks to outside this module: GitHub's GraphQL API and edits, and the clone's count of
+ * commits the stack has on top of the default branch. Tests swap these out (tests/umbrella.test.ts).
+ */
+export type UmbrellaIO = {
+  graphql: (query: string) => GraphqlResult;
+  closeIssue: (slug: string, number: number, comment: string) => void;
+  /** Commits on the stack that aren't on `def`; 0 when there is no stack branch. */
+  stackAhead: (slug: string, def: string, cfg: Config) => number;
+  /** The open vision issue's number, if there is one. */
+  visionIssue: (slug: string) => number | undefined;
+  editPr: (slug: string, number: number, title: string, body: string) => void;
+  /** Opens a PR from `head` into `base` and returns its URL. */
+  createPr: (slug: string, base: string, head: string, title: string, body: string) => string;
+};
+
+/** runOk for `gh` commands that carry a comment or a title: those stay out of the error, which is cut to its first chars where it's shown. */
+const ghOk = (what: string, cmd: string[], input?: string): string => {
+  const r = run(cmd, { input, cwd: tmpdir() });
+  if (r.code !== 0) throw new Error(`${what} failed (${r.code}): ${(r.stderr || r.stdout).trim()}`);
+  return r.stdout;
+};
+
+export const realUmbrellaIO: UmbrellaIO = {
+  graphql: (query) => graphql(query),
+  closeIssue: (slug, number, comment) =>
+    void ghOk(`gh issue close ${number}`, ["gh", "issue", "close", String(number), "--repo", slug, "--reason", "completed", "--comment", comment]),
+  stackAhead: (slug, def, cfg) => {
+    const clone = ensureClone(slug, cfg);
+    return remoteHas(clone, cfg.stackBranch) ? count(clone, `origin/${def}..origin/${cfg.stackBranch}`) : 0;
+  },
+  visionIssue: (slug) =>
+    JSON.parse(runOk(["gh", "issue", "list", "--repo", slug, "--label", "agent:vision", "--state", "open", "--json", "number", "--limit", "1"]))[0]?.number,
+  editPr: (slug, number, title, body) =>
+    void ghOk(`gh pr edit ${number}`, ["gh", "pr", "edit", String(number), "--repo", slug, "--title", title, "--body-file", "-"], body),
+  createPr: (slug, base, head, title, body) =>
+    ghOk("gh pr create", ["gh", "pr", "create", "--repo", slug, "--base", base, "--head", head, "--title", title, "--body-file", "-"], body).trim(),
+};
+
+/**
+ * Umbrella facts for several repos in one GraphQL call, as strict as the Roadmap's reads: an umbrella body written from
+ * a list GitHub didn't return would drop issues, and merging it wouldn't close them. No data, or an error that can't be
+ * placed in one repo's block, throws with GitHub's message. A repo whose block has an error, or lacks one of its lists,
+ * comes back as unread with the reason; the others are unaffected.
+ */
+export function readUmbrellaFacts(slugs: string[], cfg: Config, gql: UmbrellaIO["graphql"] = realUmbrellaIO.graphql): (UmbrellaFacts | UnreadFacts)[] {
   if (!slugs.length) return [];
-  const { data } = graphql(umbrellaFactsQuery(slugs, cfg.stackBranch));
-  return slugs.map((_, i) => parseUmbrellaFacts(data?.[`r${i}`]));
+  const res = gql(umbrellaFactsQuery(slugs, cfg.stackBranch));
+  const data = dataOf(res, "umbrella read");
+  const failed = failedBlocks(res.errors);
+  if (failed.all) throw new Error(`umbrella read failed: ${failed.all}`);
+  return slugs.map((_, i) => {
+    const node = data[`r${i}`];
+    if (failed.repos.has(i)) return { unread: failed.repos.get(i)! };
+    if (!node) return { unread: "no data for the repo" };
+    const missing = ["labeled", "umbrellas", "stackMerged"].filter((l) => !Array.isArray(node[l]?.nodes) || node[l].nodes.includes(null));
+    return missing.length ? { unread: `GitHub returned no complete ${missing.join(", ")} list` } : parseUmbrellaFacts(node)!;
+  });
 }
 
 const lastMerged = (f: UmbrellaFacts) => f.umbrellas.find((u) => u.state === "MERGED" && u.mergedAt);
@@ -251,15 +308,17 @@ export function missingFromUmbrella(body: string, entries: { number: number }[])
   return entries.map((e) => e.number).filter((n) => !listed.has(n));
 }
 
-/** Create or refresh the umbrella PR (stack -> default) listing every stacked improvement. */
-export function ensureUmbrella(slug: string, def: string, cfg: Config, facts?: UmbrellaFacts): { number: number; url: string; created: boolean; stacked: number } | null {
-  const clone = ensureClone(slug, cfg);
+/**
+ * Create or refresh the umbrella PR (stack -> default) listing every stacked improvement. Its whole body comes from the
+ * facts, so facts that couldn't be read in full throw, and the PR stays as it is.
+ */
+export function ensureUmbrella(slug: string, def: string, cfg: Config, facts?: UmbrellaFacts, io: UmbrellaIO = realUmbrellaIO): { number: number; url: string; created: boolean; stacked: number } | null {
   const stack = cfg.stackBranch;
-  if (!remoteHas(clone, stack) || count(clone, `origin/${def}..origin/${stack}`) === 0) return null;
-  const f = facts ?? readUmbrellaFacts([slug], cfg)[0];
-  if (!f) throw new Error(`GitHub returned nothing for ${slug}`);
+  if (io.stackAhead(slug, def, cfg) === 0) return null;
+  const f = facts ?? readUmbrellaFacts([slug], cfg, io.graphql)[0]!;
+  if ("unread" in f) throw new Error(`umbrella PR of ${slug} left as is, its stack couldn't be read: ${f.unread}`);
   const stacked = umbrellaEntries(f);
-  const vision = JSON.parse(runOk(["gh", "issue", "list", "--repo", slug, "--label", "agent:vision", "--state", "open", "--json", "number", "--limit", "1"]))[0];
+  const vision = io.visionIssue(slug);
   const body = [
     `Improvements made by the build-workflow improvement agent. Each one was filed as an issue, implemented in its own PR into \`${stack}\`, reviewed by a second model, and verified before it was stacked here.`,
     "",
@@ -268,48 +327,50 @@ export function ensureUmbrella(slug: string, def: string, cfg: Config, facts?: U
     "## Stacked improvements",
     ...(stacked.length ? stacked.map((i) => `- Closes #${i.number} — ${i.title}`) : ["- (none labeled yet)"]),
     "",
-    vision ? `Vision and roadmap: #${vision.number}` : "",
+    vision ? `Vision and roadmap: #${vision}` : "",
     "",
     "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
   ].join("\n");
   const title = `🤖 Agent improvements (${stacked.length} stacked)`;
   const open = f.umbrellas.find((u) => u.state === "OPEN");
   if (open) {
-    runOk(["gh", "pr", "edit", String(open.number), "--repo", slug, "--title", title, "--body-file", "-"], { input: body, cwd: tmpdir() });
+    io.editPr(slug, open.number, title, body);
     return { number: open.number, url: open.url, created: false, stacked: stacked.length };
   }
-  const url = runOk(["gh", "pr", "create", "--repo", slug, "--base", def, "--head", stack, "--title", title, "--body-file", "-"], {
-    input: body,
-    cwd: tmpdir(),
-  }).trim();
+  const url = io.createPr(slug, def, stack, title, body);
   return { number: Number(url.split("/").pop()), url, created: true, stacked: stacked.length };
 }
 
 /**
  * Pump step: keep umbrella PRs in line with what's stacked. Refreshes an open umbrella whose body misses
- * a stacked issue, and closes stacked issues an already-merged umbrella should have closed.
+ * a stacked issue, and closes stacked issues an already-merged umbrella should have closed. A repo whose facts couldn't
+ * be read is reported and left alone. `report` gets each repo's outcome: its error, or null when its check worked. A
+ * read that fails for every repo throws, with nothing reported.
  */
-export function reconcileUmbrellas(repos: { slug: string; defaultBranch: string }[], cfg: Config, dryRun = false): string[] {
-  const facts = readUmbrellaFacts(repos.map((r) => r.slug), cfg);
+export function reconcileUmbrellas(repos: { slug: string; defaultBranch: string }[], cfg: Config, dryRun = false, io: UmbrellaIO = realUmbrellaIO, report: UpkeepReport = () => {}): string[] {
+  const facts = readUmbrellaFacts(repos.map((r) => r.slug), cfg, io.graphql);
   const out: string[] = [];
   repos.forEach((r, i) => {
-    const f = facts[i];
-    if (!f) return;
+    const f = facts[i]!;
     try {
+      if ("unread" in f) throw new Error(`left as is, its stack couldn't be read: ${f.unread}`);
       for (const l of landedIssues(f)) {
+        if (!dryRun)
+          io.closeIssue(r.slug, l.number,
+            `🤖 This landed on \`${r.defaultBranch}\` when umbrella PR #${l.umbrella} merged (it was stacked via #${l.pr}). The umbrella didn't list it, so GitHub didn't close it; closing it now.`);
         out.push(`${r.slug}#${l.number}: closed, landed with umbrella #${l.umbrella}`);
-        if (dryRun) continue;
-        runOk(["gh", "issue", "close", String(l.number), "--repo", r.slug, "--reason", "completed", "--comment",
-          `🤖 This landed on \`${r.defaultBranch}\` when umbrella PR #${l.umbrella} merged (it was stacked via #${l.pr}). The umbrella didn't list it, so GitHub didn't close it; closing it now.`]);
       }
       const open = f.umbrellas.find((u) => u.state === "OPEN");
       const missing = open ? missingFromUmbrella(open.body, umbrellaEntries(f)) : [];
       if (open && missing.length) {
+        if (!dryRun) ensureUmbrella(r.slug, r.defaultBranch, cfg, f, io);
         out.push(`${r.slug}: umbrella #${open.number} refreshed to add ${missing.map((n) => `#${n}`).join(", ")}`);
-        if (!dryRun) ensureUmbrella(r.slug, r.defaultBranch, cfg, f);
       }
+      report(r.slug, null);
     } catch (e) {
-      out.push(`${r.slug}: umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
+      const error = firstErrorLine((e as Error).message);
+      out.push(`${r.slug}: umbrella check failed: ${error}`);
+      report(r.slug, error);
     }
   });
   return out;

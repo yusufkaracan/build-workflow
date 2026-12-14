@@ -116,6 +116,16 @@ describe("agentctl status: faults and holds", () => {
     expect(localSignals({ ...inp, excluded: (r: string) => r === "octo/app" }).faults).toEqual([]);
   });
 
+  test("localSignals: upkeep that has failed for 3 hours lists upkeep-failing under faults, unless the repo is excluded", () => {
+    const failure = { since: minsAgo(180), lastAt: minsAgo(5), count: 18, error: "umbrella read returned no data: HTTP 401: Bad credentials" };
+    const inp = { status: () => ({ at: minsAgo(5) }), state: { repos: {}, upkeepFailures: { umbrella: { "octo/app": failure } } } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW };
+    expect(signalLines(sig({ faults: localSignals(inp).faults }))).toEqual([
+      "faults:",
+      "  The umbrella PR check for octo/app keeps failing — Run `gh auth status`, then `gh auth login` if its token is expired or revoked",
+    ]);
+    expect(localSignals({ ...inp, excluded: (r: string) => r === "octo/app" }).faults).toEqual([]);
+  });
+
   test("localSignals: failing ticks list tick-failing under faults, not pump-not-ticking", () => {
     const tickFailure = { since: minsAgo(50), lastAt: minsAgo(5), count: 5, error: "gh: HTTP 401: Bad credentials" };
     const { faults } = localSignals({ status: () => ({ at: minsAgo(50) }), state: { repos: {}, tickFailure } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW });

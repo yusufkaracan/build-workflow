@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { faultLines } from "../src/digest";
 import {
-  codexReviewErrorText, DECISION_RETRY_MINUTES, firstErrorLine, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure,
+  codexReviewErrorText, DECISION_RETRY_MINUTES, firstErrorLine, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure, trackUpkeep,
   type FaultInput,
 } from "../src/faults";
-import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "../src/store";
+import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure, UpkeepFailure } from "../src/store";
 
 const NOW = Date.parse("2026-12-03T09:00:00Z");
 const minAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
@@ -442,6 +442,81 @@ describe("trackTickFailure (the pump's bookkeeping)", () => {
     expect(s.tickFailure!.error).toStartWith("HTTP 403 (<url> request ID FFF");
     expect(s.tickFailure!.error).toHaveLength(TICK_ERROR_MAX);
     expect(s.tickFailure!.error).not.toContain("://");
+  });
+});
+
+describe("upkeep-failing", () => {
+  const uf = (sinceMin: number, over: Partial<UpkeepFailure> = {}): UpkeepFailure => ({ since: minAgo(sinceMin), lastAt: minAgo(5), count: 18, error: "umbrella read returned no data: gh: API rate limit exceeded", ...over });
+
+  test("only once a check has kept failing for 3 hours, and at least 3 times", () => {
+    expect(kinds({ upkeepFailures: { umbrella: { "o/a": uf(179) } } })).toEqual([]);
+    expect(kinds({ upkeepFailures: { umbrella: { "o/a": uf(180) } } })).toEqual(["upkeep-failing"]);
+    // One or two failures before the machine was off for the night aren't a check that keeps failing.
+    expect(kinds({ upkeepFailures: { umbrella: { "o/a": uf(600, { count: 2 }) } } })).toEqual([]);
+    expect(kinds({ upkeepFailures: { umbrella: { "o/a": uf(600, { count: 3 }) } } })).toEqual(["upkeep-failing"]);
+    expect(kinds({ upkeepFailures: { roadmap: { "o/a": uf(600, { since: "garbage" }) } } })).toEqual([]);
+    expect(kinds({ upkeepFailures: {} })).toEqual([]);
+  });
+
+  test("one warning per check, naming its repos, what is affected and what to do by the error", () => {
+    const fs = pipelineFaults({ ...healthy, upkeepFailures: {
+      umbrella: { "o/b": uf(200), "o/a": uf(300, { error: "gh issue close 8 failed (1): HTTP 502" }), "o/new": uf(10) },
+      roadmap: { "o/a": uf(240, { error: "" }) },
+    } });
+    expect(fs).toHaveLength(2);
+    expect(fs[0]).toMatchObject({ kind: "upkeep-failing", severity: "warn", since: minAgo(300), title: "The umbrella PR check for 2 repos keeps failing", action: "See `~/.agent-workflow/logs/pump.log` for the failing step" });
+    expect(fs[0].detail).toStartWith("o/a since 2026-12-03 04:00 UTC (18 times, the last at 2026-12-03 08:55 UTC): gh issue close 8 failed (1): HTTP 502; o/b since 2026-12-03 05:40 UTC");
+    expect(fs[0].detail).toContain("count toward the stack cap");
+    expect(fs[0].detail).not.toContain("o/new");
+    expect(fs[1]).toMatchObject({ title: "The Roadmap check for o/a keeps failing", since: minAgo(240) });
+    expect(fs[1].detail).toContain("no error recorded");
+    const [rate] = pipelineFaults({ ...healthy, upkeepFailures: { umbrella: { "o/b": uf(200) } } });
+    expect(rate.action).toStartWith("GitHub is rate-limiting");
+  });
+
+  test("faultsFrom reads state's upkeepFailures, leaves out excluded repos, and the digest marks it as a warning", () => {
+    const state = { upkeepFailures: { roadmap: { "o/a": uf(200) } } };
+    const fs = faultsFrom({ at: minAgo(5) }, state, [], NOW);
+    expect(faultLines(fs)[0]).toStartWith("- ⚠️ **Pipeline: The Roadmap check for o/a keeps failing.** o/a since");
+    expect(faultsFrom({ at: minAgo(5) }, state, [], NOW, undefined, (r) => r === "o/a")).toEqual([]);
+  });
+});
+
+describe("trackUpkeep (the pump's bookkeeping)", () => {
+  const M = 60_000;
+  const track = (s: Pick<State, "upkeepFailures">, check: "umbrella" | "roadmap", outcomes: Record<string, string | null>, ago: number, repos = ["o/a", "o/b"]) =>
+    trackUpkeep(s, check, repos, new Map(Object.entries(outcomes)), NOW - ago * M);
+
+  test("keeps since per check and repo, counts up, clears a repo whose check works, and leaves one without an outcome", () => {
+    const s: Pick<State, "upkeepFailures"> = {};
+    track(s, "umbrella", { "o/a": "boom", "o/b": "boom" }, 30);
+    track(s, "roadmap", { "o/a": null, "o/b": "bad" }, 30);
+    track(s, "umbrella", { "o/a": "later" }, 20);
+    expect(s.upkeepFailures).toEqual({
+      umbrella: { "o/a": { since: minAgo(30), lastAt: minAgo(20), count: 2, error: "later" }, "o/b": { since: minAgo(30), lastAt: minAgo(30), count: 1, error: "boom" } },
+      roadmap: { "o/b": { since: minAgo(30), lastAt: minAgo(30), count: 1, error: "bad" } },
+    });
+    track(s, "umbrella", { "o/a": null, "o/b": null }, 10);
+    expect(Object.keys(s.upkeepFailures!)).toEqual(["roadmap"]);
+    track(s, "roadmap", { "o/b": null }, 0);
+    expect("upkeepFailures" in s).toBe(false);
+  });
+
+  test("drops a repo that's no longer eligible, and starts over when it's back", () => {
+    const s: Pick<State, "upkeepFailures"> = {};
+    track(s, "umbrella", { "o/a": "boom", "o/b": "boom" }, 30);
+    track(s, "umbrella", { "o/a": "boom" }, 20, ["o/a"]);
+    expect(Object.keys(s.upkeepFailures!.umbrella!)).toEqual(["o/a"]);
+    track(s, "umbrella", { "o/a": "boom", "o/b": "boom" }, 10);
+    expect(s.upkeepFailures!.umbrella!["o/b"]).toMatchObject({ since: minAgo(10), count: 1 });
+  });
+
+  test("keeps the error's first line without URLs or credentials", () => {
+    const s: Pick<State, "upkeepFailures"> = {};
+    track(s, "umbrella", { "o/a": "HTTP 401 (https://api.github.com/graphql) token=MARKERsecret ghp_abcdefghijkl1234\nmore" }, 0);
+    const { error } = s.upkeepFailures!.umbrella!["o/a"];
+    expect(error).toStartWith("HTTP 401 (<url>");
+    expect(error).not.toMatch(/:\/\/|MARKER|ghp_|more/);
   });
 });
 
