@@ -45,7 +45,10 @@ const io: FinishIO = {
     calls.push({ job: current, call: `settleDecisions ${repo} [${handled.join(",")}] ${by}` });
     return { handled, left: [9] };
   },
-  reconcileVision: (repo) => void calls.push({ job: current, call: `reconcileVision ${repo}` }),
+  reconcileVision: (repo) => {
+    calls.push({ job: current, call: `reconcileVision ${repo}` });
+    if (current === "vision-unreadable") throw new Error("gh issue list failed (1): HTTP 502: Bad Gateway");
+  },
   // The labels on each o/t task issue when its job finishes; any other issue can't be read.
   issueView: (repo, n) => {
     calls.push({ job: current, call: `view ${repo}#${n}` });
@@ -118,6 +121,9 @@ job("rm-fails", "running", { issue: 16 });
 run("rm-fails", "done", "stacked anyway");
 job("rm-fails-plan", "running", { mode: "plan", repo: "o/p4" });
 run("rm-fails-plan", "blocked", "filed one", [30]);
+// The vision issue can't be read when the job finishes.
+job("vision-unreadable", "running", { issue: 17 });
+run("vision-unreadable", "done", "stacked");
 
 out.repos = loadState().repos;
 out.log = existsSync(join(PATHS.logs, "pump.log")) ? readFileSync(join(PATHS.logs, "pump.log"), "utf8") : "";

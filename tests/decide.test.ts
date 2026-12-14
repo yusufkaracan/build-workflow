@@ -3,11 +3,17 @@ import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
+import type { DecideResult } from "../src/decisions";
 
 // `decide` and syncAnswers run for real in their own process (tests/fixtures/decide-retry.ts), against a fake `gh`
 // (tests/fixtures/fake-gh.ts) first on PATH, so the retry goes through every GitHub step `decide` takes.
 type Pass = { recorded: string[]; pending: string[]; state: Record<string, any>; gh: { calls: string[]; lockedCalls?: string[]; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }> } };
-let out: Record<"first" | "early" | "retry", Pass> & { changed: Record<"first" | "early" | "retry", Pass>; stale: string; reconciled: string };
+type Scenario = Record<"first" | "early" | "retry", Pass> & { digest: { error: string | null; result?: DecideResult; gh: Pass["gh"]; pending: string[] } | null };
+type Name = "changed" | "blockedRead" | "visionRead" | "secondRead" | "blockedNote" | "digestAnswer" | "digestLater" | "noSuchBlocked" | "noVision";
+let out: Scenario & Record<Name, Scenario> & { stale: string; reconciled: string; reconcileError: string | null; log: string };
+const NOTE = "Owner decision on #7 (Ship it?): A: Yes.";
+const decided = (pass: Pass) => pass.gh.issues["1"].body.match(/you decided \(#7\)/g)?.length ?? 0;
+const notes = (gh: Pass["gh"]) => gh.issues["8"].comments.map((c) => c.body);
 beforeAll(() => {
   const bin = mkdtempSync(join(tmpdir(), "fake-gh-bin-"));
   writeFileSync(join(bin, "gh"), `#!/bin/sh\nexec "${process.execPath}" "${join(REPO_ROOT, "tests", "fixtures", "fake-gh.ts")}" "$@"\n`);
@@ -47,7 +53,7 @@ describe("decide, retried by syncAnswers after a later step failed", () => {
   });
 
   test("no GitHub call runs while decisions.json's lock is held", () => {
-    for (const pass of [out.first, out.retry, out.changed.first, out.changed.retry]) {
+    for (const pass of [out, out.changed, out.blockedRead, out.visionRead, out.blockedNote, out.digestLater].flatMap((s) => [s.first, s.retry])) {
       expect(pass.gh.calls.length).toBeGreaterThan(0);
       expect(pass.gh).not.toHaveProperty("lockedCalls");
     }
@@ -69,5 +75,102 @@ describe("decide, retried by syncAnswers after a later step failed", () => {
     expect(out.stale).toContain("you decided (#7):** Ship it? → **A: Yes.**");
     expect(out.reconciled.match(/you decided \(#7\)/g)).toHaveLength(1);
     expect(out.reconciled).toContain("you decided (#7):** Ship it? → **B: No.**");
+  });
+});
+
+describe("decide, when a GitHub call before the close fails", () => {
+  /** The failed pass left the decision open with its failure recorded, and the retry recorded everything once. */
+  const retried = (s: Scenario, error: string) => {
+    expect(s.first.recorded).toEqual([]);
+    expect(s.first.gh.issues["7"].state).toBe("OPEN");
+    expect(s.first.gh.issues["8"].labels).toEqual(["agent:needs-human"]);
+    expect(s.first.state.decisionFailures["o/a#7"].count).toBe(1);
+    expect(s.first.state.decisionFailures["o/a#7"].error).toContain(error);
+    expect(s.first.state.decisionFailures["o/a#7"].error).toContain("HTTP 502: Bad Gateway");
+    expect(s.early.gh.calls).toEqual(s.first.gh.calls);
+
+    expect(s.retry.recorded).toEqual(["o/a#7"]);
+    expect(s.retry.state.decisionFailures).toBeUndefined();
+    expect(s.retry.gh.issues["7"].state).toBe("CLOSED");
+    expect(s.retry.gh.issues["8"].labels).toEqual([]);
+    expect(notes(s.retry.gh)).toEqual([NOTE]);
+    expect(decided(s.retry)).toBe(1);
+    expect(s.retry.pending).toEqual(["A: Yes."]);
+  };
+
+  test("a blocked issue that can't be read is unblocked by the retry", () => {
+    retried(out.blockedRead, "can't read o/a#8");
+    expect(notes(out.blockedRead.first.gh)).toEqual([]);
+  });
+
+  test("no blocked issue is released until every one of them was read and has its note", () => {
+    retried(out.secondRead, "can't read o/a#9"); // #8 keeps agent:needs-human until the retry
+    expect(notes(out.secondRead.first.gh)).toEqual([NOTE]);
+    const second = out.secondRead.retry.gh.issues["9"];
+    expect(second.labels).toEqual([]);
+    expect(second.comments.map((c) => c.body)).toEqual([NOTE]);
+    // The other open decisions are searched right before the labels go, so one filed meanwhile still holds its issues.
+    const steps = out.secondRead.retry.gh.calls.slice(out.secondRead.first.gh.calls.length).filter((c) => /^(search|issue (comment|edit) [89])/.test(c)).map((c) => c.split(" ").slice(0, 3).join(" "));
+    expect(steps).toEqual(["issue comment 9", expect.stringMatching(/^search issues/), "issue edit 8", "issue edit 9"]);
+  });
+
+  test("a vision issue that can't be read gets the decision from the retry", () => {
+    retried(out.visionRead, "gh issue list");
+    expect(decided(out.visionRead.first)).toBe(0);
+    expect(notes(out.visionRead.first.gh)).toEqual([]);
+  });
+
+  test("a note that fails to post on the blocked issue is posted by the retry", () => {
+    retried(out.blockedNote, "comment on o/a#8 failed");
+    expect(notes(out.blockedNote.first.gh)).toEqual([]);
+  });
+
+  test("a digest answer that can't be posted on the decision issue changes nothing else", () => {
+    const { digest, first } = out.digestAnswer;
+    expect(digest!.error).toStartWith("comment on o/a#7 failed: HTTP 502: Bad Gateway. Nothing was recorded");
+    expect(digest!.error).toContain('run `agentctl decide o/a#7 "<your answer>"`'); // not a digest number, which may mean another decision by now
+    expect(digest!.gh.calls).toEqual(["issue view 7", "issue comment 7"]);
+    expect(digest!.gh.issues["7"]).toMatchObject({ state: "OPEN", comments: [] });
+    expect(digest!.gh.issues["8"]).toMatchObject({ labels: ["agent:needs-human"], comments: [] });
+    // The answer never reached GitHub, so the pump has nothing to record.
+    expect(first.recorded).toEqual([]);
+    expect(first.pending).toEqual([]);
+  });
+
+  test("a digest answer whose later step failed is finished by the next sync from its comment, not posted again", () => {
+    const { digest, first } = out.digestLater;
+    expect(digest!.error).toContain("can't read o/a#8");
+    expect(digest!.gh.issues["7"].state).toBe("OPEN");
+    expect(digest!.gh.issues["7"].comments).toHaveLength(1);
+    expect(first.recorded).toEqual(["o/a#7"]);
+    expect(first.gh.issues["7"].state).toBe("CLOSED");
+    expect(first.gh.issues["7"].comments).toEqual(digest!.gh.issues["7"].comments);
+    expect(first.gh.issues["8"].labels).toEqual([]);
+    expect(notes(first.gh)).toEqual([NOTE]);
+    expect(decided(first)).toBe(1);
+    expect(first.pending).toEqual(["A: Yes."]);
+  });
+
+  test("a number under ## Blocks that doesn't exist is logged and skipped, and the rest is still done", () => {
+    const { first } = out.noSuchBlocked;
+    expect(first.recorded).toEqual(["o/a#7"]);
+    expect(first.gh.issues["7"].state).toBe("CLOSED");
+    expect(first.gh.calls).not.toContain("issue comment 99");
+    expect(first.gh.issues["8"].labels).toEqual([]);
+    expect(notes(first.gh)).toEqual([NOTE]);
+    expect(out.log).toContain('decision o/a#7: skipped #99 under "## Blocks": o/a has no such issue');
+  });
+
+  test("a repo with no open vision issue still gets its answer recorded, with a note saying so", () => {
+    const { error, result, gh, pending } = out.noVision.digest!;
+    expect(error).toBeNull();
+    expect(result).toMatchObject({ ref: "o/a#7", answer: "A: Yes.", unblocked: [8], note: "no open vision issue to record it in" });
+    expect(gh.issues["7"].state).toBe("CLOSED");
+    expect(notes(gh)).toEqual([NOTE]);
+    expect(pending).toEqual(["A: Yes."]);
+  });
+
+  test("reconcileVision throws when the vision issue can't be read", () => {
+    expect(out.reconcileError).toContain("HTTP 502: Bad Gateway");
   });
 });

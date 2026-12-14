@@ -106,6 +106,12 @@ describe("finishing a job", () => {
     expect(out.repos["o/p4"].cooldownUntil).toBeString();
     expect(out.log).toContain("finished rm-fails-plan: blocked — filed one");
   });
+  test("a vision issue that can't be read is logged, and the rest of finishing still happens", () => {
+    const r = out["vision-unreadable"];
+    expect(r.text).toBe("job vision-unreadable finished as done");
+    expect(r.calls).toEqual(["labels o/a#17 + -agent:working", "reconcileVision o/a", "removeWorkspace vision-unreadable", "kick"]);
+    expect(out.log).toContain("finish vision-unreadable: vision reconcile failed: gh issue list failed (1): HTTP 502: Bad Gateway");
+  });
   test("every real finish removes the workspace and kicks the pump exactly once", () => {
     for (const [id, r] of Object.entries(out)) {
       if (id === "repos" || id === "log" || id.startsWith("already-")) continue;
