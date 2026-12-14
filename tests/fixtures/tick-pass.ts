@@ -194,6 +194,26 @@ out.pausedQuotaUnknown = await run({ ...pausedUnknown, io: { fetchQuota: async (
 out.pausedQuotaUnknownNew = await run({ paused: true, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
 out.pausedQuotaThrows = await run({ ...pausedUnknown, io: { fetchQuota: async () => { throw new Error("review.proxyUrl.trim is not a function"); } } });
 out.oldUnknown = OLD_UNKNOWN as unknown;
+// The digest's record (#145): the first pass notes when it started looking for one, and a digest that runs mid-pass keeps
+// its record through the pass's own saves.
+const DIGEST_AT = new Date(NOW - 1000).toISOString();
+const digestRuns: Partial<TickIO> = {
+  sweepWorktrees: () => {
+    updateState((st) => void (st.digest = { lastAt: DIGEST_AT }));
+    return { removed: [], failed: [] };
+  },
+};
+const digestState = (digest: State["digest"]): State => ({ repos: {}, plansByDay: {}, digest });
+out.digest = {
+  now: NOW,
+  ranAt: DIGEST_AT,
+  first: await run({ at: NOW }),
+  later: await run({ at: NOW + HOUR, keep: true }),
+  recorded: await run({ state: digestState({ lastAt: DIGEST_AT }) }),
+  dryRun: await run({ dryRun: true, state: { repos: {}, plansByDay: {} } }),
+  midPass: await run({ io: digestRuns }),
+  midPassOld: await run({ io: digestRuns, state: digestState({ lastAt: new Date(NOW - 48 * HOUR).toISOString() }) }),
+};
 out.noWebhook = await run({ ...busy, io: { readWebhook: () => null } });
 out.slotsBusy = await run({ ...busy, io: { ...lowMem.io } });
 out.quotaExhausted = await run({ io: { ...lowMem.io, fetchQuota: async () => quota({ state: "exhausted", maxWorkers: 0, detail: "weekly budget used up" }) } });

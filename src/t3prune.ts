@@ -165,11 +165,10 @@ function pruneOnce(io: T3PruneIO, cfg: Pick<Config, "t3Home">, repos: RepoInfo[]
 
 /**
  * The digest's Capacity line for the runs in its window, or null when the prune is off or nothing ran. Removals are
- * summed over the window; what is left, what failed, and why nothing could be removed come from the latest run.
+ * summed over the window (from `since`, when `hours` is only its rounded length); what is left, what failed, and why nothing could be removed come from the latest run.
  */
-export function t3PruneLine(cfg: Pick<Config, "t3WorktreePrune">, state: Pick<State, "t3Prune">, now: number, hours: number): string | null {
+export function t3PruneLine(cfg: Pick<Config, "t3WorktreePrune">, state: Pick<State, "t3Prune">, now: number, hours: number, since = now - hours * HOUR): string | null {
   if (cfg.t3WorktreePrune === false) return null;
-  const since = now - hours * HOUR;
   const runs = (state.t3Prune?.runs ?? []).filter((r) => Date.parse(r.at) >= since);
   if (!runs.length) return null;
   const last = runs[runs.length - 1];

@@ -40,9 +40,12 @@ import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWo
  *  - launch-failing:   a repo's last LAUNCH_FAILURES_THRESHOLD or more launches in the window all failed on GitHub labels,
  *                      so no worker starts and the attempt cap never stops it; one per repo. A later launch there that
  *                      gets past its label step clears it. Webhook refusals have their own banner and don't count
+ *  - digest-overdue:   no default `agentctl digest` has run for DIGEST_OVERDUE_HOURS (T3 skips a run for good when the
+ *                      machine is off at that moment); a warning, the next one clears it. The digest itself leaves it
+ *                      out and says which time it covers instead
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "workers-not-starting" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "upkeep-failing" | "launch-failing";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "workers-not-starting" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "upkeep-failing" | "launch-failing" | "digest-overdue";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -93,6 +96,8 @@ export const UPKEEP_FAILING_HOURS = 3;
 export const UPKEEP_FAILURES_THRESHOLD = 3;
 /** This many launches in a row in one repo must have failed on GitHub labels before it's a fault. */
 export const LAUNCH_FAILURES_THRESHOLD = 3;
+/** The daily digest is overdue once the last one is older than this: 24h, plus room for a clock change and a slow start. */
+export const DIGEST_OVERDUE_HOURS = 26;
 
 export type FaultInput = {
   now: number;
@@ -107,6 +112,8 @@ export type FaultInput = {
   jobs: Job[];
   /** How far back stalled jobs and failed launches count. Default STALLS_WINDOW_HOURS. */
   windowHours?: number;
+  /** The exact start of that window, when `windowHours` is only its rounded length (the digest's). Default `windowHours` ago. */
+  windowStart?: number;
   /** state.json's `stuckWorktrees` (trackStuckWorktrees). */
   stuckWorktrees?: StuckWorktree[];
   /** The home folder shown as `~` in the fix command. Default os.homedir(). */
@@ -128,6 +135,8 @@ export type FaultInput = {
   repos?: RepoInfo[];
   /** state.json's `upkeepFailures` (trackUpkeep). */
   upkeepFailures?: State["upkeepFailures"];
+  /** state.json's `digest`. */
+  digest?: State["digest"];
   /** Repos out of scope now (the config's exclude list): nothing there will ever clear a launch-failing or upkeep-failing fault. */
   excluded?: (repo: string) => boolean;
 };
@@ -230,7 +239,7 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
     });
   }
 
-  const from = now - (inp.windowHours ?? STALLS_WINDOW_HOURS) * 60 * MIN;
+  const from = inp.windowStart ?? now - (inp.windowHours ?? STALLS_WINDOW_HOURS) * 60 * MIN;
   const stalled = inp.jobs
     .filter((j) => j.status === "stalled" && !neverStarted(j) && j.finishedAt && Date.parse(j.finishedAt) >= from)
     .sort((a, b) => a.finishedAt!.localeCompare(b.finishedAt!));
@@ -417,7 +426,41 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       since: endedAt(first),
     });
   }
+
+  const lastDigest = lastDigestAt(inp, now);
+  const digestFrom = lastDigest ?? pastTime(inp.digest?.trackedSince, now);
+  if (digestFrom !== null && now - digestFrom > DIGEST_OVERDUE_HOURS * 60 * MIN) {
+    const since = new Date(digestFrom).toISOString();
+    out.push({
+      kind: "digest-overdue",
+      title: lastDigest !== null ? `The daily digest hasn't run for ${ago(now - digestFrom)}` : "No daily digest has run on this machine yet",
+      detail: `${lastDigest !== null ? `The last one ran at ${utc(since)}` : `The pump has been looking for one since ${utc(since)}`}; `
+        + "T3 skips a scheduled run for good when the machine is off at that time, and what needs you goes unreported until the next one",
+      action: "Run the `Agent digest` schedule in T3 now (or `agentctl digest` in a terminal); if that schedule is gone, recreate it as in step 4 of `t3/control-thread-bootstrap.md`",
+      since,
+      severity: "warn",
+    });
+  }
   return out;
+}
+
+/** A recorded ISO time in ms, or null when it's missing, malformed or in the future (the clock moved back). */
+function pastTime(iso: unknown, now: number): number | null {
+  const at = typeof iso === "string" ? Date.parse(iso) : NaN;
+  return at <= now ? at : null;
+}
+
+/** When the last default `agentctl digest` ran, in ms since the epoch; null when state.json has no usable record of one. */
+export const lastDigestAt = (state: Pick<State, "digest">, now: number): number | null => pastTime(state.digest?.lastAt, now);
+
+/**
+ * With no digest on record, note in state.digest when the pump first found none, so the digest-overdue fault counts from
+ * there: an update raises no false warning, and a schedule that never runs is still noticed. Called once per pass.
+ */
+export function trackDigest(state: Pick<State, "digest">, now: number) {
+  if (lastDigestAt(state, now) !== null || pastTime(state.digest?.trackedSince, now) !== null) return;
+  const kept = typeof state.digest === "object" ? state.digest : {};
+  state.digest = { ...kept, trackedSince: new Date(now).toISOString() };
 }
 
 /** The upkeep checks as the upkeep-failing fault names them, and what a lasting failure of each leaves undone. */
@@ -623,12 +666,12 @@ export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
 /**
  * pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this.
  * `excluded` (the config's exclude list) keeps repos out of scope now out of the repo-lookup, upkeep and launch-failing faults,
- * even before the cached repo list catches up.
+ * even before the cached repo list catches up. `windowStart` is the window's exact start, when `windowHours` is rounded.
  */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache" | "claudeLogin" | "upkeepFailures">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache" | "claudeLogin" | "upkeepFailures" | "digest">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean, windowStart?: number): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
-    now, jobs, windowHours, excluded,
+    now, jobs, windowHours, windowStart, excluded,
     statusAt: typeof status?.at === "string" ? status.at : null,
     claudeLogin: state.claudeLogin,
     quotaUnknownSince: state.quotaUnknownSince,
@@ -639,6 +682,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     codexReviewFailure: state.codexReview?.failure,
     liveCheckout: state.liveCheckout,
     upkeepFailures: state.upkeepFailures,
+    digest: state.digest,
     repos: excluded ? state.repoCache?.repos.filter((r) => !excluded(r.slug)) : state.repoCache?.repos,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });

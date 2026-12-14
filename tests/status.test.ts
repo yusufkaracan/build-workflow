@@ -144,4 +144,12 @@ describe("agentctl status: faults and holds", () => {
       "  The pump's ticks are failing — Run `gh auth status`, then `gh auth login` if its token is expired or revoked",
     ]);
   });
+
+  test("localSignals: a digest that hasn't run for over 26h lists digest-overdue under faults (#145)", () => {
+    const faults = (h: number) => localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {}, digest: { lastAt: minsAgo(h * 60) } } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW }).faults;
+    expect(faults(26)).toEqual([]);
+    const lines = signalLines(sig({ faults: faults(48) }));
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toStartWith("  The daily digest hasn't run for 48h — Run the `Agent digest` schedule in T3 now");
+  });
 });

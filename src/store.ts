@@ -125,6 +125,15 @@ export type State = {
   /** How the workers' Codex reviews (`agentctl review`, src/helpers.ts) have gone: the last success, and the current run of
    *  failures (src/faults.ts trackCodexReview). Written by workers, never by the pump. */
   codexReview?: CodexReviewState;
+  /** When the daily digest last ran (src/digest.ts runDigest), for its next window and the digest-overdue fault. */
+  digest?: DigestState;
+};
+
+export type DigestState = {
+  /** When the last default `agentctl digest` started: the next one covers the time since then. */
+  lastAt?: string;
+  /** With no digest on record: when the pump first found none (src/faults.ts trackDigest). The next digest drops it. */
+  trackedSince?: string;
 };
 
 export type CodexReviewState = {

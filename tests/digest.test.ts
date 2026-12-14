@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readConfig, type Config } from "../src/config";
 import type { Decision, Recorded } from "../src/decisions";
-import { CLOSING_MARK, digest, type DigestIO } from "../src/digest";
+import { CLOSING_MARK, digest, runDigest, type DigestIO } from "../src/digest";
 import type { IssueRef, TaskPrInfo } from "../src/github";
 import type { CiBlocked } from "../src/prwait";
 import { describeProjection, projectWeek, type QuotaView } from "../src/quota";
@@ -715,5 +715,101 @@ describe("digest: section order", () => {
       "## Running now (0)",
       "## Capacity",
     ]);
+  });
+});
+
+describe("digest: the window since the last one (#145)", () => {
+  const state = (hoursAgo: number, over: Partial<State> = {}): Partial<State> => ({ digest: { lastAt: iso(NOW - hoursAgo * HOUR) }, ...over });
+  const ended = (hoursAgo: number, over: Partial<Job> = {}) => job(`20261201-0000-implement-a-9-${hoursAgo}`, { issue: 9, status: "blocked", finishedAt: iso(NOW - hoursAgo * HOUR), summary: `ended ${hoursAgo}h ago`, ...over });
+  const coverage = (lines: string[]) => lines.filter((l) => l.includes("Covers the last"));
+
+  test("last digest 48h ago: a job that ended blocked 34h ago is listed, and a line at the top names the last digest", async () => {
+    const { lines } = await run({ state: state(48), jobs: [ended(34), ended(49)] });
+    expect(section(lines, "Last")).toEqual(["## Last 48h (1 job(s) finished: 0 done, 1 didn't finish)", "**Didn't finish** (1)", "- ⛔ implement **o/a**#9: ended 34h ago", ""]);
+    expect(lines.slice(1, 5)).toEqual(["", "> 🕘 Covers the last 48h: there was no digest since 2026-12-01 09:00 UTC.", "", "## ⚠️ Needs you (0)"]);
+  });
+
+  test("the stall and launch faults and the prune line use the same window", async () => {
+    const stalls = [40, 30].map((h) => ended(h, { status: "stalled", startedAt: iso(NOW - (h + 1) * HOUR) }));
+    const failed = [44, 43, 42].map((h) => ended(h, { repo: "o/b", status: "failed", createdAt: iso(NOW - h * HOUR), launchFailed: true, labelStepFailed: "edit", summary: "launch failed: gh down" }));
+    const t3Prune = { lastRunAt: iso(NOW - HOUR), runs: [{ at: iso(NOW - 40 * HOUR), removed: 2, failed: 0, left: 5 }, { at: iso(NOW - HOUR), removed: 1, failed: 0, left: 4 }] };
+    const { md } = await run({ state: state(48, { t3Prune }), jobs: [...stalls, ...failed] });
+    expect(md).toContain("2 jobs stalled in the last 48h");
+    expect(md).toContain("Launches in o/b keep failing on GitHub labels");
+    expect(md).toContain("pruned 3 in the last 48h, 4 left");
+  });
+
+  test("last digest 2h ago: 24h, no coverage line", async () => {
+    const { lines } = await run({ state: state(2), jobs: [ended(23), ended(25)] });
+    expect(section(lines, "Last")[0]).toBe("## Last 24h (1 job(s) finished: 0 done, 1 didn't finish)");
+    expect(coverage(lines)).toEqual([]);
+  });
+
+  test("a digest some minutes later than the day before covers those minutes too, and still reads as a normal day", async () => {
+    const { lines } = await run({ state: state(24.4), jobs: [ended(24.3), ended(24.5)] });
+    expect(section(lines, "Last")[0]).toBe("## Last 24h (1 job(s) finished: 0 done, 1 didn't finish)");
+    expect(coverage(lines)).toEqual([]);
+  });
+
+  test("last digest 30 days ago: 7 days, and the line claims no more", async () => {
+    const { lines } = await run({ state: state(30 * 24), jobs: [ended(167), ended(169)] });
+    expect(section(lines, "Last")[0]).toBe("## Last 168h (1 job(s) finished: 0 done, 1 didn't finish)");
+    expect(coverage(lines)).toEqual(["> 🕘 Covers the last 168h, the most a digest goes back: there was no digest since 2026-11-03 09:00 UTC, so anything older isn't listed."]);
+  });
+
+  test("a missing, malformed or future time gives 24h", async () => {
+    for (const digest of [undefined, {}, null, "x", { lastAt: "yesterday-ish" }, { lastAt: 5 }, { lastAt: null }, { lastAt: iso(NOW + HOUR) }, { trackedSince: iso(NOW - 50 * HOUR) }]) {
+      const { lines } = await run({ state: { digest } as any, jobs: [ended(23), ended(25)] });
+      expect(section(lines, "Last")[0]).toBe("## Last 24h (1 job(s) finished: 0 done, 1 didn't finish)");
+      expect(coverage(lines)).toEqual([]);
+    }
+  });
+
+  test("an explicit window is taken as given, without the line", async () => {
+    const { lines } = await run({ state: state(48), jobs: [ended(5), ended(34)] }, cfg(), 6);
+    expect(section(lines, "Last")[0]).toBe("## Last 6h (1 job(s) finished: 0 done, 1 didn't finish)");
+    expect(coverage(lines)).toEqual([]);
+  });
+
+  test("digest-overdue is never in the digest itself, with or without --hours", async () => {
+    for (const s of [state(48), { digest: { trackedSince: iso(NOW - 48 * HOUR) } }])
+      for (const h of [undefined, 24]) expect((await run({ state: s }, cfg(), h)).lines).toContain("## ⚠️ Needs you (0)");
+  });
+});
+
+describe("runDigest: recording the digest (#145)", () => {
+  async function runIt(hours?: number, over: { updateState?: () => never; searchError?: Error; openDecisions?: () => never; quotaError?: Error } = {}) {
+    const events: string[] = [];
+    const st = { repos: {}, plansByDay: {}, digest: { trackedSince: iso(NOW - 50 * HOUR) } } as State;
+    const { io } = fakeIO({ searchError: over.searchError });
+    let clock = NOW;
+    await runDigest(cfg(), hours, {
+      ...io,
+      // The clock moves on while the digest is put together.
+      now: () => (clock += 60_000) - 60_000,
+      ...(over.quotaError ? { fetchQuota: async () => { throw over.quotaError; } } : {}),
+      print: (md) => void events.push(md.split("\n")[0]!),
+      updateState: over.updateState ?? ((mutate) => (events.push("save"), mutate(st), st)),
+      log: (m) => void events.push(`log: ${m}`),
+    }).catch((e) => void events.push(`threw: ${e.message}`));
+    return { events, digest: st.digest };
+  }
+  const HEAD = "# 🤖 Agent digest — 2026-12-03 09:00";
+
+  test("a default run is recorded after it's printed, with the time its window ended", async () => {
+    expect(await runIt()).toEqual({ events: [HEAD, "save"], digest: { lastAt: iso(NOW) } });
+  });
+  test("so is one that couldn't read GitHub: it lists the jobs", async () => {
+    expect(await runIt(undefined, { searchError: new Error("HTTP 502") })).toEqual({ events: [HEAD, "save"], digest: { lastAt: iso(NOW) } });
+  });
+  test("a run with --hours isn't", async () => {
+    for (const h of [24, 48]) expect((await runIt(h)).events).toEqual([HEAD]);
+  });
+  test("a failed save is logged, and the digest is still printed", async () => {
+    const { events } = await runIt(undefined, { updateState: () => { throw new Error("ENOSPC: no space left on device"); } });
+    expect(events).toEqual([HEAD, "log: digest: couldn't record that it ran: ENOSPC: no space left on device"]);
+  });
+  test("a digest that fails records nothing", async () => {
+    expect((await runIt(undefined, { quotaError: new Error("boom") })).events).toEqual(["threw: boom"]);
   });
 });
