@@ -15,6 +15,7 @@ import { launchAll, reap, tickOnce, type LaunchIO, type TickIO } from "../../src
 import type { QuotaView } from "../../src/quota";
 import { reconcileRoadmaps } from "../../src/roadmap";
 import type { Launch } from "../../src/select";
+import { reconcileUmbrellas, type UmbrellaIO } from "../../src/stack";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
 import { dayKey, ensureDirs, listJobs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
 
@@ -499,6 +500,40 @@ out.roadmapRateLimited = { ...(await run({
       }),
   },
 })), roadmapEdits };
+
+// Upkeep that keeps failing (#137): the real umbrella and roadmap checks, with GitHub faked, over passes on one state
+// folder. Rate-limited for every repo, then o/b alone fails its umbrella read, o/b leaves the scope, and all works again.
+const upkeepWrites: string[] = [];
+type Answer = ReturnType<UmbrellaIO["graphql"]>;
+const refused = (): Answer => ({ data: null, errors: [{ message: "gh: You have exceeded a secondary rate limit (https://docs.github.com/x)" }] });
+const emptyLists = { labeled: { nodes: [] }, umbrellas: { nodes: [] }, stackMerged: { nodes: [] } };
+const clean = (): Answer => ({ data: { r0: emptyLists, r1: emptyLists }, errors: [] });
+const noVisions = (): Answer => ({ data: { r0: { issues: { nodes: [] } }, r1: { issues: { nodes: [] } } }, errors: [] });
+const write = (what: string) => (): never => {
+  upkeepWrites.push(what);
+  throw new Error(`no ${what} expected`);
+};
+const upkeepIO = (umbrella: () => Answer, vision: () => Answer, over: Partial<TickIO> = {}): Partial<TickIO> => ({
+  reconcileUmbrellas: (repos, cfg, dryRun, _io, report) =>
+    reconcileUmbrellas(repos, cfg, dryRun, { graphql: umbrella, closeIssue: write("close"), stackAhead: write("stack"), visionIssue: write("vision"), editPr: write("edit"), createPr: write("create") }, report),
+  reconcileRoadmaps: (slugs, dryRun, _io, report) => reconcileRoadmaps(slugs, dryRun, { graphql: vision, readIssue: write("read"), editBody: write("editBody") }, report),
+  ...over,
+});
+const oneErrored = (): Answer => ({ data: { r0: emptyLists, r1: { ...emptyLists, labeled: null } }, errors: [{ path: ["r1", "labeled"], message: "Something went wrong" }] });
+const onlyA = { allRepos: () => [REPOS[0]!, { ...REPOS[1]!, eligible: false }] };
+const upkeepPass = (min: number, io: Partial<TickIO>, over: Scenario = {}) => run({ keep: min > 0, at: NOW + min * 60_000, issues: twoImpls, io, ...over });
+out.upkeep = {
+  first: await upkeepPass(0, upkeepIO(refused, refused)),
+  second: await upkeepPass(90, upkeepIO(refused, refused)),
+  third: await upkeepPass(180, upkeepIO(refused, refused)),
+  dryRun: await upkeepPass(185, upkeepIO(clean, noVisions), { dryRun: true }),
+  oneRepo: await upkeepPass(190, upkeepIO(oneErrored, noVisions)),
+  gone: await upkeepPass(200, upkeepIO(clean, noVisions, onlyA)),
+  failsAgain: await upkeepPass(210, upkeepIO(refused, noVisions)),
+  works: await upkeepPass(220, upkeepIO(clean, noVisions)),
+  writes: upkeepWrites,
+  now: NOW,
+} as unknown;
 
 // Self-heal of agent:working (#110). o/a#1 still carries it two days after its job failed with attempts left (the finish
 // couldn't remove it), so selection skipped it for good. o/b#2's job is running, o/a#3's ended 5 minutes ago (its finish

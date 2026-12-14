@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { GraphqlResult } from "../src/github";
-import { annotateRoadmap, failedBlocks, issuesQuery, parseStatuses, reconcileRoadmaps, roadmapRefs, visionQuery, workStatus, type RoadmapIO, type WorkStatus } from "../src/roadmap";
+import { failedBlocks, type GraphqlResult } from "../src/github";
+import { annotateRoadmap, issuesQuery, parseStatuses, reconcileRoadmaps, roadmapRefs, visionQuery, workStatus, type RoadmapIO, type WorkStatus } from "../src/roadmap";
 
 const vision = (roadmap: string) => `## What it is\nA tool (#3 is mentioned here).\n\n## Roadmap\n\n${roadmap}\n\n## Needs the owner\n- ❓ #7 Which API?\n\n## Log\n- 2026-10-20: filed #12\n`;
 const st = (o: Record<number, WorkStatus>) => new Map(Object.entries(o).map(([k, v]) => [Number(k), v]));
@@ -310,6 +310,32 @@ describe("reconcileRoadmaps", () => {
     expect(reconcileRoadmaps(SLUGS, false, f.io)).toEqual([]);
     expect(f.reads).toEqual(["o/a", "o/b"]);
     expect(f.edits).toEqual([]);
+  });
+
+  test("reports each repo's outcome: null when its check worked, else what failed", () => {
+    const outcomes = (issues: GraphqlResult, visions = visionsRead, over: Partial<RoadmapIO> = {}) => {
+      const got: Record<string, string | null> = {};
+      try {
+        reconcileRoadmaps(SLUGS, false, { ...fake(issues, visions).io, ...over }, (repo, error) => void (got[repo] = error));
+      } catch {}
+      return got;
+    };
+    expect(outcomes(goodIssues())).toEqual({ "o/a": null, "o/b": null });
+    const oneBad = goodIssues();
+    oneBad.errors.push({ type: "SERVICE_UNAVAILABLE", path: ["r0", "i12"], message: "Something went wrong" });
+    expect(outcomes(oneBad)).toEqual({ "o/a": "Something went wrong", "o/b": null });
+    const editBody = () => {
+      throw new Error("HTTP 502 (https://api.github.com/x)");
+    };
+    expect(outcomes(goodIssues(), visionsRead, { editBody })).toEqual({ "o/a": "HTTP 502 (<url>", "o/b": "HTTP 502 (<url>" });
+    // A vision read that fails for every repo throws with nothing reported: the pump counts it against them all.
+    expect(outcomes(goodIssues(), { data: null, errors: [] })).toEqual({});
+    // An issues read that throws counts only against the repos it asked about; o/b has no vision, so its check worked.
+    const oneVision: GraphqlResult = { data: { r0: visionsRead.data!.r0, r1: { issues: { nodes: [] } } }, errors: [] };
+    expect(outcomes({ data: null, errors: [] }, oneVision)).toEqual({ "o/a": "roadmap issues read returned no data: no data", "o/b": null });
+    // A vision block that came back without its list isn't a repo without a vision.
+    const noList: GraphqlResult = { data: { r0: visionsRead.data!.r0, r1: { issues: null } }, errors: [] };
+    expect(outcomes({ data: { r0: { i12: done, i74: null } }, errors: [] }, noList)).toEqual({ "o/a": null, "o/b": "no data for the repo" });
   });
 
   test("failedBlocks: NOT_FOUND on an issue node is an answer; on a repo or below the node, any other type, or no path, it's a failure", () => {

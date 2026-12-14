@@ -118,6 +118,8 @@ export type State = {
   pumpResumedAt?: string;
   /** The pump's run of tick passes that threw (src/faults.ts trackTickFailure); cleared by the next pass that completes. */
   tickFailure?: TickFailure;
+  /** Repos whose umbrella or Roadmap check keeps failing (src/faults.ts trackUpkeep), per check and then per repo slug. */
+  upkeepFailures?: Partial<Record<UpkeepCheck, Record<string, UpkeepFailure>>>;
   /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */
   t3Prune?: T3PruneState;
   /** How the workers' Codex reviews (`agentctl review`, src/helpers.ts) have gone: the last success, and the current run of
@@ -153,6 +155,19 @@ export type TickFailure = {
   lastAt: string;
   count: number;
   /** The last error's first line, URLs stripped, at most TICK_ERROR_MAX chars. */
+  error: string;
+};
+
+/** The GitHub upkeep the pump does on every pass: each repo's umbrella PR and stacked issues, and its vision's Roadmap. */
+export type UpkeepCheck = "umbrella" | "roadmap";
+
+/** One repo's consecutive failures of one upkeep check; cleared by a pass in which the check works for the repo. */
+export type UpkeepFailure = {
+  /** When the first of these failures happened; kept while they continue. */
+  since: string;
+  lastAt: string;
+  count: number;
+  /** The last error's first line, URLs and credentials removed, at most TICK_ERROR_MAX chars. */
   error: string;
 };
 

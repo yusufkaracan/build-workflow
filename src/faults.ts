@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename } from "node:path";
 import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveCheckoutState } from "./livecheckout";
 import { pendingRetry, recheckNote, retryNote, short, type SelfUpdateState } from "./selfupdate";
-import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWorktree, TickFailure } from "./store";
+import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWorktree, TickFailure, UpkeepCheck, UpkeepFailure } from "./store";
 
 /**
  * Faults of the pipeline itself, as opposed to the per-repo "Needs you" items in `src/attention.ts`.
@@ -29,12 +29,14 @@ import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWo
  *                      branch for LIVE_CHECKOUT_BEHIND_HOURS, so merged code isn't running; a pull clears it
  *  - repo-lookup-failing: `gh repo view` has failed for a repo for REPO_LOOKUP_FAILING_MINUTES (src/repos.ts keeps its
  *                      last good entry meanwhile, or none if it never had one); a warning, a successful view clears it
+ *  - upkeep-failing:   the pump's umbrella or Roadmap check has kept failing for a repo for UPKEEP_FAILING_HOURS, at least
+ *                      UPKEEP_FAILURES_THRESHOLD times; one per check, a warning. A pass where it works clears it
  *  - launch-failing:   a repo's last LAUNCH_FAILURES_THRESHOLD or more launches in the window all failed on GitHub labels,
  *                      so no worker starts and the attempt cap never stops it; one per repo. A later launch there that
  *                      gets past its label step clears it. Webhook refusals have their own banner and don't count
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "launch-failing";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "upkeep-failing" | "launch-failing";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -77,6 +79,10 @@ export const DECISION_FAILURE_MINUTES = 30;
 export const CODEX_REVIEW_FAILURES_THRESHOLD = 2;
 /** A repo's `gh repo view` must have kept failing this long before it's a fault: the scan retries every ~10 min. */
 export const REPO_LOOKUP_FAILING_MINUTES = 60;
+/** An umbrella or Roadmap check must have kept failing for a repo this long before it's a fault. */
+export const UPKEEP_FAILING_HOURS = 3;
+/** And this many times: after one failure and a night switched off, the hours alone would say it "keeps" failing. */
+export const UPKEEP_FAILURES_THRESHOLD = 3;
 /** This many launches in a row in one repo must have failed on GitHub labels before it's a fault. */
 export const LAUNCH_FAILURES_THRESHOLD = 3;
 
@@ -112,7 +118,9 @@ export type FaultInput = {
   liveCheckout?: LiveCheckoutState;
   /** state.json's `repoCache.repos` (src/repos.ts): entries with `lookupFailedSince` are failing their `gh repo view`. */
   repos?: RepoInfo[];
-  /** Repos out of scope now (the config's exclude list): no launch there will ever clear a launch-failing fault. */
+  /** state.json's `upkeepFailures` (trackUpkeep). */
+  upkeepFailures?: State["upkeepFailures"];
+  /** Repos out of scope now (the config's exclude list): nothing there will ever clear a launch-failing or upkeep-failing fault. */
   excluded?: (repo: string) => boolean;
 };
 
@@ -355,6 +363,23 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
     });
   }
 
+  for (const [check, { name, meanwhile }] of Object.entries(UPKEEP) as [UpkeepCheck, (typeof UPKEEP)[UpkeepCheck]][]) {
+    const failing = Object.entries(inp.upkeepFailures?.[check] ?? {})
+      .filter(([repo, f]) => f.count >= UPKEEP_FAILURES_THRESHOLD && now - Date.parse(f.since) >= UPKEEP_FAILING_HOURS * 60 * MIN && !inp.excluded?.(repo))
+      .sort(([, a], [, b]) => a.since.localeCompare(b.since));
+    if (!failing.length) continue;
+    const [repo, first] = failing[0]!;
+    out.push({
+      kind: "upkeep-failing",
+      title: `${name} for ${failing.length === 1 ? repo : `${failing.length} repos`} keeps failing`,
+      detail: failing.slice(0, 5).map(([r, f]) => `${r} since ${utc(f.since)} (${f.count} times, the last at ${utc(f.lastAt)}): ${clean(f.error, 160) || "no error recorded"}`).join("; ")
+        + `${failing.length > 5 ? `; and ${failing.length - 5} more` : ""}; the pump retries every tick, and meanwhile ${meanwhile}`,
+      action: tickFailureAction(first.error),
+      since: first.since,
+      severity: "warn",
+    });
+  }
+
   for (const { repo, failed } of labelFailureStreaks(inp.jobs, from)) {
     if (failed.length < LAUNCH_FAILURES_THRESHOLD || inp.excluded?.(repo)) continue;
     const first = failed.at(-1)!;
@@ -372,6 +397,15 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
   }
   return out;
 }
+
+/** The upkeep checks as the upkeep-failing fault names them, and what a lasting failure of each leaves undone. */
+const UPKEEP: Record<UpkeepCheck, { name: string; meanwhile: string }> = {
+  umbrella: {
+    name: "The umbrella PR check",
+    meanwhile: "the umbrella PR may miss stacked issues, and landed issues can stay open as agent:stacked, where they count toward the stack cap and can stop planning",
+  },
+  roadmap: { name: "The Roadmap check", meanwhile: "the vision issue's Roadmap badges and markers may be out of date" },
+};
 
 const endedAt = (j: Job) => j.finishedAt ?? j.createdAt;
 
@@ -482,7 +516,7 @@ export function trackCodexReview(state: Pick<State, "codexReview">, outcome: Cod
   cr.failure = { since: prev?.since ?? at, lastAt: at, count: (prev?.count ?? 0) + 1, exit: outcome.exit, viaProxy: outcome.viaProxy, error: outcome.error };
 }
 
-/** What to do about a failing tick, or launches failing on labels, by the error: a GitHub rate limit, a `gh` login problem, or anything else. */
+/** What to do about a failing tick, launches failing on labels or upkeep that keeps failing, by the error: a GitHub rate limit, a `gh` login problem, or anything else. */
 function tickFailureAction(error: string): string {
   if (/rate limit/i.test(error)) return "GitHub is rate-limiting the pump's `gh` calls; it retries every tick, and this usually clears within minutes. If it doesn't, check `gh api rate_limit`";
   if (/\b401\b|authenticat|gh auth login|not logged in/i.test(error)) return "Run `gh auth status`, then `gh auth login` if its token is expired or revoked";
@@ -503,6 +537,30 @@ export function trackTickFailure(state: Pick<State, "tickFailure">, error: unkno
 export function tickErrorText(error: unknown): string {
   const msg = error instanceof Error ? error.message : String(error);
   return clean(msg.trim().split("\n")[0] ?? "", TICK_ERROR_MAX);
+}
+
+/** How an upkeep check tells the pump one repo's outcome: what failed, or null when the check worked for it. */
+export type UpkeepReport = (repo: string, error: string | null) => void;
+
+/**
+ * Keep state.upkeepFailures[check] in step with one pass over `repos`, the eligible ones. A repo whose outcome is an
+ * error gets an entry or keeps its own: `since` stays from the first failure, `count` goes up, and the error is cleaned
+ * (firstErrorLine). One whose check worked loses its entry, as does one that's no longer in `repos`. A repo without an
+ * outcome wasn't checked through, so its entry stays as it is.
+ */
+export function trackUpkeep(state: Pick<State, "upkeepFailures">, check: UpkeepCheck, repos: string[], outcomes: Map<string, string | null>, now: number) {
+  const at = new Date(now).toISOString();
+  const { [check]: prev = {}, ...others } = state.upkeepFailures ?? {};
+  const next: Record<string, UpkeepFailure> = {};
+  for (const repo of repos) {
+    const error = outcomes.get(repo);
+    const p = prev[repo];
+    if (typeof error === "string") next[repo] = { since: p?.since ?? at, lastAt: at, count: (p?.count ?? 0) + 1, error: firstErrorLine(error) };
+    else if (error === undefined && p) next[repo] = p;
+  }
+  const all = { ...others, ...(Object.keys(next).length ? { [check]: next } : {}) };
+  if (Object.keys(all).length) state.upkeepFailures = all;
+  else delete state.upkeepFailures;
 }
 
 /**
@@ -542,10 +600,10 @@ export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
 
 /**
  * pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this.
- * `excluded` (the config's exclude list) keeps repos out of scope now out of the repo-lookup and launch-failing faults,
+ * `excluded` (the config's exclude list) keeps repos out of scope now out of the repo-lookup, upkeep and launch-failing faults,
  * even before the cached repo list catches up.
  */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache" | "claudeLogin">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache" | "claudeLogin" | "upkeepFailures">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours, excluded,
@@ -558,6 +616,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     decisionFailures: state.decisionFailures,
     codexReviewFailure: state.codexReview?.failure,
     liveCheckout: state.liveCheckout,
+    upkeepFailures: state.upkeepFailures,
     repos: excluded ? state.repoCache?.repos.filter((r) => !excluded(r.slug)) : state.repoCache?.repos,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });

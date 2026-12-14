@@ -37,12 +37,13 @@ let days: { oldDay: string; recentDay: string };
 let oldUnknown: string;
 let login: Record<string, Out & { jobs: Record<string, string>; launchLabels: string[] }>;
 let loginNow: number;
+let upkeep: Record<"first" | "second" | "third" | "dryRun" | "oneRepo" | "gone" | "failsAgain" | "works", Out> & { writes: string[]; now: number };
 beforeAll(() => {
   const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, oldUnknown, login, loginNow, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, login, loginNow, upkeep, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -52,6 +53,53 @@ const ref = (i: Issue) => `${i.repo}#${i.number}`;
 const called = (o: Out, ...names: string[]) => names.filter((n) => o.calls.includes(n));
 /** The given calls in the order the pass made them (called() keeps the order they're named in). */
 const order = (o: Out, ...names: string[]) => o.calls.filter((c) => names.includes(c));
+
+describe("tickOnce: umbrella and Roadmap upkeep that keeps failing (#137)", () => {
+  const iso = (min: number) => new Date(upkeep.now + min * 60_000).toISOString();
+  const entry = (since: number, last: number, count: number, error: string) => ({ since: iso(since), lastAt: iso(last), count, error });
+  const faults = (o: Out, min: number) => faultsFrom(o.status!, o.state as any, [], upkeep.now + min * 60_000).filter((f) => f.kind === "upkeep-failing");
+  const UMBRELLA = "umbrella read returned no data: gh: You have exceeded a secondary rate limit (<url>";
+  const ROADMAP = "roadmap vision read returned no data: gh: You have exceeded a secondary rate limit (<url>";
+
+  test("a refused read is logged, counts against every repo, edits nothing, and the pass goes on to launch", () => {
+    const o = upkeep.first;
+    expect(o.threw).toBeNull();
+    expect(o.log).toContain(`umbrella check failed: ${UMBRELLA}`);
+    expect(o.log).toContain(`roadmap check failed: ${ROADMAP}`);
+    expect(called(o, "launchAll")).toEqual(["launchAll"]);
+    expect(o.state!.upkeepFailures).toEqual({
+      umbrella: { "o/a": entry(0, 0, 1, UMBRELLA), "o/b": entry(0, 0, 1, UMBRELLA) },
+      roadmap: { "o/a": entry(0, 0, 1, ROADMAP), "o/b": entry(0, 0, 1, ROADMAP) },
+    });
+    expect(upkeep.writes).toEqual([]);
+  });
+
+  test("since survives the passes, and the faults come once it has gone on for 3 hours, one per check", () => {
+    expect(upkeep.second.state!.upkeepFailures.umbrella["o/a"]).toEqual(entry(0, 90, 2, UMBRELLA));
+    expect(faults(upkeep.second, 90)).toEqual([]);
+    expect(upkeep.third.state!.upkeepFailures.umbrella["o/a"]).toEqual(entry(0, 180, 3, UMBRELLA));
+    expect(faults(upkeep.third, 179)).toEqual([]);
+    expect(faults(upkeep.third, 180).map((f) => f.title)).toEqual(["The umbrella PR check for 2 repos keeps failing", "The Roadmap check for 2 repos keeps failing"]);
+  });
+
+  test("a dry run records nothing", () => {
+    expect(upkeep.dryRun.stateUnchanged).toBe(true);
+  });
+
+  test("a working check clears its repo's entry; one repo's failed block keeps only that repo's", () => {
+    const o = upkeep.oneRepo;
+    expect(o.state!.upkeepFailures).toEqual({ umbrella: { "o/b": entry(0, 190, 4, "left as is, its stack couldn't be read: Something went wrong") } });
+    expect(o.status!.umbrellas).toEqual(["o/b: umbrella check failed: left as is, its stack couldn't be read: Something went wrong"]);
+    expect(faults(o, 190).map((f) => f.title)).toEqual(["The umbrella PR check for o/b keeps failing"]);
+  });
+
+  test("a repo that's no longer eligible loses its entry, and one working pass clears the rest", () => {
+    expect(upkeep.gone.state).not.toHaveProperty("upkeepFailures");
+    expect(upkeep.failsAgain.state!.upkeepFailures.umbrella["o/b"]).toEqual(entry(210, 210, 1, UMBRELLA));
+    expect(upkeep.works.state).not.toHaveProperty("upkeepFailures");
+    expect(faults(upkeep.works, 220)).toEqual([]);
+  });
+});
 
 describe("tickOnce: early returns, in order", () => {
   test("a self-update that just updated the checkout ends the tick before anything else, even while paused", () => {

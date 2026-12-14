@@ -3,7 +3,7 @@ import { readClaudeLogin, trackClaudeLogin, type ClaudeLogin } from "./claudelog
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
-import { PUMP_INTERVAL_MINUTES, tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
+import { firstErrorLine, PUMP_INTERVAL_MINUTES, tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, trackUpkeep, type UpkeepReport } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { housekeep } from "./prune";
@@ -19,7 +19,7 @@ import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
   ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, listJobsStrict, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
-  saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State,
+  saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State, type UpkeepCheck,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
 
@@ -386,26 +386,37 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const webhook = io.readWebhook();
   if (!webhook && !dryRun) return idle("not configured: no webhook URL in ~/.agent-workflow/secrets/webhook-url");
   if (!dryRun) io.reap(cfg, state, now);
-  try {
-    // Before the slot checks, so it runs while every worker is busy too.
-    const fixed = io.reconcileUmbrellas(io.allRepos(cfg, state).filter((r) => r.eligible), cfg, dryRun);
-    if (fixed.length) {
-      status.umbrellas = fixed;
-      if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
-      if (!dryRun && fixed.some((f) => f.includes(": closed, "))) relabeled = true;
+  // One upkeep check over every eligible repo. What fails is recorded per repo, for the upkeep-failing fault.
+  const upkeep = (check: UpkeepCheck, reconcile: (repos: RepoInfo[], report: UpkeepReport) => string[]): string[] => {
+    try {
+      const repos = io.allRepos(cfg, state).filter((r) => r.eligible);
+      const outcomes = new Map<string, string | null>();
+      try {
+        return reconcile(repos, (repo, error) => void outcomes.set(repo, error));
+      } catch (e) {
+        // A throw without a failed repo reported (a read that covers them all) counts against every repo still without an outcome.
+        if (![...outcomes.values()].some((o) => o !== null)) for (const r of repos) if (!outcomes.has(r.slug)) outcomes.set(r.slug, (e as Error).message);
+        throw e;
+      } finally {
+        if (!dryRun) trackUpkeep(state, check, repos.map((r) => r.slug), outcomes, now);
+      }
+    } catch (e) {
+      log(`${check} check failed: ${firstErrorLine((e as Error).message)}`);
+      return [];
     }
-  } catch (e) {
-    log(`umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
+  };
+  // Before the slot checks, so it runs while every worker is busy too.
+  const fixed = upkeep("umbrella", (repos, report) => io.reconcileUmbrellas(repos, cfg, dryRun, undefined, report));
+  if (fixed.length) {
+    status.umbrellas = fixed;
+    if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
+    if (!dryRun && fixed.some((f) => f.includes(": closed, "))) relabeled = true;
   }
-  try {
-    // After the umbrella check, so issues it just closed show as done.
-    const roadmaps = io.reconcileRoadmaps(io.allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug), dryRun);
-    if (roadmaps.length) {
-      status.roadmaps = roadmaps;
-      if (!dryRun) for (const r of roadmaps) log(`roadmap: ${r}`);
-    }
-  } catch (e) {
-    log(`roadmap check failed: ${(e as Error).message.split("\n")[0]}`);
+  // After the umbrella check, so issues it just closed show as done.
+  const roadmaps = upkeep("roadmap", (repos, report) => io.reconcileRoadmaps(repos.map((r) => r.slug), dryRun, undefined, report));
+  if (roadmaps.length) {
+    status.roadmaps = roadmaps;
+    if (!dryRun) for (const r of roadmaps) log(`roadmap: ${r}`);
   }
 
   const jobs = listJobs();
