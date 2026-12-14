@@ -83,5 +83,11 @@ describe("readHandoff", () => {
   test("a worker's own comment naming the job isn't the hand-off note", () => {
     expect(add([{ author: "owner", body: "🤖 Agent job `j1` started", createdAt: "2026-12-01T00:31:00Z" }])).toEqual(["agent:needs-human"]);
     expect(add([{ author: "owner", body: "🤖 Agent job `j1` finished as `blocked` without…", createdAt: "2026-12-01T00:50:00Z" }])).toEqual([]);
+    expect(add([{ author: "someone", body: "🤖 Agent job `j1` finished as `blocked` without…", createdAt: "2026-12-01T00:50:00Z" }])).toEqual(["agent:needs-human"]);
+  });
+  test("work that landed is marked stacked even when an owner decision came in while the job ran", () => {
+    const pr = { number: 5, url: "", state: "MERGED", headRefOid: "", baseRefName: "agent/improvements", headRefName: "agent/imp-1" };
+    const comments = [{ author: "owner", body: note, createdAt: "2026-12-01T00:40:00Z" }];
+    expect(readHandoff(job({ status: "done" }), cfg, { viewIssue: () => ({ state: "OPEN", labels: [], comments }), prsForHead: () => [pr] })).toMatchObject({ add: ["agent:stacked"] });
   });
 });

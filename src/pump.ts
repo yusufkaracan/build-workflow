@@ -651,6 +651,11 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
         if (!edited(fresh ?? [label]).includes(label)) labeled.set(label, found.filter((x) => !same(x)));
         for (const x of found) if (same(x)) x.labels = edited(fresh ?? x.labels);
       }
+      // And it joins the bucket of a label it got, so a healed agent:stacked counts toward the stack cap in this pass.
+      for (const l of h.add) {
+        const found = labeled.get(l);
+        if (found && !found.some(same)) found.push({ ...h.issue, labels: edited(fresh ?? h.issue.labels) });
+      }
       if (h.handoff && !handoff) continue;
       const also = [...h.add.map((l) => `added ${l}`), ...h.remove.filter((l) => l !== "agent:working").map((l) => `removed ${l}`)];
       log(`cleared stale agent:working on ${ref} (no active job${also.length ? `; ${also.join(", ")}` : ""})`);

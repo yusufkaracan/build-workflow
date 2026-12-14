@@ -609,6 +609,18 @@ out.healSnapshots = await run({
   state: { repos: {}, plansByDay: {}, decisionSeen: { "o/a#1": "2026-11-01T00:00:00Z" } },
   issues: { "agent:decision": [seenLater([])], "agent:improvement": [seenLater(["agent:needs-human"])] },
 });
+// o/a#3's job merged its PR but its agent:stacked never went on. The heal adds it, and the stack cap of 1 counts it in this
+// same pass: the plan turn goes to o/b.
+const stackedPr = { number: 5, url: "", state: "MERGED", headRefOid: "", baseRefName: "agent/improvements", headRefName: "agent/imp-3" };
+out.healStackCap = await run({
+  cfg: { ...healCfg, maxStackedPerRepo: 1, maxConcurrentPlans: 2 }, jobs: [endedJob("20261207-0000-implement-a-3-done", "o/a", 3, "done", 60)],
+  issues: { "agent:improvement": [working("o/a", 3)] },
+  io: {
+    fetchQuota: async () => quota({ maxWorkers: 5, week: goodWeek }),
+    viewIssue: () => ({ state: "OPEN", labels: ["agent:improvement", "agent:working"], comments: [] }),
+    prsForHead: () => [stackedPr],
+  },
+});
 // A dry run changes nothing.
 out.healDryRun = await run({ dryRun: true, cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });
 

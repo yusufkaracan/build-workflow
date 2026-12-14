@@ -45,6 +45,9 @@ const HANDOFFS: Record<number, { state?: string; labels: string[]; comments?: { 
   27: { labels: ["agent:improvement", "agent:working"], comments: [{ author: cfg.owners[0]!, body: "Owner decision on #30 (Which one?): A: this", createdAt: "2026-12-01T00:45:00Z" }] },
   28: { labels: ["agent:improvement", "agent:working"] },
   29: { labels: ["agent:improvement", "agent:working"] },
+  31: { labels: ["agent:improvement"] }, // the owner took off the label the retry handed off with
+  32: { labels: ["agent:improvement"] },
+  33: { labels: ["agent:improvement"] },
 };
 type Call = { job: string; call: string };
 const calls: Call[] = [];
@@ -146,9 +149,12 @@ for (const [id, issue, status] of [
   run(id, status, "what it said");
 }
 // Finishing late, after the pump marked it stalled and launched a retry: the hand-off is the retry's.
-job("retry-29", "running", { issue: 29 });
-job("late-blocked", "stalled", { issue: 29, ...START });
-run("late-blocked", "blocked", "too late");
+const LATER = { createdAt: "2026-12-01T02:00:00.000Z" };
+for (const [retry, issue] of [["running", 29], ["blocked", 31], ["done", 32], ["failed", 33]] as const) {
+  job(`retry-${issue}`, retry, { issue, ...LATER, ...(retry === "failed" ? { launchFailed: true } : {}) });
+  job(`late-${retry}`, "stalled", { issue, ...START });
+  run(`late-${retry}`, "blocked", "too late");
+}
 // A task job.
 job("task-done", "running", { mode: "task", repo: "o/t", issue: 1 });
 run("task-done", "done", "did the task");

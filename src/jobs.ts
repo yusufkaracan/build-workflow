@@ -126,8 +126,13 @@ const realFinishIO: FinishIO = {
   editLabels, comment: (repo, n, body) => commentChecked(repo, n, body), removeWorkspace, kick, settleDecisions, reconcileVision, issueView, viewIssue, prsForHead,
 };
 
-/** A job the pump marked stalled can finish late, with a retry already at work on its issue: the hand-off is then the retry's. */
-const takenOver = (job: Job) => listJobs().some((j) => j.id !== job.id && j.repo === job.repo && j.issue === job.issue && ACTIVE.includes(j.status));
+/**
+ * A job the pump marked stalled can finish late, when a retry is already at work on its issue or has finished it: the
+ * labels are then the retry's, agent:working included (left on for the heal if the retry couldn't check its hand-off),
+ * and one the owner took off since stays off. A retry that failed or stalled handed nothing off, so it doesn't count.
+ */
+const takenOver = (job: Job) =>
+  listJobs().some((j) => j.repo === job.repo && j.issue === job.issue && j.createdAt > job.createdAt && [...ACTIVE, "done", "blocked"].includes(j.status));
 
 export function finish(id: string, status: JobStatus, summary: string, cfg: Config, filed: number[] = [], handled: number[] = [], io: FinishIO = realFinishIO): string {
   // Decide on the fresh record under the job's lock: a beat, the reaper or another finish may have written it meanwhile.
@@ -181,13 +186,16 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
         }
         const staleReady = !!labels && !labels.includes("agent:review");
         io.editLabels(job.repo, job.issue, [], staleReady ? ["agent:working", "agent:ready"] : ["agent:working"]);
-      } else if (needsHandoff(job) && !takenOver(job)) {
+      } else if (needsHandoff(job)) {
         // blocked, or an implement job's done: nothing but the worker's label keeps the issue from launching again, so
         // check it's there. If GitHub can't be read or the edit fails, agent:working stays on and the pump's heal
         // applies the same rule (src/pump.ts healWorking).
-        const h = readHandoff(job, cfg, io);
-        applyHandoff(job, h, ["agent:working"], io, (m) => log(`finish ${id}: ${m}`));
-        if (h.add.length) log(`finish ${id}: added the missing ${h.add.join(", ")} to ${job.repo}#${job.issue}`);
+        if (takenOver(job)) log(`finish ${id}: left the labels of ${job.repo}#${job.issue} to the job launched after it`);
+        else {
+          const h = readHandoff(job, cfg, io);
+          applyHandoff(job, h, ["agent:working"], io, (m) => log(`finish ${id}: ${m}`));
+          if (h.add.length) log(`finish ${id}: added the missing ${h.add.join(", ")} to ${job.repo}#${job.issue}`);
+        }
       } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
     } catch (e) {
       log(`finish ${id}: label cleanup failed: ${(e as Error).message}`);

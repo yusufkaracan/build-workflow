@@ -36,7 +36,7 @@ const notePrefix = (id: string) => `🤖 Agent job \`${id}\` finished as `;
  * What the issue of `job` (one needsHandoff is true for) still needs. Throws when GitHub can't be read: the caller then
  * leaves agent:working on, so the issue isn't launched before a later tick has checked it.
  *  - Nothing when the label is there, or when the issue is closed (a product question handed back to the planner).
- *  - `done`, and its PR was merged into the stack: agent:stacked.
+ *  - `done`, and its PR was merged into the stack: agent:stacked, whatever the owner decided meanwhile, since the work landed.
  *  - Otherwise agent:needs-human with a note, unless the issue has been released since: by an owner decision recorded
  *    while the job ran (decide() takes agent:needs-human off), or by the owner after this very note was posted.
  */
@@ -54,7 +54,9 @@ export function readHandoff(job: Job, cfg: Pick<Config, "owners" | "stackBranch"
     if (io.prsForHead(job.repo, head, "all").some((p) => p.state === "MERGED" && p.baseRefName === cfg.stackBranch)) return { ...none, add: ["agent:stacked"] };
   }
   const prefix = notePrefix(job.id);
-  if (releasedSince(comments, cfg.owners[0], job.startedAt ?? job.createdAt) || comments.some((c) => c.body.startsWith(prefix))) return none;
+  const owner = cfg.owners[0];
+  const noted = comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.startsWith(prefix));
+  if (noted || releasedSince(comments, owner, job.startedAt ?? job.createdAt)) return none;
   const why =
     job.status === "done"
       ? `\`done\`, but no PR from \`${head}\` was merged into \`${cfg.stackBranch}\`, so nothing was stacked`

@@ -115,8 +115,9 @@ describe("finishing a job", () => {
       expect(calls("note-fails").at(-1)).toBe("labels o/a#28 + -agent:working");
       expect(out.log).toContain("finish note-fails: hand-off note on o/a#28 failed: comment on o/a#28 failed: HTTP 502");
     });
-    test("a stalled job that finishes late leaves the hand-off to the retry already running on the issue", () => {
-      expect(calls("late-blocked")).toEqual(["labels o/a#29 + -agent:working"]);
+    test("a stalled job that finishes late leaves the labels to a retry that is running or finished, not to a failed launch", () => {
+      for (const retry of ["running", "blocked", "done"]) expect(out[`late-${retry}`].calls).toEqual(END(`late-${retry}`));
+      expect(calls("late-failed")[1]).toBe("labels o/a#33 +agent:needs-human -");
     });
   });
   test("a task job finishing done without the hand-off drops the old agent:ready", () => {
