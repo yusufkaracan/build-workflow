@@ -194,7 +194,7 @@ describe("agentctl with a gh that never answers", () => {
       const t = setup(`STATE='${state}'
 case "$1 $2" in
 "pr view") sed "s/STATE/$(cat "$STATE")/" '${view}'; exit 0;;
-"pr merge") echo x >> '${merges}'; ${opts.onMerge ?? 'printf MERGED > "$STATE"; exit 0'};;
+"pr merge") echo "$*" > '${merges}'; ${opts.onMerge ?? 'printf MERGED > "$STATE"; exit 0'};;
 esac`);
       const git = (cwd: string, ...a: string[]) => runOk(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...a]).trim();
       const origin = join(dir, "origin.git");
@@ -217,13 +217,16 @@ esac`);
           return { code: r.exitCode, out: r.stdout.toString().trim(), err: r.stderr.toString() };
         },
         branches: () => ({ origin: ref(origin), clone: ref(clone) }),
-        merges: () => (existsSync(merges) ? readFileSync(merges, "utf8").length / 2 : 0),
+        /** The last `gh pr merge` command, or null; delete the file to see whether another one runs. */
+        merged: () => (existsSync(merges) ? readFileSync(merges, "utf8").trim() : null),
+        forget: () => rmSync(merges),
       };
     };
 
     test("a merge that timed out but landed counts as merged, and its branch is deleted", () => {
       const t = merge({ onMerge: 'printf MERGED > "$STATE"' }); // lands, then hangs
       expect(t.go()).toMatchObject({ code: 0, out: "squash-merged #7 into agent/improvements" });
+      expect(t.merged()).toBe(`pr merge 7 --repo o/r1 --squash --match-head-commit ${t.head}`); // never a head it didn't read
       expect(t.branches()).toEqual({ origin: null, clone: null });
     });
 
@@ -235,18 +238,19 @@ esac`);
       expect(t.branches()).toEqual({ origin: t.head, clone: t.head });
     });
 
-    test("a branch origin won't delete is reported, and a second run only finishes the cleanup", () => {
+    test("a branch origin won't delete is reported, and a second run only deletes it there", () => {
       const t = merge();
       t.git(t.origin, "config", "receive.denyDeletes", "true");
       const first = t.go();
       expect(first.code).toBe(0);
-      expect(first.out).toStartWith("squash-merged #7 into agent/improvements; agent/imp-5 couldn't be deleted (");
+      expect(first.out).toStartWith("squash-merged #7 into agent/improvements; agent/imp-5 couldn't be deleted on origin (");
       expect(first.out).toEndWith("): run this again");
       expect(t.branches()).toEqual({ origin: t.head, clone: t.head });
       t.git(t.origin, "config", "receive.denyDeletes", "false");
+      t.forget();
       expect(t.go()).toMatchObject({ code: 0, out: "#7 was already merged into agent/improvements" });
-      expect(t.branches()).toEqual({ origin: null, clone: null });
-      expect(t.merges()).toBe(1);
+      expect(t.branches()).toEqual({ origin: null, clone: t.head });
+      expect(t.merged()).toBeNull();
     });
 
     test("a branch that moved on origin since the merge is kept, in both places", () => {
@@ -258,20 +262,36 @@ esac`);
       expect(t.branches()).toEqual({ origin: newer, clone: newer });
     });
 
-    test("a later job's unpushed branch of the same name is kept, with its worktree on it", () => {
-      const t = merge({ state: "MERGED" });
-      t.git(t.clone, "push", "-q", "origin", `:refs/heads/${BRANCH}`);
-      t.git(t.clone, "commit", "-q", "--allow-empty", "-m", "a later job's work");
-      const newer = t.git(t.clone, "rev-parse", "HEAD");
-      expect(t.go()).toMatchObject({ code: 0, out: "#7 was already merged into agent/improvements; the clone's agent/imp-5 isn't what was merged, so it was kept" });
-      expect(t.branches()).toEqual({ origin: null, clone: newer });
-      expect(t.git(t.clone, "symbolic-ref", "--short", "HEAD")).toBe(BRANCH);
+    test("a second run leaves a later job's branch in the clone alone, checked out or not", () => {
+      for (const checkedOut of [true, false]) {
+        const t = merge({ state: "MERGED" });
+        t.git(t.clone, "push", "-q", "origin", `:refs/heads/${BRANCH}`);
+        t.git(t.clone, "commit", "-q", "--allow-empty", "-m", "a later job's work");
+        const newer = t.git(t.clone, "rev-parse", "HEAD");
+        if (!checkedOut) t.git(t.clone, "checkout", "-q", "--detach");
+        expect(t.go()).toMatchObject({ code: 0, out: "#7 was already merged into agent/improvements" });
+        expect(t.branches()).toEqual({ origin: null, clone: newer });
+        if (checkedOut) expect(t.git(t.clone, "symbolic-ref", "--short", "HEAD")).toBe(BRANCH);
+      }
+    });
+
+    test("the run that merged keeps unpushed work in the clone, and says when it couldn't delete the branch there", () => {
+      const ahead = merge();
+      ahead.git(ahead.clone, "commit", "-q", "--allow-empty", "-m", "unpushed");
+      const tip = ahead.git(ahead.clone, "rev-parse", "HEAD");
+      expect(ahead.go().out).toBe("squash-merged #7 into agent/improvements; the clone's agent/imp-5 isn't what was merged, so it was kept");
+      expect(ahead.branches()).toEqual({ origin: null, clone: tip });
+
+      const locked = merge();
+      writeFileSync(join(locked.clone, ".git", "refs", "heads", "agent", "imp-5.lock"), "");
+      expect(locked.go().out).toBe("squash-merged #7 into agent/improvements; the clone's agent/imp-5 couldn't be deleted");
+      expect(locked.branches()).toEqual({ origin: null, clone: locked.head });
     });
 
     test("a closed PR is still refused", () => {
       const t = merge({ state: "CLOSED" });
       expect(t.go().err).toContain("PR #7 is CLOSED");
-      expect(t.merges()).toBe(0);
+      expect(t.merged()).toBeNull();
       expect(t.branches()).toEqual({ origin: t.head, clone: t.head });
     });
   });

@@ -7,7 +7,7 @@ import { dataOf, failedBlocks, graphql, prsForHead, prView, type GraphqlResult, 
 import { run, runOk } from "./sh";
 import { assertNotSelf } from "./repos";
 import { updateJob, type Job } from "./store";
-import { deleteLocalBranch, ensureClone, prepareWorkspace, REMOTE_GIT_TIMEOUT_MS, remoteHas, removeWorktreePath } from "./workspace";
+import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, REMOTE_GIT_TIMEOUT_MS, remoteHas, removeWorktreePath } from "./workspace";
 
 export class StackBlocked extends Error {
   constructor(public code: "STACK_CONFLICT" | "STACK_REJECTED", message: string) {
@@ -162,8 +162,8 @@ export function pushSync(job: Job, cfg: Config, io: StackIO = realStackIO): stri
 
 /**
  * Squash-merge an improvement PR into the stack. Refuses anything that targets another branch. A merge that timed out may
- * still have landed, so after a failed one the PR itself says whether it did; on a PR that is already merged, this only
- * does the cleanup an earlier run didn't get to.
+ * still have landed, so after a failed one the PR itself says whether it did. On a PR that is already merged, this only
+ * deletes its branch on origin, if an earlier run couldn't.
  */
 export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
   assertNotSelf(cfg, slug);
@@ -171,45 +171,50 @@ export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
   if (v.baseRefName !== cfg.stackBranch) throw new Error(`refusing: PR #${pr} targets ${v.baseRefName}, not ${cfg.stackBranch}`);
   if (!v.headRefName.startsWith("agent/imp-")) throw new Error(`refusing: PR #${pr} head ${v.headRefName} is not an agent/imp-* branch`);
   if (v.state !== "OPEN" && v.state !== "MERGED") throw new Error(`PR #${pr} is ${v.state}`);
+  let merged = v.headRefOid;
   if (v.state === "OPEN") {
     try {
-      runOk(["gh", "pr", "merge", String(pr), "--repo", slug, "--squash"], { cwd: tmpdir() });
+      // Only the head just read, so what lands is what the cleanup below takes as merged.
+      runOk(["gh", "pr", "merge", String(pr), "--repo", slug, "--squash", "--match-head-commit", merged], { cwd: tmpdir() });
     } catch (e) {
-      let state: string;
+      let now: ReturnType<typeof prView>;
       try {
-        state = prView(slug, pr).state;
+        now = prView(slug, pr);
       } catch {
         throw new Error(`${(e as Error).message}\nPR #${pr} couldn't be read after that, so it may be merged: run this again`);
       }
-      if (state !== "MERGED") throw e;
+      if (now.state !== "MERGED") throw e;
+      merged = now.headRefOid;
     }
   }
-  const left = deleteMergedHead(slug, v, cfg);
+  const left = deleteMergedHead(slug, v.headRefName, merged, cfg, v.state === "OPEN");
   return `${v.state === "MERGED" ? `#${pr} was already merged` : `squash-merged #${pr}`} into ${cfg.stackBranch}${left ? `; ${left}` : ""}`;
 }
 
 /**
- * Delete a merged PR's branch on origin and in the agents' clone: left on origin, a later job on the same issue would
- * start from it. Only while it still points at what was merged: one that has moved holds newer work (a later job's, say),
- * so it stays. Returns null once it's gone, else what is left and why. Never throws, since the merge itself is done.
+ * Delete a merged PR's branch on origin, where a later job on the same issue would start from it, but only while it still
+ * points at `merged`: one that has moved holds newer work. With `local`, also the clone's branch. That is for the run that
+ * merged the PR: by a later one, another job may be working on a branch of that name, and ensureClone sweeps up the old
+ * one anyway. Returns null when nothing is left to say, else what is left and why. Never throws: the merge itself is done.
  */
-function deleteMergedHead(slug: string, v: Pick<PrInfo, "headRefName" | "headRefOid">, cfg: Config): string | null {
-  const { headRefName: branch, headRefOid: merged } = v;
+function deleteMergedHead(slug: string, branch: string, merged: string, cfg: Config, local: boolean): string | null {
+  const clone = clonePath(slug);
+  const tip = (ref: string) => run(["git", "-C", clone, "rev-parse", "--verify", "--quiet", ref]).stdout.trim();
   try {
-    const clone = ensureClone(slug, cfg); // fetches, so origin's refs are current
-    const tip = (ref: string) => run(["git", "-C", clone, "rev-parse", "--verify", "--quiet", ref]).stdout.trim();
+    if (existsSync(join(clone, ".git"))) remoteGit(clone, ["fetch", "origin", "--prune", "--quiet"], REMOTE_GIT_TIMEOUT_MS);
+    else ensureClone(slug, cfg);
     const onOrigin = tip(`refs/remotes/origin/${branch}`);
     if (onOrigin && onOrigin !== merged) return `${branch} has moved on origin since the merge, so it was kept`;
     // The lease makes origin refuse if the branch moved after that fetch.
     if (onOrigin) remoteGit(clone, ["push", "--quiet", `--force-with-lease=refs/heads/${branch}:${merged}`, "origin", `:refs/heads/${branch}`], REMOTE_GIT_TIMEOUT_MS);
-    const local = tip(`refs/heads/${branch}`);
-    if (local && local !== merged) return `the clone's ${branch} isn't what was merged, so it was kept`;
-    deleteLocalBranch(clone, branch);
-    return null;
   } catch (e) {
     // Without the command line, which would push the reason past the cut.
-    return `${branch} couldn't be deleted (${firstErrorLine((e as Error).message.replace(/^.* failed \(\d+\): /, ""))}): run this again`;
+    return `${branch} couldn't be deleted on origin (${firstErrorLine((e as Error).message.replace(/^.* failed \(\d+\): /, ""))}): run this again`;
   }
+  const own = local && tip(`refs/heads/${branch}`);
+  if (!own) return null;
+  if (own !== merged) return `the clone's ${branch} isn't what was merged, so it was kept`;
+  return deleteLocalBranch(clone, branch) ? null : `the clone's ${branch} couldn't be deleted`;
 }
 
 // ---------------------------------------------------------------- umbrella bookkeeping
