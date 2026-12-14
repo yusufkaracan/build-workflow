@@ -7,6 +7,7 @@ import type { QuotaState } from "./quota";
 import type { LiveCheckoutState } from "./livecheckout";
 import type { SelfUpdateState } from "./selfupdate";
 import type { T3PruneState } from "./t3prune";
+import type { T3ScheduleState } from "./t3schedules";
 
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
@@ -106,6 +107,8 @@ export type State = {
   quotaUnknownSince?: string;
   /** When this machine's Claude sign-in ends, as the pump's last pass read it (src/claudelogin.ts trackClaudeLogin). */
   claudeLogin?: ClaudeLoginState;
+  /** What is wrong with T3's copies of the pipeline's schedules, as the pump's last pass read them (src/t3schedules.ts). */
+  t3Schedules?: T3ScheduleState;
   /** Job worktrees the pump's sweep couldn't delete (src/workspace.ts sweepWorktrees); an entry goes once its path is gone. */
   stuckWorktrees?: StuckWorktree[];
   /** The live checkout's self-update (src/selfupdate.ts): a hold on launches, the last failure or skip. Only with `selfUpdate` on. */

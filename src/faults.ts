@@ -6,6 +6,7 @@ import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveChe
 import { pendingRetry, recheckNote, retryNote, short, type SelfUpdateState } from "./selfupdate";
 import { startStreak } from "./startstreak";
 import { neverStarted } from "./store";
+import { T3_SCHEDULE_PROBLEMS, T3_SCHEDULE_TITLES, T3_SCHEDULES, type T3ScheduleProblem, type T3ScheduleTitle } from "./t3schedules";
 import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWorktree, TickFailure, UpkeepCheck, UpkeepFailure } from "./store";
 
 /**
@@ -43,9 +44,12 @@ import type { CodexReviewFailure, DecisionFailure, Job, RepoInfo, State, StuckWo
  *  - digest-overdue:   no default `agentctl digest` has run for DIGEST_OVERDUE_HOURS (T3 skips a run for good when the
  *                      machine is off at that moment); a warning, the next one clears it. The digest itself leaves it
  *                      out and says which time it covers instead
+ *  - t3-schedule:      one of T3's two pipeline schedules is missing, switched off, of the wrong type or has another prompt
+ *                      than this checkout's t3/ file, so a merged prompt change isn't live (src/t3schedules.ts); a
+ *                      warning, cleared by the pass that finds them in line
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "workers-not-starting" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "upkeep-failing" | "launch-failing" | "digest-overdue";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "claude-login" | "quota-unknown" | "workers-not-starting" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind" | "repo-lookup-failing" | "upkeep-failing" | "launch-failing" | "digest-overdue" | "t3-schedule";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -137,6 +141,8 @@ export type FaultInput = {
   upkeepFailures?: State["upkeepFailures"];
   /** state.json's `digest`. */
   digest?: State["digest"];
+  /** state.json's `t3Schedules` (src/t3schedules.ts trackT3Schedules). */
+  t3Schedules?: State["t3Schedules"];
   /** Repos out of scope now (the config's exclude list): nothing there will ever clear a launch-failing or upkeep-failing fault. */
   excluded?: (repo: string) => boolean;
 };
@@ -427,21 +433,56 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
     });
   }
 
+  const schedules = scheduleProblems(inp.t3Schedules);
+  if (schedules.length) {
+    out.push({
+      kind: "t3-schedule",
+      title: `T3's schedules don't match the repo: ${schedules.map((s) => `${s.title} (${s.problems.join(", ")})`).join("; ")}`,
+      detail: schedules.map((s) => `${s.title}: ${s.problems.map((p) => SCHEDULE_PROBLEM[p](s.title)).join(", and ")}`).join("; "),
+      action: `Send the contents of \`t3/update-schedules.md\` to the control thread${schedules.some((s) => s.problems.includes("outdated prompt")) ? "; if you changed a prompt in T3 on purpose, set `\"t3ScheduleCheck\": false` in ~/.agent-workflow/config.json instead" : ""}`,
+      since: schedules.map((s) => s.since).sort()[0]!,
+      severity: "warn",
+    });
+  }
+
   const lastDigest = lastDigestAt(inp, now);
   const digestFrom = lastDigest ?? pastTime(inp.digest?.trackedSince, now);
   if (digestFrom !== null && now - digestFrom > DIGEST_OVERDUE_HOURS * 60 * MIN) {
     const since = new Date(digestFrom).toISOString();
+    // The schedule itself is the cause then, and the t3-schedule fault above says so: don't send the owner to run it.
+    const digestProblems = schedules.find((s) => s.title === "Agent digest")?.problems;
+    const digestOff = digestProblems?.includes("missing") ? "missing" : digestProblems?.includes("disabled") ? "switched off" : null;
     out.push({
       kind: "digest-overdue",
       title: lastDigest !== null ? `The daily digest hasn't run for ${ago(now - digestFrom)}` : "No daily digest has run on this machine yet",
       detail: `${lastDigest !== null ? `The last one ran at ${utc(since)}` : `The pump has been looking for one since ${utc(since)}`}; `
-        + "T3 skips a scheduled run for good when the machine is off at that time, and what needs you goes unreported until the next one",
-      action: "Run the `Agent digest` schedule in T3 now (or `agentctl digest` in a terminal); if that schedule is gone, recreate it as in step 4 of `t3/control-thread-bootstrap.md`",
+        + (digestOff
+          ? `T3's \`Agent digest\` schedule is ${digestOff}, so no digest will run until that's fixed`
+          : "T3 skips a scheduled run for good when the machine is off at that time, and what needs you goes unreported until the next one"),
+      action: digestOff
+        ? "Run `agentctl digest` in a terminal for now, and fix the schedule with `t3/update-schedules.md`"
+        : "Run the `Agent digest` schedule in T3 now (or `agentctl digest` in a terminal); if that schedule is gone, recreate it as in step 4 of `t3/control-thread-bootstrap.md`",
       since,
       severity: "warn",
     });
   }
   return out;
+}
+
+/** What each problem with a T3 schedule means, for the t3-schedule fault. */
+const SCHEDULE_PROBLEM: Record<T3ScheduleProblem, (title: T3ScheduleTitle) => string> = {
+  missing: () => "T3 has no schedule with this title, so it never runs",
+  disabled: () => "it's switched off in T3, so it never runs",
+  "wrong type": (t) => `its type in T3 isn't \`${T3_SCHEDULES[t].type}\``,
+  "outdated prompt": (t) => `T3's copy of its prompt differs from \`${T3_SCHEDULES[t].prompt}\`; T3 made that copy when the schedule was created, so later changes to the file aren't live`,
+};
+
+/** The problems in state.t3Schedules, in a fixed order, leaving out anything that isn't a schedule, problem or time we know. */
+function scheduleProblems(rec: State["t3Schedules"]): { title: T3ScheduleTitle; problems: T3ScheduleProblem[]; since: string }[] {
+  return T3_SCHEDULE_TITLES.flatMap((title) => {
+    const problems = T3_SCHEDULE_PROBLEMS.filter((p) => Number.isFinite(Date.parse(rec?.[title]?.[p] ?? "")));
+    return problems.length ? [{ title, problems, since: problems.map((p) => rec![title]![p]!).sort()[0]! }] : [];
+  });
 }
 
 /** A recorded ISO time in ms, or null when it's missing, malformed or in the future (the clock moved back). */
@@ -668,7 +709,7 @@ export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
  * `excluded` (the config's exclude list) keeps repos out of scope now out of the repo-lookup, upkeep and launch-failing faults,
  * even before the cached repo list catches up. `windowStart` is the window's exact start, when `windowHours` is rounded.
  */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache" | "claudeLogin" | "upkeepFailures" | "digest">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean, windowStart?: number): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout" | "repoCache" | "claudeLogin" | "upkeepFailures" | "digest" | "t3Schedules">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS, excluded?: (repo: string) => boolean, windowStart?: number): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours, windowStart, excluded,
@@ -683,6 +724,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     liveCheckout: state.liveCheckout,
     upkeepFailures: state.upkeepFailures,
     digest: state.digest,
+    t3Schedules: state.t3Schedules,
     repos: excluded ? state.repoCache?.repos.filter((r) => !excluded(r.slug)) : state.repoCache?.repos,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });

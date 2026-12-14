@@ -14,6 +14,7 @@ import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
 import { selectLaunches, type Launch } from "./select";
 import { liveCheckoutTick } from "./livecheckout";
+import { checkT3Schedules, trackT3Schedules, type T3ScheduleReading } from "./t3schedules";
 import { failingOutsideChecks, ghAuthed, timerActive, type OutsideProbe } from "./outsidechecks";
 import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
@@ -118,7 +119,7 @@ function recordTickFailure(e: unknown) {
 
 /**
  * What one pass talks to outside the pump: config, GitHub, git, the quota dashboard, /proc, the self-update, the
- * `claude` CLI and the webhook. State, job records and the files under PATHS stay real. Tests swap these out.
+ * `claude` CLI, T3's database and the webhook. State, job records and the files under PATHS stay real. Tests swap these out.
  */
 export type TickIO = {
   loadConfig: typeof loadConfig;
@@ -126,6 +127,8 @@ export type TickIO = {
   realSelfUpdateIO: typeof realSelfUpdateIO;
   liveCheckoutTick: typeof liveCheckoutTick;
   claudeLogin: (now: number) => ClaudeLogin;
+  /** What is wrong with T3's copies of the pipeline's schedules; null when that can't be told. */
+  t3Schedules: (cfg: Config) => T3ScheduleReading | null;
   syncAnswers: typeof syncAnswers;
   sweepWorktrees: () => ReturnType<typeof sweepWorktrees>;
   readWebhook: typeof readWebhook;
@@ -154,6 +157,7 @@ export const realTickIO: TickIO = {
   realSelfUpdateIO,
   liveCheckoutTick,
   claudeLogin: (now) => readClaudeLogin(now),
+  t3Schedules: (cfg) => checkT3Schedules(cfg),
   syncAnswers,
   sweepWorktrees: () => sweepWorktrees(),
   readWebhook,
@@ -327,6 +331,13 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       await io.liveCheckoutTick(cfg, state, suIO);
     } catch (e) {
       log(`live checkout check failed: ${(e as Error)?.message ?? e}`);
+    }
+    // T3's copies of the schedule prompts against this checkout's, also while paused: a warning at most, never a hold.
+    // The process that just self-updated stopped above, so this always compares with the files of the code that runs.
+    try {
+      trackT3Schedules(state, cfg.t3ScheduleCheck === false ? null : io.t3Schedules(cfg), now);
+    } catch (e) {
+      log(`T3 schedule check failed: ${tickErrorText(e)}`);
     }
   } else hold = recordedHold(cfg, state.selfUpdate);
 

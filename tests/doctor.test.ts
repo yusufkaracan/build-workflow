@@ -350,6 +350,7 @@ describe("doctor: pipeline faults and repos on hold", () => {
     "upkeep-failing": { loadState: () => ({ upkeepFailures: { umbrella: { "octo/app": { since: minsAgo(181), lastAt: minsAgo(1), count: 18, error: "umbrella read returned no data: HTTP 401: Bad credentials" } } } }) },
     "launch-failing": { listJobs: () => [90, 60, 30].map((m) => ({ ...stalled(`j${m}`, m), status: "failed", summary: "launch failed: gh down", launchFailed: true, labelStepFailed: "edit" }) as Job) },
     "digest-overdue": { loadState: () => ({ digest: { lastAt: minsAgo(27 * 60) } }) },
+    "t3-schedule": { loadState: () => ({ t3Schedules: { "Agent digest": { "outdated prompt": minsAgo(60) } } }) },
     "tick-failing": { loadState: () => ({ tickFailure: { since: minsAgo(25), lastAt: minsAgo(5), count: 3, error: "gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit" } }) },
   };
   /** The faults the digest and overview compute from the same inputs. */

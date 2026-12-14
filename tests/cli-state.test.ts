@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { OLD_DIGEST_PROMPT, t3Fixture } from "./fixtures/t3-schedules-db";
 import { REPO_ROOT } from "../src/config";
 import { LABELS, LABELS_VERSION } from "../src/github";
 
@@ -142,4 +143,41 @@ describe("agentctl digest records that it ran (#145)", () => {
     expect(stateText()).toBe("{ damaged");
     expect(readFileSync(join(home, "logs", "pump.log"), "utf8")).toContain("digest: couldn't record that it ran: ");
   }, 30_000);
+});
+
+describe("agentctl tick compares T3's schedules with t3/ (#147)", () => {
+  test("an old digest prompt shows in status, doctor, overview --json and digest until T3 has the repo's; no token or secret anywhere", () => {
+    const t3 = t3Fixture();
+    const home = scratch("cli-schedules");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ grindDir: scratch("cli-schedules-repos"), owners: ["o"], t3Home: t3.home, t3WorktreePrune: false, quota: { url: "http://127.0.0.1:1/" } }));
+    writeFileSync(join(home, "PAUSED"), "now");
+    // Everything the pass and doctor would call outside: each fails, so the pass ends paused with a failed search.
+    const bin = scratch("cli-schedules-bin");
+    for (const b of ["gh", "git", "claude", "systemctl"]) {
+      writeFileSync(join(bin, b), "#!/usr/bin/env bash\necho 'stub' >&2\nexit 1\n");
+      chmodSync(join(bin, b), 0o755);
+    }
+    let seen = "";
+    const agentctl = (...args: string[]) => {
+      const p = Bun.spawnSync([process.execPath, join(REPO_ROOT, "agentctl.ts"), ...args], { env: { ...process.env, AGENT_HOME: home, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe" });
+      seen += p.stdout.toString() + p.stderr.toString();
+      return p.stdout.toString();
+    };
+    const surfaces = () => [agentctl("status"), agentctl("doctor"), agentctl("overview", "--json"), agentctl("digest", "--hours", "24")];
+
+    t3.set([t3.job(), t3.digest({ prompt: OLD_DIGEST_PROMPT })]);
+    agentctl("tick");
+    const before = surfaces();
+    for (const text of before) expect(text).toContain("T3's schedules don't match the repo: Agent digest (outdated prompt)");
+    const fault = JSON.parse(before[2]!).pipelineFaults.find((f: { kind: string }) => f.kind === "t3-schedule");
+    expect(Object.keys(fault).sort()).toEqual(["action", "detail", "kind", "severity", "since", "title"]);
+    seen += readFileSync(join(home, "state.json"), "utf8");
+
+    t3.set([t3.job(), t3.digest()]);
+    agentctl("tick");
+    for (const text of surfaces()) expect(text).not.toContain("T3's schedules");
+    seen += readFileSync(join(home, "logs", "pump.log"), "utf8");
+    expect(seen).not.toContain("MARKER");
+    expect(seen).not.toContain("When the owner replies in this thread");
+  }, 60_000);
 });

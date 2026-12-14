@@ -66,6 +66,12 @@ describe("this machine's config", () => {
     expect(() => readConfig(undefined, null, write({ claudeLoginHold: "no" }))).toThrow(/"claudeLoginHold" must be true or false/);
   });
 
+  test("can turn the T3 schedule check off; the repo's config.json leaves it on (unset)", () => {
+    expect(readConfig(undefined, null, null).t3ScheduleCheck).toBeUndefined();
+    expect(readConfig(undefined, null, write({ t3ScheduleCheck: false })).t3ScheduleCheck).toBe(false);
+    expect(() => readConfig(undefined, null, write({ t3ScheduleCheck: "no" }))).toThrow(/"t3ScheduleCheck" must be true or false/);
+  });
+
   test("overrides any config.json value, one level deep, under the owner's settings", () => {
     const base = readConfig(undefined, null, null);
     const machine = write({ maxWorkers: 2, quota: { url: "http://127.0.0.1:1/quotas" }, stackBranch: "bot/stack" });
