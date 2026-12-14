@@ -9,7 +9,7 @@ import type { DecideResult } from "../src/decisions";
 // (tests/fixtures/fake-gh.ts) first on PATH, so the retry goes through every GitHub step `decide` takes.
 type Pass = { recorded: string[]; pending: string[]; state: Record<string, any>; gh: { calls: string[]; lockedCalls?: string[]; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }> } };
 type Scenario = Record<"first" | "early" | "retry", Pass> & { digest: { error: string | null; result?: DecideResult; gh: Pass["gh"]; pending: string[] } | null };
-type Name = "changed" | "blockedRead" | "visionRead" | "blockedNote" | "digestAnswer" | "digestLater" | "noSuchBlocked" | "noVision";
+type Name = "changed" | "blockedRead" | "visionRead" | "secondRead" | "blockedNote" | "digestAnswer" | "digestLater" | "noSuchBlocked" | "noVision";
 let out: Scenario & Record<Name, Scenario> & { stale: string; reconciled: string; reconcileError: string | null; log: string };
 const NOTE = "Owner decision on #7 (Ship it?): A: Yes.";
 const decided = (pass: Pass) => pass.gh.issues["1"].body.match(/you decided \(#7\)/g)?.length ?? 0;
@@ -103,6 +103,14 @@ describe("decide, when a GitHub call before the close fails", () => {
     expect(notes(out.blockedRead.first.gh)).toEqual([]);
   });
 
+  test("no blocked issue is released until every one of them was read and has its note", () => {
+    retried(out.secondRead, "can't read o/a#9"); // #8 keeps agent:needs-human until the retry
+    expect(notes(out.secondRead.first.gh)).toEqual([NOTE]);
+    const second = out.secondRead.retry.gh.issues["9"];
+    expect(second.labels).toEqual([]);
+    expect(second.comments.map((c) => c.body)).toEqual([NOTE]);
+  });
+
   test("a vision issue that can't be read gets the decision from the retry", () => {
     retried(out.visionRead, "gh issue list");
     expect(decided(out.visionRead.first)).toBe(0);
@@ -116,7 +124,7 @@ describe("decide, when a GitHub call before the close fails", () => {
 
   test("a digest answer that can't be posted on the decision issue changes nothing else", () => {
     const { digest, first } = out.digestAnswer;
-    expect(digest!.error).toBe("comment on o/a#7 failed: HTTP 502: Bad Gateway");
+    expect(digest!.error).toStartWith("comment on o/a#7 failed: HTTP 502: Bad Gateway. Nothing was recorded");
     expect(digest!.gh.calls).toEqual(["issue view 7", "issue comment 7"]);
     expect(digest!.gh.issues["7"]).toMatchObject({ state: "OPEN", comments: [] });
     expect(digest!.gh.issues["8"]).toMatchObject({ labels: ["agent:needs-human"], comments: [] });

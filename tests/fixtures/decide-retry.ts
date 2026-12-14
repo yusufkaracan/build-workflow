@@ -38,6 +38,7 @@ function scenario({ fail = { "issue close 7": 1 }, between = () => {}, digest = 
       ...(vision && { 1: { number: 1, title: "Vision", body: "## Owner directives\n\n## Log\n- 2026-12-01: started", state: "OPEN", labels: ["agent:vision"], comments: [] } }),
       7: { number: 7, title: "❓ Ship it?", body: DECISION.replace("#8", blocks), state: "OPEN", labels: ["agent:decision"], comments: digest ? [] : [{ author: "o", body: "A" }] },
       8: { number: 8, title: "Blocked", body: "", state: "OPEN", labels: ["agent:needs-human"], comments: [] },
+      9: { number: 9, title: "Also blocked", body: "", state: "OPEN", labels: ["agent:needs-human"], comments: [] },
     },
   }));
   const state: State = { repos: {}, plansByDay: {} };
@@ -75,6 +76,7 @@ console.log(JSON.stringify({
   ...scenario(), changed, stale, reconciled, reconcileError,
   blockedRead: scenario({ fail: { "issue view 8": 1 } }),
   visionRead: scenario({ fail: { "issue list --label": 1 } }),
+  secondRead: scenario({ fail: { "issue view 9": 1 }, blocks: "#8, #9" }),
   blockedNote: scenario({ fail: { "issue comment 8": 1 } }),
   digestAnswer: scenario({ digest: true, fail: { "issue comment 7": 1 } }),
   digestLater: scenario({ digest: true, fail: { "issue view 8": 1 } }),

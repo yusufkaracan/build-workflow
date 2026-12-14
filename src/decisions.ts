@@ -319,7 +319,8 @@ export function recordAnswer(repo: string, d: Pick<Recorded, "number" | "questio
  * Record the owner's answer to a decision issue. `postAnswer` is false when the answer is already an
  * owner comment on the issue (found by the pump), true when it came in through the digest thread.
  * Any GitHub call that fails throws before the close, so the decision stays open and syncAnswers retries it from the
- * owner's comment on it. Each step leaves alone what an earlier attempt already did.
+ * owner's comment on it. Each step leaves alone what an earlier attempt already did. Only a digest answer that can't be
+ * posted isn't retried: it isn't on GitHub, so the error says to send it again.
  */
 export function decide(cfg: Config, repo: string, number: number, answer: string, opts: { postAnswer: boolean; via: string }): DecideResult {
   const ref = `${repo}#${number}`;
@@ -333,7 +334,13 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   const owner = cfg.owners[0];
 
   // 1. The answer, in the owner's words, on the decision issue. No 🤖: it is the owner's instruction.
-  if (opts.postAnswer) commentChecked(repo, number, `**Decision:** ${full}\n\n_@${owner} answered this ${opts.via} on ${date}._`);
+  if (opts.postAnswer) {
+    try {
+      commentChecked(repo, number, `**Decision:** ${full}\n\n_@${owner} answered this ${opts.via} on ${date}._`);
+    } catch (e) {
+      throw new Error(`${(e as Error).message}. Nothing was recorded, and the pump can't retry an answer that isn't on the issue: run this again, or comment the answer on ${ref}`);
+    }
+  }
 
   // 2. The vision issue, so every future plan turn treats it as binding.
   const vision = visionIssue(repo);
@@ -345,9 +352,11 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   // 3. Unblock what was waiting on this, unless another open decision still blocks it.
   //    A retry after a later step failed finds the note it already posted, and doesn't post it again; a retry with a
   //    changed answer posts the new one, so the blocked issue's latest note for this decision is always the answer.
+  //    Every issue is read and gets its note before any label goes: if one of them fails, none was released yet, so the
+  //    retry can't remove an agent:needs-human that a job on a released issue put back meanwhile.
   const others = openDecisions(cfg).filter((d) => d.repo.toLowerCase() === repo.toLowerCase() && d.number !== number);
-  const unblocked: number[] = [];
-  for (const b of parsed.blocks) {
+  const waiting: number[] = [];
+  for (const b of new Set(parsed.blocks)) {
     const v = viewBlocked(repo, b);
     if (!v) {
       // A typo under "## Blocks": failing on it would keep the decision open forever.
@@ -357,11 +366,9 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
     const note = `Owner decision on #${number} (${parsed.question}): ${full}`;
     if (!hasDecisionComment(v.comments, owner, number, note)) commentChecked(repo, b, note);
     if (others.some((d) => d.blocks.includes(b))) continue;
-    if (v.state === "OPEN" && v.labels.includes("agent:needs-human")) {
-      editLabels(repo, b, [], ["agent:needs-human"]);
-      unblocked.push(b);
-    }
+    if (v.state === "OPEN" && v.labels.includes("agent:needs-human")) waiting.push(b);
   }
+  for (const b of waiting) editLabels(repo, b, [], ["agent:needs-human"]);
 
   // 4. Give the repo the next improvement turn so the planner acts on the answer. Before the close, so a closed decision
   //    always has its record; a retry after the close failed keeps the entry (and a plan turn's handledAt) when the
@@ -372,7 +379,7 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   // 5. Close it.
   runOk(["gh", "issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
   log(`decision ${ref} recorded (${opts.via}): ${oneLine(full).slice(0, 120)}`);
-  return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };
+  return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked: waiting, note: vision ? undefined : "no open vision issue to record it in" };
 }
 
 /**
