@@ -4,7 +4,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PATHS, readConfig } from "../../src/config";
-import { decide, pendingDecisions, reconcileVision, settleDecisions, syncAnswers, type DecideResult } from "../../src/decisions";
+import { decide, pendingDecisions, reconcileVision, recordAnswer, settleDecisions, syncAnswers, type DecideResult } from "../../src/decisions";
 import type { IssueRef } from "../../src/github";
 import type { State } from "../../src/store";
 
@@ -102,6 +102,8 @@ function actions() {
     },
     comment: (n: number, body: string, createdAt = new Date().toISOString()) => change((is) => is[n].comments.push({ author: "o", body, createdAt })),
     close: (n: number) => change((is) => Object.assign(is[n], { state: "CLOSED", closedAt: new Date().toISOString() })),
+    /** `decide` as the pump calls it, with the answer it read before the issue changed. */
+    decideStale: (n: number, answer: string) => void decide(cfg, "o/a", n, answer, { postAnswer: false, via: "on GitHub" }),
     decide: (n: number, answer: string) => (passes.error = error(() => decide(cfg, "o/a", n, answer, { postAnswer: true, via: "in the agent digest thread" }))),
     settle: (n: number) => settleDecisions("o/a", [n], "job-1"),
   };
@@ -144,6 +146,15 @@ console.log(JSON.stringify({
     byDecide: closing((s) => (s.comment(7, "A"), s.pass("seen", 0), s.settle(7), s.comment(7, "thanks!", "2099-01-01T00:00:00Z"), s.pass("look", 10), s.pass("later", 60))),
     // The first answer was recorded but the close failed; the owner then changed it while closing.
     changed: closing((s) => (s.comment(7, "A"), s.pass("seen", 0), s.comment(7, "B"), s.close(7), s.pass("look", 30), s.pass("later", 60)), { fail: { "issue close 7": 1 } }),
+    // Between the pump's look and `decide`'s own read, the owner changed the answer and closed the issue.
+    raced: closing((s) => (s.comment(7, "A"), s.comment(7, "B"), s.close(7), s.decideStale(7, "A"), s.pass("look", 10))),
+    // 31 answers recorded for the repo before the pump looks at the first one again.
+    many: closing((s) => {
+      s.comment(7, "A");
+      s.pass("seen", 0);
+      for (let n = 100; n < 131; n++) recordAnswer("o/a", { number: n, question: "q", answer: "a" });
+      s.pass("look", 10);
+    }),
     noAnswer: closing((s) => (s.pass("seen", 0), s.comment(7, "🤖 No longer needed."), s.close(7), s.pass("look", 10), s.pass("later", 60))),
     noteAfter: closing((s) => (s.comment(7, "A"), s.pass("seen", 0), s.pass("noted", 10), s.comment(9, "B"), s.pass("look", 20)), { blocks: "#9" }),
     noteBefore: closing((s) => (s.pass("seen", 0), s.comment(7, "A"), s.comment(9, "B"), s.pass("look", 10)), { blocks: "#9" }),

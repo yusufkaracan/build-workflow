@@ -41,6 +41,14 @@ const updateLog = (mutate: (dl: DecisionLog) => void) =>
     mutate(dl);
   });
 
+/**
+ * Recorded answers kept per repo. Far more than can be answered between two passes: a closed decision the pump still has
+ * to look at must find its record here, or its answer would be recorded again.
+ */
+const MAX_RECORDED = 200;
+/** A decision whose repo GitHub no longer shows is given up after this long: enough for a daily digest to show the fault. */
+export const REPO_GONE_HOURS = 48;
+
 /** A plan turn that leaves a decision unhandled this many times stops getting priority for it. */
 export const MAX_DECISION_TURNS = 3;
 const isPending = (d: Recorded) => !d.handledAt && (d.turns ?? 0) < MAX_DECISION_TURNS;
@@ -313,13 +321,14 @@ export function recordAnswer(repo: string, d: Pick<Recorded, "number" | "questio
     if (same(dl)) return;
     const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
     r.decidedAt = at;
-    r.decided = [...r.decided.filter((x) => x.number !== d.number), { number: d.number, at, question: d.question, answer: d.answer, urgent: d.urgent }].slice(-30);
+    r.decided = [...r.decided.filter((x) => x.number !== d.number), { number: d.number, at, question: d.question, answer: d.answer, urgent: d.urgent }].slice(-MAX_RECORDED);
   });
 }
 
 /**
  * Record the owner's answer to a decision issue. `postAnswer` is false when the answer is already an
- * owner comment on the issue (found by the pump), true when it came in through the digest thread.
+ * owner comment on the issue (found by the pump), true when it came in through the digest thread. With false, the answer
+ * is read from the issue again here: one the owner changed since the pump's look must not be recorded as it was then.
  * Any GitHub call that fails throws and leaves the issue as open or closed as it was, so syncAnswers retries it from the
  * owner's comment on it. Each step leaves alone what an earlier attempt already did. Only a digest answer that can't be
  * posted isn't retried: it isn't on GitHub, so the error says to send it again.
@@ -331,9 +340,12 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   const issue = viewIssue(repo, number) ?? (() => { throw new Error(`can't read ${ref}`); })();
   if (!issue.labels.includes(DECISION_LABEL)) throw new Error(`${ref} is not an ${DECISION_LABEL} issue`);
   const closed = issue.state !== "OPEN";
-  if (closed) {
-    const recorded = recordedAnswer(repo, number);
-    if (recorded !== undefined && unrecordedAnswer(issue, cfg.owners[0], recorded) === null) throw new Error(`${ref} is already closed (decided earlier?)`);
+  const recorded = closed ? recordedAnswer(repo, number) : undefined;
+  const current = unrecordedAnswer(issue, cfg.owners[0], recorded);
+  if (recorded !== undefined && current === null) throw new Error(`${ref} is already closed (decided earlier?)`);
+  if (!opts.postAnswer) {
+    if (current === null) throw new Error(`${ref} no longer has an answer from the owner`);
+    answer = current;
   }
   const parsed = parseDecision(issue.title, issue.body);
   const full = expandAnswer(answer, parsed.options);
@@ -431,7 +443,7 @@ export function ownerAnswer(comments: IssueFull["comments"], owner: string): str
   const mine = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && !c.body.trimStart().startsWith("🤖") && notedDecision(c.body) === null);
   const last = mine.at(-1);
   if (!last) return null;
-  return last.body.replace(RELAYED, "").replace(/\n+_@[\w-]+ answered this [\s\S]*$/, "").trim() || null;
+  return last.body.replace(RELAYED, "").replace(/\n+_@[\w-]+ answered this [^\n]*\._\s*$/, "").trim() || null;
 }
 
 /** The answer decisions.json holds for a decision; undefined when it has none. */
@@ -538,13 +550,14 @@ export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: Sy
       if (isOpen && updatedAt !== undefined) seen[key] = updatedAt;
       else delete seen[key];
     } catch (e) {
-      // A repo deleted since: there is nothing to record its decision in, and a retry would fail forever.
-      if (updatedAt === undefined && tickErrorText(e).includes("Could not resolve to a Repository")) {
+      trackDecisionFailure(state, key, e, now);
+      // GitHub says the same for a deleted repo and one this login can't read for now, so keep trying for a while. A
+      // deleted one has nowhere to record the answer, and its fault would stay forever.
+      if (updatedAt === undefined && tickErrorText(e).includes("Could not resolve to a Repository") && now - Date.parse(failures[key]!.since) >= REPO_GONE_HOURS * 3_600_000) {
         delete failures[key];
-        say(`decision ${key}: forgotten, GitHub has no such repo anymore`);
+        say(`decision ${key}: given up after ${REPO_GONE_HOURS} h, its repo is deleted or this login can't read it`);
         return;
       }
-      trackDecisionFailure(state, key, e, now);
       say(`decision ${key}: ${tickErrorText(e)} (retrying in ${DECISION_RETRY_MINUTES} min)`);
     }
   };

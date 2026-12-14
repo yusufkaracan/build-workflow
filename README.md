@@ -38,7 +38,7 @@ There is never more than one job per repo at a time.
 - Decisions already waiting for you stay yours. To hand one to the agents, answer "your call" or "let the council decide": the next plan turn settles it with the council.
 
 **Decisions** (`src/decisions.ts`):
-- The daily digest asks you every open `agent:decision` issue, numbered, with its options. Reply in the "🤖 Agent pipeline" thread (`3: B`, `3: B, but only on the PDF`, `resume#7: remove it`), or comment on the issue on GitHub. The pump picks up GitHub comments on its next run. Closing the issue with your answer ("Close with comment") works too; closing it without one records nothing.
+- The daily digest asks you every open `agent:decision` issue, numbered, with its options. Reply in the "🤖 Agent pipeline" thread (`3: B`, `3: B, but only on the PDF`, `resume#7: remove it`), or comment on the issue on GitHub. The pump picks up GitHub comments on its next run. Closing the issue with your answer ("Close with comment") works too; closing it without one records nothing. If you close it within minutes of it being filed, before the pump has seen it open, record the answer with `agentctl decide <repo>#<n> "<answer>"`.
 - Your answer is recorded word for word, through `agentctl decide`:
   - on the decision issue, which is then closed,
   - in the vision issue's **Owner decisions** section, as `you decided (#n): <question> → <answer>`, plus a Log line. Planners treat that section as binding, like Owner directives,

@@ -12,7 +12,7 @@ type Scenario = Record<"first" | "early" | "retry", Pass> & { digest: { error: s
 type Name = "changed" | "blockedRead" | "visionRead" | "secondRead" | "blockedNote" | "digestAnswer" | "digestLater" | "noSuchBlocked" | "noVision";
 /** One pass of a `closing` scenario: what it recorded, the GitHub calls it made, and what it left. `log` is decisions.json's. */
 type Look = { recorded: string[]; calls: string[]; state: Record<string, any>; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }>; log: { number: number; answer: string; handledAt?: string; handledBy?: string }[] };
-type Closing = "withAnswer" | "machineOff" | "afterFailure" | "failsPartway" | "byHand" | "byDecide" | "changed" | "noAnswer" | "noteAfter" | "noteBefore";
+type Closing = "withAnswer" | "machineOff" | "afterFailure" | "failsPartway" | "byHand" | "byDecide" | "changed" | "raced" | "many" | "noAnswer" | "noteAfter" | "noteBefore";
 let out: Scenario & Record<Name, Scenario> & { closing: Record<Closing, Record<string, Look>>; stale: string; reconciled: string; reconcileError: string | null; log: string };
 const NOTE = "Owner decision on #7 (Ship it?): A: Yes.";
 const decided = (pass: Pass) => pass.gh.issues["1"].body.match(/you decided \(#7\)/g)?.length ?? 0;
@@ -254,6 +254,18 @@ describe("a decision the owner closed", () => {
     expect(answers(s.look)).toEqual(["#7 B: No."]);
     expect(inVision(s.look)).toEqual(["you decided (#7):** Ship it? → **B: No.**"]);
     quiet(s.later);
+  });
+
+  test("with a changed answer, between the pump's look and the recording, gets the changed one", () => {
+    const { look } = out.closing.raced;
+    expect(answers(look)).toEqual(["#7 B: No."]);
+    expect(bodies(look, 8)).toEqual([N7B]);
+  });
+
+  test("isn't recorded again after many other answers", () => {
+    const { look } = out.closing.many;
+    expect(look.recorded).toEqual([]);
+    expect(look.calls).toEqual(["issue view 7"]);
   });
 
   test("without an answer records nothing, changes nothing and logs one line", () => {

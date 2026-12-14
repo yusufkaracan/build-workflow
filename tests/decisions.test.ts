@@ -143,6 +143,10 @@ describe("ownerAnswer", () => {
     expect(ownerAnswer([c("me", "B please"), c("me", "🤖 noted"), c("someone", "A!")], "me")).toBe("B please");
     expect(ownerAnswer([c("me", "🤖 started")], "me")).toBeNull();
   });
+  test("removes only the footer `decide` added, not a line of the answer that looks like one", () => {
+    const full = "Keep it.\n\n_@me answered this elsewhere._\n\nDon't delete backups.";
+    expect(ownerAnswer([c("me", `**Decision:** ${full}\n\n_@me answered this in the agent digest thread on 2026-10-26._`)], "me")).toBe(full);
+  });
   test("ignores the note `decide` posts for another decision, before or after the owner's own comment", () => {
     const note = c("me", "Owner decision on #7 (Ship it?): A: Yes.");
     expect(ownerAnswer([note], "me")).toBeNull();
@@ -408,9 +412,27 @@ describe("syncAnswers: an answer that fails to record is retried, not dropped", 
       expect(left(fake([view]))).toEqual({ recorded: [], calls: ["view o/a#1"], logged: [] });
   });
 
-  test("a deleted repo's decision is forgotten, not retried forever", () => {
-    const f = fake([new Error("can't read o/a#1: GraphQL: Could not resolve to a Repository with the name 'o/a'. (repository)")]);
-    expect(left(f)).toEqual({ recorded: [], calls: ["view o/a#1"], logged: ["decision o/a#1: forgotten, GitHub has no such repo anymore"] });
+  const noRepo = new Error("can't read o/a#1: GraphQL: Could not resolve to a Repository with the name 'o/a'. (repository)");
+  test("a decision whose repo GitHub doesn't show is retried for 48 h, then given up", () => {
+    const state = seen();
+    const f = fake([noRepo]);
+    for (const m of [0, 30, 48 * 60 - 30]) {
+      syncAnswers(owned, state, [], f.io, min(m));
+      expect(state.decisionFailures!["o/a#1"]!.since).toBe(at(0));
+    }
+    syncAnswers(owned, state, [], f.io, min(48 * 60));
+    expect(state.decisionFailures).toBeUndefined();
+    expect(f.logged.at(-1)).toBe("decision o/a#1: given up after 48 h, its repo is deleted or this login can't read it");
+    syncAnswers(owned, state, [], f.io, min(49 * 60));
+    expect(f.calls).toHaveLength(4);
+  });
+
+  test("access to the repo that comes back before that still records the answer", () => {
+    const state = seen();
+    const f = fake([noRepo, issue("CLOSED")]);
+    syncAnswers(owned, state, [], f.io, min(0));
+    expect(syncAnswers(owned, state, [], f.io, min(600))).toEqual(["o/a#1"]);
+    expect(state.decisionFailures).toBeUndefined();
   });
 
   test("one that left the open list and can't be read, or fails to record, is a failure, retried after 30 min", () => {
