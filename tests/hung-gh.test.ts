@@ -181,63 +181,98 @@ describe("agentctl with a gh that never answers", () => {
   });
 
   describe("stack merge", () => {
-    const HEAD = "a".repeat(40);
-    /** `gh` for PR #7: `$S` holds its state and `$S.ref` the branch's head on origin; `merge` and `del` are what those calls do. */
-    const merge = (opts: { state?: string; ref?: string | null; merge?: string; del?: string }) => {
-      const S = join(scratch("hung-gh-pr"), "state");
-      writeFileSync(S, opts.state ?? "OPEN");
-      if (opts.ref !== null) writeFileSync(`${S}.ref`, opts.ref ?? HEAD);
-      const view = JSON.stringify({ number: 7, url: "u", headRefOid: HEAD, baseRefName: "agent/improvements", headRefName: "agent/imp-5", mergeable: "MERGEABLE" });
-      const t = setup(`S=${S}
-case "$*" in
-"pr view"*) echo '${view}' | sed "s/^{/{\\"state\\":\\"$(cat $S)\\",/"; exit 0;;
-"pr merge"*) echo x >> $S.merges; ${opts.merge ?? "printf MERGED > $S; exit 0"};;
-"api repos/o/r1/git/ref/heads/agent/imp-5"*) cat $S.ref 2>/dev/null && exit 0; echo "gh: Not Found (HTTP 404)" >&2; exit 1;;
-"api -X DELETE repos/o/r1/git/refs/heads/agent/imp-5") ${opts.del ?? "rm $S.ref; exit 0"};;
+    const BRANCH = "agent/imp-5";
+    /**
+     * PR #7 (agent/imp-5 into the stack) with a real bare origin and the agents' clone of it. The fake `gh` reads the PR's
+     * state from $STATE; `onMerge` (bash) is what `gh pr merge` does, after which it hangs unless it exits.
+     */
+    const merge = (opts: { state?: string; onMerge?: string } = {}) => {
+      const dir = scratch("hung-gh-pr");
+      const state = join(dir, "state");
+      const merges = join(dir, "merges");
+      const view = join(dir, "view");
+      const t = setup(`STATE='${state}'
+case "$1 $2" in
+"pr view") sed "s/STATE/$(cat "$STATE")/" '${view}'; exit 0;;
+"pr merge") echo x >> '${merges}'; ${opts.onMerge ?? 'printf MERGED > "$STATE"; exit 0'};;
 esac`);
-      const go = () => {
-        const { r } = t.agentctl(["stack", "merge", "o/r1", "7"], { AGENT_GH_TIMEOUT_MS: "1000" });
-        return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+      const git = (cwd: string, ...a: string[]) => runOk(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...a]).trim();
+      const origin = join(dir, "origin.git");
+      const clone = join(t.home, "repos", "o", "r1");
+      runOk(["git", "init", "-q", "--bare", "-b", "main", origin]);
+      runOk(["git", "clone", "-q", origin, clone]);
+      git(clone, "commit", "-q", "--allow-empty", "-m", "base");
+      git(clone, "push", "-q", "origin", "HEAD:refs/heads/main");
+      git(clone, "checkout", "-q", "-b", BRANCH);
+      git(clone, "commit", "-q", "--allow-empty", "-m", "work");
+      git(clone, "push", "-q", "-u", "origin", BRANCH);
+      const head = git(clone, "rev-parse", "HEAD");
+      writeFileSync(state, opts.state ?? "OPEN");
+      writeFileSync(view, JSON.stringify({ number: 7, url: "u", state: "STATE", headRefOid: head, baseRefName: "agent/improvements", headRefName: BRANCH, mergeable: "MERGEABLE" }));
+      const ref = (cwd: string) => run(["git", "-C", cwd, "rev-parse", "--verify", "--quiet", `refs/heads/${BRANCH}`]).stdout.trim() || null;
+      return {
+        git, origin, clone, head,
+        go: () => {
+          const { r } = t.agentctl(["stack", "merge", "o/r1", "7"], { AGENT_GH_TIMEOUT_MS: "1000" });
+          return { code: r.exitCode, out: r.stdout.toString().trim(), err: r.stderr.toString() };
+        },
+        branches: () => ({ origin: ref(origin), clone: ref(clone) }),
+        merges: () => (existsSync(merges) ? readFileSync(merges, "utf8").length / 2 : 0),
       };
-      return { go, branchLeft: () => existsSync(`${S}.ref`), merges: () => (existsSync(`${S}.merges`) ? readFileSync(`${S}.merges`, "utf8").length / 2 : 0), S };
     };
 
     test("a merge that timed out but landed counts as merged, and its branch is deleted", () => {
-      const t = merge({ merge: "printf MERGED > $S" }); // lands, then hangs
-      const r = t.go();
-      expect(r.out).toContain("squash-merged #7 into agent/improvements\n");
-      expect(r.code).toBe(0);
-      expect(t.branchLeft()).toBe(false);
+      const t = merge({ onMerge: 'printf MERGED > "$STATE"' }); // lands, then hangs
+      expect(t.go()).toMatchObject({ code: 0, out: "squash-merged #7 into agent/improvements" });
+      expect(t.branches()).toEqual({ origin: null, clone: null });
     });
 
     test("a merge that timed out and didn't land fails with the timeout, and keeps the branch", () => {
-      const t = merge({ merge: ":" });
+      const t = merge({ onMerge: ":" });
       const r = t.go();
       expect(r.code).not.toBe(0);
       expect(r.err).toContain("failed (124): timed out after 1 s");
-      expect(t.branchLeft()).toBe(true);
+      expect(t.branches()).toEqual({ origin: t.head, clone: t.head });
     });
 
-    test("a branch deletion that timed out is reported, and a second run only finishes it", () => {
-      const t = merge({ del: "[ -e $S.hung ] && rm $S.ref && exit 0; touch $S.hung" });
-      expect(t.go().out).toContain("squash-merged #7 into agent/improvements; agent/imp-5 couldn't be deleted on origin (timed out after 1 s): run this again");
-      expect(t.branchLeft()).toBe(true);
-      expect(t.go()).toMatchObject({ code: 0, out: expect.stringContaining("#7 was already merged into agent/improvements\n") });
-      expect(t.branchLeft()).toBe(false);
+    test("a branch origin won't delete is reported, and a second run only finishes the cleanup", () => {
+      const t = merge();
+      t.git(t.origin, "config", "receive.denyDeletes", "true");
+      const first = t.go();
+      expect(first.code).toBe(0);
+      expect(first.out).toStartWith("squash-merged #7 into agent/improvements; agent/imp-5 couldn't be deleted (");
+      expect(first.out).toEndWith("): run this again");
+      expect(t.branches()).toEqual({ origin: t.head, clone: t.head });
+      t.git(t.origin, "config", "receive.denyDeletes", "false");
+      expect(t.go()).toMatchObject({ code: 0, out: "#7 was already merged into agent/improvements" });
+      expect(t.branches()).toEqual({ origin: null, clone: null });
       expect(t.merges()).toBe(1);
     });
 
-    test("an already merged PR whose branch is gone is fine; one whose branch has moved keeps it", () => {
-      expect(merge({ state: "MERGED", ref: null }).go()).toMatchObject({ code: 0, out: expect.stringContaining("#7 was already merged into agent/improvements\n") });
-      const moved = merge({ state: "MERGED", ref: "b".repeat(40) });
-      expect(moved.go().out).toContain("agent/imp-5 has moved on origin since the merge, so it was kept");
-      expect(moved.branchLeft()).toBe(true);
+    test("a branch that moved on origin since the merge is kept, in both places", () => {
+      const t = merge({ state: "MERGED" });
+      t.git(t.clone, "commit", "-q", "--allow-empty", "-m", "newer");
+      t.git(t.clone, "push", "-q", "origin", BRANCH);
+      const newer = t.git(t.clone, "rev-parse", "HEAD");
+      expect(t.go()).toMatchObject({ code: 0, out: "#7 was already merged into agent/improvements; agent/imp-5 has moved on origin since the merge, so it was kept" });
+      expect(t.branches()).toEqual({ origin: newer, clone: newer });
+    });
+
+    test("a later job's unpushed branch of the same name is kept, with its worktree on it", () => {
+      const t = merge({ state: "MERGED" });
+      t.git(t.clone, "push", "-q", "origin", `:refs/heads/${BRANCH}`);
+      t.git(t.clone, "commit", "-q", "--allow-empty", "-m", "a later job's work");
+      const newer = t.git(t.clone, "rev-parse", "HEAD");
+      expect(t.go()).toMatchObject({ code: 0, out: "#7 was already merged into agent/improvements; the clone's agent/imp-5 isn't what was merged, so it was kept" });
+      expect(t.branches()).toEqual({ origin: null, clone: newer });
+      expect(t.git(t.clone, "symbolic-ref", "--short", "HEAD")).toBe(BRANCH);
     });
 
     test("a closed PR is still refused", () => {
       const t = merge({ state: "CLOSED" });
       expect(t.go().err).toContain("PR #7 is CLOSED");
       expect(t.merges()).toBe(0);
+      expect(t.branches()).toEqual({ origin: t.head, clone: t.head });
     });
   });
 });

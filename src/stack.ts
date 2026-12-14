@@ -4,10 +4,10 @@ import { join } from "node:path";
 import { PATHS, type Config } from "./config";
 import { firstErrorLine, type UpkeepReport } from "./faults";
 import { dataOf, failedBlocks, graphql, prsForHead, prView, type GraphqlResult, type PrInfo } from "./github";
-import { log, run, runOk, type Result } from "./sh";
+import { run, runOk } from "./sh";
 import { assertNotSelf } from "./repos";
 import { updateJob, type Job } from "./store";
-import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, REMOTE_GIT_TIMEOUT_MS, remoteHas, removeWorktreePath } from "./workspace";
+import { deleteLocalBranch, ensureClone, prepareWorkspace, REMOTE_GIT_TIMEOUT_MS, remoteHas, removeWorktreePath } from "./workspace";
 
 export class StackBlocked extends Error {
   constructor(public code: "STACK_CONFLICT" | "STACK_REJECTED", message: string) {
@@ -184,30 +184,32 @@ export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
       if (state !== "MERGED") throw e;
     }
   }
-  const left = deleteMergedHead(slug, v);
-  const clone = clonePath(slug);
-  // Best effort: the PR is merged, and ensureClone fetches again before anything reads this clone.
-  try {
-    remoteGit(clone, ["fetch", "origin", "--prune", "--quiet"], REMOTE_GIT_TIMEOUT_MS);
-  } catch (e) {
-    log(`fetch after merging ${slug}#${pr} failed: ${firstErrorLine((e as Error).message)}`);
-  }
-  if (!left) deleteLocalBranch(clone, v.headRefName);
+  const left = deleteMergedHead(slug, v, cfg);
   return `${v.state === "MERGED" ? `#${pr} was already merged` : `squash-merged #${pr}`} into ${cfg.stackBranch}${left ? `; ${left}` : ""}`;
 }
 
 /**
- * Delete a merged PR's branch on origin: left there, a later job on the same issue would start from it. Returns null once
- * it's gone, else why it's still there. A branch that has moved since the merge holds someone's newer work, so it stays.
+ * Delete a merged PR's branch on origin and in the agents' clone: left on origin, a later job on the same issue would
+ * start from it. Only while it still points at what was merged: one that has moved holds newer work (a later job's, say),
+ * so it stays. Returns null once it's gone, else what is left and why. Never throws, since the merge itself is done.
  */
-function deleteMergedHead(slug: string, v: Pick<PrInfo, "headRefName" | "headRefOid">): string | null {
-  const failed = (r: Result) => `${v.headRefName} couldn't be deleted on origin (${firstErrorLine(r.stderr) || `gh exited ${r.code}`}): run this again`;
-  const gone = (r: Result) => r.code !== 124 && /HTTP 404|Reference does not exist/.test(r.stderr);
-  const ref = run(["gh", "api", `repos/${slug}/git/ref/heads/${v.headRefName}`, "--jq", ".object.sha"]);
-  if (ref.code !== 0) return gone(ref) ? null : failed(ref);
-  if (ref.stdout.trim() !== v.headRefOid) return `${v.headRefName} has moved on origin since the merge, so it was kept`;
-  const del = run(["gh", "api", "-X", "DELETE", `repos/${slug}/git/refs/heads/${v.headRefName}`]);
-  return del.code === 0 || gone(del) ? null : failed(del);
+function deleteMergedHead(slug: string, v: Pick<PrInfo, "headRefName" | "headRefOid">, cfg: Config): string | null {
+  const { headRefName: branch, headRefOid: merged } = v;
+  try {
+    const clone = ensureClone(slug, cfg); // fetches, so origin's refs are current
+    const tip = (ref: string) => run(["git", "-C", clone, "rev-parse", "--verify", "--quiet", ref]).stdout.trim();
+    const onOrigin = tip(`refs/remotes/origin/${branch}`);
+    if (onOrigin && onOrigin !== merged) return `${branch} has moved on origin since the merge, so it was kept`;
+    // The lease makes origin refuse if the branch moved after that fetch.
+    if (onOrigin) remoteGit(clone, ["push", "--quiet", `--force-with-lease=refs/heads/${branch}:${merged}`, "origin", `:refs/heads/${branch}`], REMOTE_GIT_TIMEOUT_MS);
+    const local = tip(`refs/heads/${branch}`);
+    if (local && local !== merged) return `the clone's ${branch} isn't what was merged, so it was kept`;
+    deleteLocalBranch(clone, branch);
+    return null;
+  } catch (e) {
+    // Without the command line, which would push the reason past the cut.
+    return `${branch} couldn't be deleted (${firstErrorLine((e as Error).message.replace(/^.* failed \(\d+\): /, ""))}): run this again`;
+  }
 }
 
 // ---------------------------------------------------------------- umbrella bookkeeping
