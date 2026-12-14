@@ -109,6 +109,9 @@ describe("decide, when a GitHub call before the close fails", () => {
     const second = out.secondRead.retry.gh.issues["9"];
     expect(second.labels).toEqual([]);
     expect(second.comments.map((c) => c.body)).toEqual([NOTE]);
+    // The other open decisions are searched right before the labels go, so one filed meanwhile still holds its issues.
+    const steps = out.secondRead.retry.gh.calls.slice(out.secondRead.first.gh.calls.length).filter((c) => /^(search|issue (comment|edit) [89])/.test(c)).map((c) => c.split(" ").slice(0, 3).join(" "));
+    expect(steps).toEqual(["issue comment 9", expect.stringMatching(/^search issues/), "issue edit 8", "issue edit 9"]);
   });
 
   test("a vision issue that can't be read gets the decision from the retry", () => {
@@ -125,6 +128,7 @@ describe("decide, when a GitHub call before the close fails", () => {
   test("a digest answer that can't be posted on the decision issue changes nothing else", () => {
     const { digest, first } = out.digestAnswer;
     expect(digest!.error).toStartWith("comment on o/a#7 failed: HTTP 502: Bad Gateway. Nothing was recorded");
+    expect(digest!.error).toContain('run `agentctl decide o/a#7 "<your answer>"`'); // not a digest number, which may mean another decision by now
     expect(digest!.gh.calls).toEqual(["issue view 7", "issue comment 7"]);
     expect(digest!.gh.issues["7"]).toMatchObject({ state: "OPEN", comments: [] });
     expect(digest!.gh.issues["8"]).toMatchObject({ labels: ["agent:needs-human"], comments: [] });

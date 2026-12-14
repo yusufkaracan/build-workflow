@@ -338,7 +338,7 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
     try {
       commentChecked(repo, number, `**Decision:** ${full}\n\n_@${owner} answered this ${opts.via} on ${date}._`);
     } catch (e) {
-      throw new Error(`${(e as Error).message}. Nothing was recorded, and the pump can't retry an answer that isn't on the issue: run this again, or comment the answer on ${ref}`);
+      throw new Error(`${(e as Error).message}. Nothing was recorded, and the pump can't retry an answer that isn't on the issue: run \`agentctl decide ${ref} "<your answer>"\`, or comment the answer on ${ref}`);
     }
   }
 
@@ -354,7 +354,6 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   //    changed answer posts the new one, so the blocked issue's latest note for this decision is always the answer.
   //    Every issue is read and gets its note before any label goes: if one of them fails, none was released yet, so the
   //    retry can't remove an agent:needs-human that a job on a released issue put back meanwhile.
-  const others = openDecisions(cfg).filter((d) => d.repo.toLowerCase() === repo.toLowerCase() && d.number !== number);
   const waiting: number[] = [];
   for (const b of new Set(parsed.blocks)) {
     const v = viewBlocked(repo, b);
@@ -365,10 +364,12 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
     }
     const note = `Owner decision on #${number} (${parsed.question}): ${full}`;
     if (!hasDecisionComment(v.comments, owner, number, note)) commentChecked(repo, b, note);
-    if (others.some((d) => d.blocks.includes(b))) continue;
     if (v.state === "OPEN" && v.labels.includes("agent:needs-human")) waiting.push(b);
   }
-  for (const b of waiting) editLabels(repo, b, [], ["agent:needs-human"]);
+  // Searched right before the labels go, so a decision filed while the notes were posted still counts.
+  const others = openDecisions(cfg).filter((d) => d.repo.toLowerCase() === repo.toLowerCase() && d.number !== number);
+  const unblocked = waiting.filter((b) => !others.some((d) => d.blocks.includes(b)));
+  for (const b of unblocked) editLabels(repo, b, [], ["agent:needs-human"]);
 
   // 4. Give the repo the next improvement turn so the planner acts on the answer. Before the close, so a closed decision
   //    always has its record; a retry after the close failed keeps the entry (and a plan turn's handledAt) when the
@@ -379,7 +380,7 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   // 5. Close it.
   runOk(["gh", "issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
   log(`decision ${ref} recorded (${opts.via}): ${oneLine(full).slice(0, 120)}`);
-  return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked: waiting, note: vision ? undefined : "no open vision issue to record it in" };
+  return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };
 }
 
 /**
