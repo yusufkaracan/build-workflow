@@ -38,12 +38,12 @@ There is never more than one job per repo at a time.
 - Decisions already waiting for you stay yours. To hand one to the agents, answer "your call" or "let the council decide": the next plan turn settles it with the council.
 
 **Decisions** (`src/decisions.ts`):
-- The daily digest asks you every open `agent:decision` issue, numbered, with its options. Reply in the "🤖 Agent pipeline" thread (`3: B`, `3: B, but only on the PDF`, `resume#7: remove it`), or comment on the issue on GitHub. The pump picks up GitHub comments on its next run.
+- The daily digest asks you every open `agent:decision` issue, numbered, with its options. Reply in the "🤖 Agent pipeline" thread (`3: B`, `3: B, but only on the PDF`, `resume#7: remove it`), or comment on the issue on GitHub. The pump picks up GitHub comments on its next run. Closing the issue with your answer ("Close with comment") works too; closing it without one records nothing.
 - Your answer is recorded word for word, through `agentctl decide`:
   - on the decision issue, which is then closed,
   - in the vision issue's **Owner decisions** section, as `you decided (#n): <question> → <answer>`, plus a Log line. Planners treat that section as binding, like Owner directives,
   - on every issue listed under the decision's `## Blocks`. Those issues lose `agent:needs-human`, so they're picked up again.
-- If GitHub fails at any of these steps, the decision stays open and the pump retries it every 30 minutes, without repeating what was already done. The exception is a thread reply that couldn't be posted on the decision issue: nothing is recorded then, and the error gives the command that sends it again, or you can comment it on the issue. A number under `## Blocks` that doesn't exist is logged and skipped.
+- If GitHub fails at any of these steps, the decision stays open (unless you closed it yourself) and the pump retries it every 30 minutes, without repeating what was already done. The exception is a thread reply that couldn't be posted on the decision issue: nothing is recorded then, and the error gives the command that sends it again, or you can comment it on the issue. A number under `## Blocks` that doesn't exist is logged and skipped.
 - **Then agents act on it.** Each answer stays pending until a plan job acts on it. Repos with pending answers get plan turns first, even while other work is queued and even after the daily plan cap. Quota pacing and the one-plan-at-a-time limit still apply. The plan job's brief lists the pending answers. For each one it does one of four things:
   - files the work, up to 3 issues per turn,
   - does a one-off action your answer explicitly asks for (cancel a run, close issues, publish a release, change visibility), the only exception to the agents' hard limits,

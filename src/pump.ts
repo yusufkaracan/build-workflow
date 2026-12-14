@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readClaudeLogin, trackClaudeLogin, type ClaudeLogin } from "./claudelogin";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
-import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending, viewIssue } from "./decisions";
+import { DECISION_LABEL, decisionDue, isExcluded, leftDecisions, pendingCounts, syncAnswers, urgentPending, viewIssue } from "./decisions";
 import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, prsForHead, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { firstErrorLine, PUMP_INTERVAL_MINUTES, tickErrorText, trackDigest, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, trackUpkeep, type UpkeepReport } from "./faults";
 import { applyHandoff, needsHandoff, readHandoff, type Handoff, type HandoffIO } from "./handoff";
@@ -361,10 +361,10 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       // Not the excluded repos': syncAnswers skips them, so they'd look changed on every pass.
       const decisions = labeled.get(DECISION_LABEL)!.filter((i) => !isExcluded(cfg, i.repo));
       // Recording an answer closes its decision issue and unblocks others. Only a decision issue the sync looks at (changed
-      // since the last look, or a failed recording whose retry is due) can carry a new answer, so then the launch labels
-      // are searched again, whether recording succeeds, fails partway or finds nothing to record. A failure still waiting
-      // for its retry doesn't, so it can't make every tick search twice.
-      if (decisions.some((i) => decisionDue(state, i, now))) relabeled = true;
+      // since the last look, gone from the open list, or a failed recording whose retry is due) can carry a new answer, so
+      // then the launch labels are searched again, whether recording succeeds, fails partway or finds nothing to record. A
+      // failure still waiting for its retry doesn't, so it can't make every tick search twice.
+      if (decisions.some((i) => decisionDue(state, i, now)) || leftDecisions(cfg, state, decisions, now).some((d) => d.due)) relabeled = true;
       try {
         const got = io.syncAnswers(cfg, state, decisions, undefined, now);
         if (got.length) status.decisionsRecorded = got;

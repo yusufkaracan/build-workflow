@@ -4,7 +4,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PATHS, readConfig } from "../../src/config";
-import { decide, pendingDecisions, reconcileVision, syncAnswers, type DecideResult } from "../../src/decisions";
+import { decide, pendingDecisions, reconcileVision, settleDecisions, syncAnswers, type DecideResult } from "../../src/decisions";
 import type { IssueRef } from "../../src/github";
 import type { State } from "../../src/store";
 
@@ -55,6 +55,58 @@ function scenario({ fail = { "issue close 7": 1 }, between = () => {}, digest = 
   return { digest: attempt, first, early: pass(10), retry: pass(30) };
 }
 
+/**
+ * The same decision, for the owner closing it: `steps` gets what can happen to it between passes. #9 is a decision too
+ * ("Delete the old data?"), open and itself blocked. A pass sees the decisions that are open on GitHub then, as the
+ * pump's search would, each with its comment count as updatedAt.
+ */
+function closing(steps: (s: ReturnType<typeof actions>) => void, { fail = {}, blocks = "#8" }: { fail?: Record<string, number>; blocks?: string } = {}) {
+  rmSync(join(process.env.AGENT_HOME!, "decisions.json"), { force: true });
+  const issue = (number: number, title: string, body: string, labels: string[]) => ({ number, title, body, state: "OPEN", labels, comments: [] });
+  writeFileSync(ghFile, JSON.stringify({
+    fail,
+    calls: [],
+    issues: {
+      1: issue(1, "Vision", "## Owner directives\n\n## Log\n- 2026-12-01: started", ["agent:vision"]),
+      7: issue(7, "❓ Ship it?", DECISION.replace("#8", blocks), ["agent:decision"]),
+      8: issue(8, "Blocked", "", ["agent:needs-human"]),
+      9: issue(9, "❓ Delete the old data?", "## Options\n- **A:** Delete.\n- **B:** Keep.\n", ["agent:decision", "agent:needs-human"]),
+    },
+  }));
+  const a = actions();
+  steps(a);
+  return a.passes;
+}
+function actions() {
+  const state: State = { repos: {}, plansByDay: {} };
+  const passes: Record<string, unknown> = {};
+  const change = (f: (issues: Record<string, any>) => void) => {
+    const db = gh();
+    f(db.issues);
+    writeFileSync(ghFile, JSON.stringify(db));
+  };
+  return {
+    passes,
+    /** One sync `min` minutes in, kept as `name` with only the GitHub calls it made. */
+    pass(name: string, min: number) {
+      const before = gh().calls.length;
+      const open = Object.values(gh().issues as Record<string, any>).filter((i) => i.state === "OPEN" && i.labels.includes("agent:decision"))
+        .map((i): IssueRef => ({ repo: "o/a", number: i.number, title: i.title, labels: i.labels, createdAt: "t0", updatedAt: `${i.comments.length} comments`, url: "" }));
+      const recorded = syncAnswers(cfg, state, open, undefined, T0 + min * 60_000);
+      const db = gh();
+      passes[name] = { recorded, calls: db.calls.slice(before), state: structuredClone(state), issues: db.issues, log: this.decisions() };
+    },
+    decisions: () => {
+      const f = join(process.env.AGENT_HOME!, "decisions.json");
+      return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")).repos["o/a"].decided : [];
+    },
+    comment: (n: number, body: string, createdAt = new Date().toISOString()) => change((is) => is[n].comments.push({ author: "o", body, createdAt })),
+    close: (n: number) => change((is) => Object.assign(is[n], { state: "CLOSED", closedAt: new Date().toISOString() })),
+    decide: (n: number, answer: string) => (passes.error = error(() => decide(cfg, "o/a", n, answer, { postAnswer: true, via: "in the agent digest thread" }))),
+    settle: (n: number) => settleDecisions("o/a", [n], "job-1"),
+  };
+}
+
 // The owner changes the answer to B after the failed attempt (the issue's updatedAt moves with it).
 const changed = scenario({ between: () => {
   const db = gh();
@@ -82,5 +134,19 @@ console.log(JSON.stringify({
   digestLater: scenario({ digest: true, fail: { "issue view 8": 1 } }),
   noSuchBlocked: scenario({ fail: {}, blocks: "#99, #8" }),
   noVision: scenario({ fail: {}, vision: false, digest: true }),
+  closing: {
+    withAnswer: closing((s) => (s.pass("seen", 0), s.comment(7, "B"), s.close(7), s.pass("look", 10), s.pass("later", 60))),
+    machineOff: closing((s) => (s.pass("seen", 0), s.comment(7, "B"), s.close(7), s.pass("look", 3 * 24 * 60), s.pass("later", 3 * 24 * 60 + 10))),
+    afterFailure: closing((s) => (s.comment(7, "B"), s.pass("seen", 0), s.close(7), s.pass("early", 10), s.pass("look", 30), s.pass("later", 40)), { fail: { "issue view 8": 1 } }),
+    failsPartway: closing((s) => (s.pass("seen", 0), s.comment(7, "B"), s.close(7), s.pass("failed", 10), s.pass("early", 20), s.pass("look", 40), s.pass("later", 80)), { fail: { "issue comment 8": 1 } }),
+    // The fault's `agentctl decide`, here with another answer than the one on the issue: the pump doesn't go back to that one.
+    byHand: closing((s) => (s.pass("seen", 0), s.comment(7, "B"), s.close(7), s.pass("failed", 10), s.decide(7, "A"), s.pass("look", 40), s.pass("later", 80), s.decide(7, "B")), { fail: { "issue comment 8": 1 } }),
+    byDecide: closing((s) => (s.comment(7, "A"), s.pass("seen", 0), s.settle(7), s.comment(7, "thanks!", "2099-01-01T00:00:00Z"), s.pass("look", 10), s.pass("later", 60))),
+    // The first answer was recorded but the close failed; the owner then changed it while closing.
+    changed: closing((s) => (s.comment(7, "A"), s.pass("seen", 0), s.comment(7, "B"), s.close(7), s.pass("look", 30), s.pass("later", 60)), { fail: { "issue close 7": 1 } }),
+    noAnswer: closing((s) => (s.pass("seen", 0), s.comment(7, "🤖 No longer needed."), s.close(7), s.pass("look", 10), s.pass("later", 60))),
+    noteAfter: closing((s) => (s.comment(7, "A"), s.pass("seen", 0), s.pass("noted", 10), s.comment(9, "B"), s.pass("look", 20)), { blocks: "#9" }),
+    noteBefore: closing((s) => (s.pass("seen", 0), s.comment(7, "A"), s.comment(9, "B"), s.pass("look", 10)), { blocks: "#9" }),
+  },
   log: existsSync(join(PATHS.logs, "pump.log")) ? readFileSync(join(PATHS.logs, "pump.log"), "utf8") : "",
 }));

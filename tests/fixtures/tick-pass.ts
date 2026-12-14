@@ -463,6 +463,7 @@ out.syncFailed = await run({
 // syncAnswers, with GitHub faked, so what it records reaches state.json through the pass's commit.
 const answerIO = (views: string[]): SyncAnswersIO => ({
   searchOpenIssues: () => [],
+  recordedAnswer: () => undefined,
   viewIssue: (r, n) => (views.push(`${r}#${n}`), { number: n, title: "", body: "", state: "OPEN", url: "", labels: ["agent:decision"], comments: [{ author: "o", body: "B", createdAt: "" }] }),
   decide: () => {
     throw new Error("gh issue close 7 --repo o/a failed (1): HTTP 502");
@@ -477,6 +478,22 @@ for (const [name, min] of [["retryNotDue", 10], ["retryDue", 31]] as const) {
   const o = await run({ issues: decidedIssues(), state: failedAgo(min), io: { syncAnswers: (c, st, open) => realSyncAnswers(c, st, open, answerIO(views), NOW) } });
   out[name] = { ...o, answerViews: views };
 }
+// The owner closed o/a#7 with the answer since the last pass: it's gone from the open list, so the sync looks at it once and
+// records it. That frees o/a#1 (agent:needs-human), which the second search shows and this same pass launches.
+const blocked = issue("o/a", 1, ["agent:improvement", "agent:needs-human"], "2026-11-01T00:00:00Z");
+const closedWithAnswer: Scenario = { issues: { "agent:improvement": [blocked] }, state: seen7 };
+const closedViews: string[] = [];
+closedWithAnswer.io = {
+  syncAnswers: (c, st, open) => realSyncAnswers(c, st, open, {
+    ...answerIO(closedViews),
+    viewIssue: (r, n) => ({ ...answerIO(closedViews).viewIssue(r, n)!, state: "CLOSED" }),
+    decide: () => void (closedWithAnswer.issues!["agent:improvement"] = [{ ...blocked, labels: ["agent:improvement"] }]),
+  }, NOW),
+};
+out.closedWithAnswer = { ...(await run(closedWithAnswer)), answerViews: closedViews };
+// The same decision, but its repo is excluded now, or a failed look's retry isn't due: no look and no second search.
+out.leftExcluded = await run({ cfg: { exclude: ["o/a"] }, state: seen7 });
+out.leftNotDue = await run({ state: failedAgo(10) });
 // A decision issue in an excluded repo, never looked at before: skipped, so it doesn't make every pass search again.
 out.excludedDecision = await run({ cfg: { exclude: ["o/a"] }, issues: decidedIssues() });
 // Two owners: one search for both, and each bucket holds both owners' issues.

@@ -96,10 +96,11 @@ export type State = {
   repos: Record<string, RepoState>;
   plansByDay: Record<string, number>;
   repoCache?: { at: string; repos: RepoInfo[] };
-  /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. */
+  /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. An entry whose issue left
+   *  the open list gets one more look, for an answer given while closing it, and then goes. */
   decisionSeen?: Record<string, string>;
-  /** Open agent:decision issues whose owner answer failed to record, keyed "owner/repo#n" (src/faults.ts trackDecisionFailure).
-   *  Retried every DECISION_RETRY_MINUTES; an entry goes once the answer records or the issue is closed or no longer open. */
+  /** agent:decision issues, open or just closed, whose owner answer failed to record, keyed "owner/repo#n" (src/faults.ts trackDecisionFailure).
+   *  Retried every DECISION_RETRY_MINUTES; an entry goes once the answer records, or the issue is gone or closed with nothing left to record. */
   decisionFailures?: Record<string, DecisionFailure>;
   /** The worker webhook's last run of failed launches; cleared by the next successful launch. */
   webhookError?: WebhookError;
