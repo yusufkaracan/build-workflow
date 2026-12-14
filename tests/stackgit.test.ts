@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Config } from "../src/config";
+import { REPO_ROOT, type Config } from "../src/config";
 import type { PrInfo } from "../src/github";
 import { run, runOk } from "../src/sh";
-import { prepareStack, pushSync, syncWorktree, type StackIO } from "../src/stack";
+import { prepareStack, pushSync, realStackIO, syncWorktree, type StackIO } from "../src/stack";
 import type { Job } from "../src/store";
 import { removeWorktreePath } from "../src/workspace";
 
@@ -55,6 +55,7 @@ function setup() {
       return prs;
     },
     worktrees,
+    remoteTimeoutMs: 60_000,
     removeWorktree: (slug, path) => {
       removed.push({ path, mergeInProgress: run(["git", "-C", path, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).code === 0 });
       removeWorktreePath(slug, path, clone);
@@ -226,5 +227,66 @@ describe("syncWorktree and pushSync", () => {
     expect(t.show(head, "a")).toBe("stack and main");
     expect(existsSync(t.path)).toBe(false);
     expect(t.leftovers()).toEqual({ dirs: [], worktrees: 1 });
+  });
+});
+
+describe("an origin that never answers (#143)", () => {
+  // git runs these on "origin" for a fetch and a push; a hung one stands in for a connection that went dead.
+  const HANG = "sleep 20; true";
+  const hang = (t: ReturnType<typeof setup>, what: "uploadpack" | "receivepack") => {
+    t.git(t.clone, "config", `remote.origin.${what}`, HANG);
+    t.io.remoteTimeoutMs = 500;
+  };
+  const quick = (f: () => unknown) => {
+    const start = performance.now();
+    expect(f).toThrow("failed (124): timed out after 0.5 s");
+    expect(performance.now() - start).toBeLessThan(10_000);
+  };
+
+  test("creating the stack: a hung push fails at the limit", () => {
+    const t = setup();
+    hang(t, "receivepack");
+    quick(() => prepareStack(SLUG, "main", cfg, t.io));
+    expect(t.ref(STACK)).toBeNull();
+  });
+
+  test("creating the stack: a hung fetch after the push fails at the limit, and the next run carries on", () => {
+    const t = setup();
+    const ensureClone = t.io.ensureClone;
+    t.io.ensureClone = (...a) => {
+      const clone = ensureClone(...a);
+      hang(t, "uploadpack");
+      return clone;
+    };
+    quick(() => prepareStack(SLUG, "main", cfg, t.io));
+    t.git(t.clone, "config", "--unset", "remote.origin.uploadpack");
+    t.io.ensureClone = ensureClone;
+    expect(prepareStack(SLUG, "main", cfg, t.io).status).toBe("ok");
+  });
+
+  test("merging the default branch in: a hung push fails at the limit and leaves no worktree", () => {
+    const t = stacked();
+    hang(t, "receivepack");
+    quick(() => prepareStack(SLUG, "main", cfg, t.io));
+    expect(t.leftovers()).toEqual({ dirs: [], worktrees: 1 });
+    expect(t.ref(STACK)).toBe(t.own);
+  });
+
+  test("pushSync: a hung fetch or push fails at the limit and keeps the resolved worktree", () => {
+    for (const what of ["uploadpack", "receivepack"] as const) {
+      const t = stacked();
+      const job = t.job("j1");
+      const { path } = syncWorktree(job, cfg, t.io);
+      hang(t, what);
+      quick(() => pushSync(job, cfg, t.io));
+      expect(existsSync(path)).toBe(true);
+    }
+  });
+
+  test("every fetch and push in src/stack.ts goes through the limited helper, with ensureClone's limit", () => {
+    expect(realStackIO.remoteTimeoutMs).toBe(10 * 60_000);
+    const lines = readFileSync(join(REPO_ROOT, "src", "stack.ts"), "utf8").split("\n").filter((l) => /"(fetch|push|pull|clone|ls-remote)"/.test(l) && !l.trimStart().startsWith("//"));
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.filter((l) => !l.includes("remoteGit("))).toEqual([]);
   });
 });

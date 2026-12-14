@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PATHS, type Config } from "./config";
 import { firstErrorLine, type UpkeepReport } from "./faults";
-import { dataOf, failedBlocks, graphql, prsForHead, prView, type GraphqlResult } from "./github";
+import { dataOf, failedBlocks, graphql, prsForHead, prView, type GraphqlResult, type PrInfo } from "./github";
 import { run, runOk } from "./sh";
 import { assertNotSelf } from "./repos";
 import { updateJob, type Job } from "./store";
-import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, remoteHas, removeWorktreePath } from "./workspace";
+import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, REMOTE_GIT_TIMEOUT_MS, remoteHas, removeWorktreePath } from "./workspace";
 
 export class StackBlocked extends Error {
   constructor(public code: "STACK_CONFLICT" | "STACK_REJECTED", message: string) {
@@ -68,30 +68,34 @@ export type StackStatus = {
 
 /**
  * What the stack's git operations talk to outside the clone itself: the clone (fetched), the umbrella PR lookup on
- * GitHub, the folder temporary worktrees go in, and their removal. Tests swap these out (tests/stackgit.test.ts).
+ * GitHub, the folder temporary worktrees go in, their removal, and how long one fetch or push may take. Tests swap
+ * these out (tests/stackgit.test.ts).
  */
 export type StackIO = {
   ensureClone: (slug: string, cfg: Config) => string;
   prsForHead: typeof prsForHead;
   worktrees: string;
   removeWorktree: (slug: string, path: string) => void;
+  remoteTimeoutMs: number;
 };
 
-export const realStackIO: StackIO = { ensureClone, prsForHead, worktrees: PATHS.worktrees, removeWorktree: removeWorktreePath };
+export const realStackIO: StackIO = { ensureClone, prsForHead, worktrees: PATHS.worktrees, removeWorktree: removeWorktreePath, remoteTimeoutMs: REMOTE_GIT_TIMEOUT_MS };
 
 const count = (clone: string, range: string) => Number(runOk(["git", "-C", clone, "rev-list", "--count", range]).trim());
-const fetch = (clone: string) => runOk(["git", "-C", clone, "fetch", "origin", "--prune", "--quiet"]);
+/** A git command that talks to origin (a fetch or a push), with a time limit. Throws when it fails or runs out of time. */
+const remoteGit = (cwd: string, args: string[], timeoutMs: number) => runOk(["git", "-C", cwd, ...args], { timeoutMs });
 
 export function prepareStack(slug: string, def: string, cfg: Config, io: StackIO = realStackIO): StackStatus {
   const clone = io.ensureClone(slug, cfg);
+  const fetch = () => remoteGit(clone, ["fetch", "origin", "--prune", "--quiet"], io.remoteTimeoutMs);
   const stack = cfg.stackBranch;
   const base: StackStatus = { status: "ok", stackBranch: stack, defaultBranch: def };
   const latest = io.prsForHead(slug, stack, "all")[0];
   const umbrella = latest ? { number: latest.number, url: latest.url, state: latest.state } : undefined;
 
   if (!remoteHas(clone, stack)) {
-    runOk(["git", "-C", clone, "push", "--quiet", "origin", `refs/remotes/origin/${def}:refs/heads/${stack}`]);
-    fetch(clone);
+    remoteGit(clone, ["push", "--quiet", "origin", `refs/remotes/origin/${def}:refs/heads/${stack}`], io.remoteTimeoutMs);
+    fetch();
     return { ...base, status: "created", ahead: 0, behind: 0, detail: `created ${stack} from ${def}` };
   }
 
@@ -103,8 +107,8 @@ export function prepareStack(slug: string, def: string, cfg: Config, io: StackIO
     const head = runOk(["git", "-C", clone, "rev-parse", `origin/${stack}`]).trim();
     if (head === latest.headRefOid) {
       // Everything on the stack landed (often squash-merged): start a fresh stack from the default branch.
-      runOk(["git", "-C", clone, "push", "--quiet", "--force", "origin", `refs/remotes/origin/${def}:refs/heads/${stack}`]);
-      fetch(clone);
+      remoteGit(clone, ["push", "--quiet", "--force", "origin", `refs/remotes/origin/${def}:refs/heads/${stack}`], io.remoteTimeoutMs);
+      fetch();
       return { ...base, status: "reset", ahead: 0, behind: 0, umbrella, detail: `umbrella #${latest.number} merged; restarted ${stack} from ${def}` };
     }
   }
@@ -121,8 +125,8 @@ export function prepareStack(slug: string, def: string, cfg: Config, io: StackIO
       run(["git", "-C", tmp, "merge", "--abort"]);
       return { ...base, status: "conflict", ahead, behind, umbrella, detail: (m.stdout + m.stderr).trim().slice(-1500) };
     }
-    runOk(["git", "-C", tmp, "push", "--quiet", "origin", `HEAD:refs/heads/${stack}`]);
-    fetch(clone);
+    remoteGit(tmp, ["push", "--quiet", "origin", `HEAD:refs/heads/${stack}`], io.remoteTimeoutMs);
+    fetch();
     return { ...base, status: "synced", ahead, behind, umbrella, detail: `merged ${behind} new ${def} commit(s) into ${stack}` };
   } finally {
     io.removeWorktree(slug, tmp);
@@ -147,28 +151,70 @@ export function pushSync(job: Job, cfg: Config, io: StackIO = realStackIO): stri
   if (!existsSync(path)) throw new Error("no sync worktree for this job (run `agentctl stack sync <job-id>` first)");
   if (run(["git", "-C", path, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).code === 0) throw new Error("the merge is still in progress: resolve, `git add`, and `git commit` first");
   if (runOk(["git", "-C", path, "status", "--porcelain"]).trim()) throw new Error("the sync worktree has uncommitted changes");
-  runOk(["git", "-C", path, "fetch", "origin", "--quiet"]);
+  remoteGit(path, ["fetch", "origin", "--quiet"], io.remoteTimeoutMs);
   for (const ref of [`origin/${cfg.stackBranch}`, `origin/${job.defaultBranch}`]) {
     if (run(["git", "-C", path, "merge-base", "--is-ancestor", ref, "HEAD"]).code !== 0) throw new Error(`HEAD does not contain ${ref}; refusing to push`);
   }
-  runOk(["git", "-C", path, "push", "--quiet", "origin", `HEAD:refs/heads/${cfg.stackBranch}`]);
+  remoteGit(path, ["push", "--quiet", "origin", `HEAD:refs/heads/${cfg.stackBranch}`], io.remoteTimeoutMs);
   io.removeWorktree(job.repo, path);
   return `pushed the resolved merge to ${cfg.stackBranch}`;
 }
 
-/** Squash-merge an improvement PR into the stack. Refuses anything that targets another branch. */
+/**
+ * Squash-merge an improvement PR into the stack. Refuses anything that targets another branch. A merge that timed out may
+ * still have landed, so after a failed one the PR itself says whether it did. On a PR that is already merged, this only
+ * deletes its branch on origin, if an earlier run couldn't.
+ */
 export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
   assertNotSelf(cfg, slug);
   const v = prView(slug, pr);
   if (v.baseRefName !== cfg.stackBranch) throw new Error(`refusing: PR #${pr} targets ${v.baseRefName}, not ${cfg.stackBranch}`);
   if (!v.headRefName.startsWith("agent/imp-")) throw new Error(`refusing: PR #${pr} head ${v.headRefName} is not an agent/imp-* branch`);
-  if (v.state !== "OPEN") throw new Error(`PR #${pr} is ${v.state}`);
-  runOk(["gh", "pr", "merge", String(pr), "--repo", slug, "--squash"], { cwd: tmpdir() });
-  run(["gh", "api", "-X", "DELETE", `repos/${slug}/git/refs/heads/${v.headRefName}`]);
+  if (v.state !== "OPEN" && v.state !== "MERGED") throw new Error(`PR #${pr} is ${v.state}`);
+  let merged = v.headRefOid;
+  if (v.state === "OPEN") {
+    try {
+      // Only the head just read, so what lands is what the cleanup below takes as merged.
+      runOk(["gh", "pr", "merge", String(pr), "--repo", slug, "--squash", "--match-head-commit", merged], { cwd: tmpdir() });
+    } catch (e) {
+      let now: ReturnType<typeof prView>;
+      try {
+        now = prView(slug, pr);
+      } catch {
+        throw new Error(`${(e as Error).message}\nPR #${pr} couldn't be read after that, so it may be merged: run this again`);
+      }
+      if (now.state !== "MERGED") throw e;
+      merged = now.headRefOid;
+    }
+  }
+  const left = deleteMergedHead(slug, v.headRefName, merged, cfg, v.state === "OPEN");
+  return `${v.state === "MERGED" ? `#${pr} was already merged` : `squash-merged #${pr}`} into ${cfg.stackBranch}${left ? `; ${left}` : ""}`;
+}
+
+/**
+ * Delete a merged PR's branch on origin, where a later job on the same issue would start from it, but only while it still
+ * points at `merged`: one that has moved holds newer work. With `local`, also the clone's branch. That is for the run that
+ * merged the PR: by a later one, another job may be working on a branch of that name, and ensureClone sweeps up the old
+ * one anyway. Returns null when nothing is left to say, else what is left and why. Never throws: the merge itself is done.
+ */
+function deleteMergedHead(slug: string, branch: string, merged: string, cfg: Config, local: boolean): string | null {
   const clone = clonePath(slug);
-  run(["git", "-C", clone, "fetch", "origin", "--prune", "--quiet"]);
-  deleteLocalBranch(clone, v.headRefName);
-  return `squash-merged #${pr} into ${cfg.stackBranch}`;
+  const tip = (ref: string) => run(["git", "-C", clone, "rev-parse", "--verify", "--quiet", ref]).stdout.trim();
+  try {
+    if (existsSync(join(clone, ".git"))) remoteGit(clone, ["fetch", "origin", "--prune", "--quiet"], REMOTE_GIT_TIMEOUT_MS);
+    else ensureClone(slug, cfg);
+    const onOrigin = tip(`refs/remotes/origin/${branch}`);
+    if (onOrigin && onOrigin !== merged) return `${branch} has moved on origin since the merge, so it was kept`;
+    // The lease makes origin refuse if the branch moved after that fetch.
+    if (onOrigin) remoteGit(clone, ["push", "--quiet", `--force-with-lease=refs/heads/${branch}:${merged}`, "origin", `:refs/heads/${branch}`], REMOTE_GIT_TIMEOUT_MS);
+  } catch (e) {
+    // Without the command line, which would push the reason past the cut.
+    return `${branch} couldn't be deleted on origin (${firstErrorLine((e as Error).message.replace(/^.* failed \(\d+\): /, ""))}): run this again`;
+  }
+  const own = local && tip(`refs/heads/${branch}`);
+  if (!own) return null;
+  if (own !== merged) return `the clone's ${branch} isn't what was merged, so it was kept`;
+  return deleteLocalBranch(clone, branch) ? null : `the clone's ${branch} couldn't be deleted`;
 }
 
 // ---------------------------------------------------------------- umbrella bookkeeping

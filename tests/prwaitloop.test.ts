@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Config } from "../src/config";
+import { run } from "../src/sh";
 import { PR_VIEW_MAX_FAILURES, PR_WAIT_POLL_MS, prWait, type PrWaitIO } from "../src/prwait";
 
 // prWait's loop through its IO seam: a fake clock that sleep() moves forward, scripted `gh pr view` answers, no real sleeps.
@@ -374,5 +375,33 @@ describe("prWait: gh read the PR but not its inline comments", () => {
     expect(h.printed[0]).toMatchObject({ result: "pr-closed", next: "The PR is no longer open." });
     expect(h.printed[0].inlineComments).toHaveLength(1);
     expect(h.printed[0].inlineReadError).toBeUndefined();
+  });
+});
+
+describe("prWait with a gh that hangs until run() ends it (#143)", () => {
+  // A real run() of a command that never answers in time, in place of each `gh` call.
+  const hung = () => run(["sleep", "20"], { timeoutMs: 50 });
+
+  test("it beats before every look and gives up after the usual failures, naming the timeout", async () => {
+    const h = harness([]);
+    const code = await prWait("j1", "o/r", 7, cfg(), { ...h.io, run: (cmd) => (h.io.run(cmd), hung()) });
+    expect(code).toBe(5);
+    expect(h.count("beat")).toBe(PR_VIEW_MAX_FAILURES);
+    expect(h.calls.slice(0, 4)).toEqual(["beat", "view", "sleep", "beat"]);
+    expect(h.printed).toEqual([expect.objectContaining({ result: "error", attempts: PR_VIEW_MAX_FAILURES, detail: "timed out after 0.05 s" })]);
+  });
+
+  test("it honours STOP between two hung looks", async () => {
+    const h = harness([], { beats: [true, false] });
+    expect(await prWait("j1", "o/r", 7, cfg(), { ...h.io, run: (cmd) => (h.io.run(cmd), hung()) })).toBe(6);
+    expect(h.calls).toEqual(["beat", "view", "sleep", "beat"]);
+  });
+
+  test("hanging after a good look, it ends at the deadline with a stale timeout that names the cause", async () => {
+    const h = harness([pendingReview()]);
+    let views = 0;
+    const io = { ...h.io, run: (cmd: string[]) => (cmd[2] === "view" && views++ > 0 ? hung() : h.io.run(cmd)) };
+    expect(await prWait("j1", "o/r", 7, cfg(1), io)).toBe(2);
+    expect(h.printed).toEqual([expect.objectContaining({ result: "timeout", stale: true, lastReadError: "timed out after 0.05 s" })]);
   });
 });
