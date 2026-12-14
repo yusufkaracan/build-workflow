@@ -4,10 +4,10 @@ import { join } from "node:path";
 import { PATHS, type Config } from "./config";
 import { firstErrorLine, type UpkeepReport } from "./faults";
 import { dataOf, failedBlocks, graphql, prsForHead, prView, type GraphqlResult } from "./github";
-import { run, runOk } from "./sh";
+import { log, run, runOk } from "./sh";
 import { assertNotSelf } from "./repos";
 import { updateJob, type Job } from "./store";
-import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, remoteHas, removeWorktreePath } from "./workspace";
+import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, REMOTE_GIT_TIMEOUT_MS, remoteHas, removeWorktreePath } from "./workspace";
 
 export class StackBlocked extends Error {
   constructor(public code: "STACK_CONFLICT" | "STACK_REJECTED", message: string) {
@@ -68,30 +68,34 @@ export type StackStatus = {
 
 /**
  * What the stack's git operations talk to outside the clone itself: the clone (fetched), the umbrella PR lookup on
- * GitHub, the folder temporary worktrees go in, and their removal. Tests swap these out (tests/stackgit.test.ts).
+ * GitHub, the folder temporary worktrees go in, their removal, and how long one fetch or push may take. Tests swap
+ * these out (tests/stackgit.test.ts).
  */
 export type StackIO = {
   ensureClone: (slug: string, cfg: Config) => string;
   prsForHead: typeof prsForHead;
   worktrees: string;
   removeWorktree: (slug: string, path: string) => void;
+  remoteTimeoutMs: number;
 };
 
-export const realStackIO: StackIO = { ensureClone, prsForHead, worktrees: PATHS.worktrees, removeWorktree: removeWorktreePath };
+export const realStackIO: StackIO = { ensureClone, prsForHead, worktrees: PATHS.worktrees, removeWorktree: removeWorktreePath, remoteTimeoutMs: REMOTE_GIT_TIMEOUT_MS };
 
 const count = (clone: string, range: string) => Number(runOk(["git", "-C", clone, "rev-list", "--count", range]).trim());
-const fetch = (clone: string) => runOk(["git", "-C", clone, "fetch", "origin", "--prune", "--quiet"]);
+/** A git command that talks to origin (a fetch or a push), with a time limit. Throws when it fails or runs out of time. */
+const remoteGit = (cwd: string, args: string[], timeoutMs: number) => runOk(["git", "-C", cwd, ...args], { timeoutMs });
 
 export function prepareStack(slug: string, def: string, cfg: Config, io: StackIO = realStackIO): StackStatus {
   const clone = io.ensureClone(slug, cfg);
+  const fetch = () => remoteGit(clone, ["fetch", "origin", "--prune", "--quiet"], io.remoteTimeoutMs);
   const stack = cfg.stackBranch;
   const base: StackStatus = { status: "ok", stackBranch: stack, defaultBranch: def };
   const latest = io.prsForHead(slug, stack, "all")[0];
   const umbrella = latest ? { number: latest.number, url: latest.url, state: latest.state } : undefined;
 
   if (!remoteHas(clone, stack)) {
-    runOk(["git", "-C", clone, "push", "--quiet", "origin", `refs/remotes/origin/${def}:refs/heads/${stack}`]);
-    fetch(clone);
+    remoteGit(clone, ["push", "--quiet", "origin", `refs/remotes/origin/${def}:refs/heads/${stack}`], io.remoteTimeoutMs);
+    fetch();
     return { ...base, status: "created", ahead: 0, behind: 0, detail: `created ${stack} from ${def}` };
   }
 
@@ -103,8 +107,8 @@ export function prepareStack(slug: string, def: string, cfg: Config, io: StackIO
     const head = runOk(["git", "-C", clone, "rev-parse", `origin/${stack}`]).trim();
     if (head === latest.headRefOid) {
       // Everything on the stack landed (often squash-merged): start a fresh stack from the default branch.
-      runOk(["git", "-C", clone, "push", "--quiet", "--force", "origin", `refs/remotes/origin/${def}:refs/heads/${stack}`]);
-      fetch(clone);
+      remoteGit(clone, ["push", "--quiet", "--force", "origin", `refs/remotes/origin/${def}:refs/heads/${stack}`], io.remoteTimeoutMs);
+      fetch();
       return { ...base, status: "reset", ahead: 0, behind: 0, umbrella, detail: `umbrella #${latest.number} merged; restarted ${stack} from ${def}` };
     }
   }
@@ -121,8 +125,8 @@ export function prepareStack(slug: string, def: string, cfg: Config, io: StackIO
       run(["git", "-C", tmp, "merge", "--abort"]);
       return { ...base, status: "conflict", ahead, behind, umbrella, detail: (m.stdout + m.stderr).trim().slice(-1500) };
     }
-    runOk(["git", "-C", tmp, "push", "--quiet", "origin", `HEAD:refs/heads/${stack}`]);
-    fetch(clone);
+    remoteGit(tmp, ["push", "--quiet", "origin", `HEAD:refs/heads/${stack}`], io.remoteTimeoutMs);
+    fetch();
     return { ...base, status: "synced", ahead, behind, umbrella, detail: `merged ${behind} new ${def} commit(s) into ${stack}` };
   } finally {
     io.removeWorktree(slug, tmp);
@@ -147,11 +151,11 @@ export function pushSync(job: Job, cfg: Config, io: StackIO = realStackIO): stri
   if (!existsSync(path)) throw new Error("no sync worktree for this job (run `agentctl stack sync <job-id>` first)");
   if (run(["git", "-C", path, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).code === 0) throw new Error("the merge is still in progress: resolve, `git add`, and `git commit` first");
   if (runOk(["git", "-C", path, "status", "--porcelain"]).trim()) throw new Error("the sync worktree has uncommitted changes");
-  runOk(["git", "-C", path, "fetch", "origin", "--quiet"]);
+  remoteGit(path, ["fetch", "origin", "--quiet"], io.remoteTimeoutMs);
   for (const ref of [`origin/${cfg.stackBranch}`, `origin/${job.defaultBranch}`]) {
     if (run(["git", "-C", path, "merge-base", "--is-ancestor", ref, "HEAD"]).code !== 0) throw new Error(`HEAD does not contain ${ref}; refusing to push`);
   }
-  runOk(["git", "-C", path, "push", "--quiet", "origin", `HEAD:refs/heads/${cfg.stackBranch}`]);
+  remoteGit(path, ["push", "--quiet", "origin", `HEAD:refs/heads/${cfg.stackBranch}`], io.remoteTimeoutMs);
   io.removeWorktree(job.repo, path);
   return `pushed the resolved merge to ${cfg.stackBranch}`;
 }
@@ -166,7 +170,12 @@ export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
   runOk(["gh", "pr", "merge", String(pr), "--repo", slug, "--squash"], { cwd: tmpdir() });
   run(["gh", "api", "-X", "DELETE", `repos/${slug}/git/refs/heads/${v.headRefName}`]);
   const clone = clonePath(slug);
-  run(["git", "-C", clone, "fetch", "origin", "--prune", "--quiet"]);
+  // Best effort: the PR is merged, and ensureClone fetches again before anything reads this clone.
+  try {
+    remoteGit(clone, ["fetch", "origin", "--prune", "--quiet"], REMOTE_GIT_TIMEOUT_MS);
+  } catch (e) {
+    log(`fetch after merging ${slug}#${pr} failed: ${firstErrorLine((e as Error).message)}`);
+  }
   deleteLocalBranch(clone, v.headRefName);
   return `squash-merged #${pr} into ${cfg.stackBranch}`;
 }

@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { existsSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { run, type Result } from "./sh"; // sh.ts imports PATHS from here: fine, as neither uses the other while loading
 
 export const REPO_ROOT = resolve(import.meta.dir, "..");
 export const AGENT_HOME = process.env.AGENT_HOME ?? join(homedir(), ".agent-workflow");
@@ -209,12 +210,15 @@ export function searchScopes(cfg: Pick<Config, "owners" | "contributorRepos">): 
 /** The GitHub account `gh` is logged in as. Agents post through it, so its repos are the ones in scope by default. */
 export function ghLogin(): string {
   const ask = (cmd: string[]) => {
+    let r: Result;
     try {
-      const p = Bun.spawnSync(cmd, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
-      return p.exitCode === 0 ? p.stdout.toString().trim() : "";
+      r = run(cmd);
     } catch {
-      return "";
+      return ""; // no `gh` on this machine
     }
+    // No answer isn't "logged out": the fault would send the owner to `gh auth login`.
+    if (r.code === 124) throw new Error(`can't tell whose repos to work on: \`${cmd.join(" ")}\` ${r.stderr.split("\n")[0] || "was killed"}. Try again, or set "owners" in ${PATHS.machineConfig}`);
+    return r.code === 0 ? r.stdout.trim() : "";
   };
   // gh's own record of the login first (no network). A token from the environment has no record, so ask GitHub then.
   const login = ask(["gh", "config", "get", "user", "-h", "github.com"]) || ask(["gh", "api", "user", "--jq", ".login"]);

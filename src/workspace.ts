@@ -11,6 +11,9 @@ export function clonePath(slug: string): string {
   return join(PATHS.repos, owner, name);
 }
 
+/** How long one git fetch or push may take. `run` blocks the process, so without a limit a dead connection would freeze it. */
+export const REMOTE_GIT_TIMEOUT_MS = 10 * 60_000;
+
 export function ensureClone(slug: string, cfg: SelfScope): string {
   assertNotSelf(cfg, slug);
   const dir = clonePath(slug);
@@ -18,7 +21,7 @@ export function ensureClone(slug: string, cfg: SelfScope): string {
     mkdirSync(dirname(dir), { recursive: true });
     runOk(["gh", "repo", "clone", slug, dir, "--", "--filter=blob:none", "--quiet"], { timeoutMs: 20 * 60_000 });
   } else {
-    runOk(["git", "-C", dir, "fetch", "origin", "--prune", "--quiet"], { timeoutMs: 10 * 60_000 });
+    runOk(["git", "-C", dir, "fetch", "origin", "--prune", "--quiet"], { timeoutMs: REMOTE_GIT_TIMEOUT_MS });
   }
   pinGhToOrigin(dir);
   run(["git", "-C", dir, "worktree", "prune"]);
