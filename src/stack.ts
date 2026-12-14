@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PATHS, type Config } from "./config";
 import { firstErrorLine, type UpkeepReport } from "./faults";
-import { dataOf, failedBlocks, graphql, prsForHead, prView, type GraphqlResult } from "./github";
-import { log, run, runOk } from "./sh";
+import { dataOf, failedBlocks, graphql, prsForHead, prView, type GraphqlResult, type PrInfo } from "./github";
+import { log, run, runOk, type Result } from "./sh";
 import { assertNotSelf } from "./repos";
 import { updateJob, type Job } from "./store";
 import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, REMOTE_GIT_TIMEOUT_MS, remoteHas, removeWorktreePath } from "./workspace";
@@ -160,15 +160,31 @@ export function pushSync(job: Job, cfg: Config, io: StackIO = realStackIO): stri
   return `pushed the resolved merge to ${cfg.stackBranch}`;
 }
 
-/** Squash-merge an improvement PR into the stack. Refuses anything that targets another branch. */
+/**
+ * Squash-merge an improvement PR into the stack. Refuses anything that targets another branch. A merge that timed out may
+ * still have landed, so after a failed one the PR itself says whether it did; on a PR that is already merged, this only
+ * does the cleanup an earlier run didn't get to.
+ */
 export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
   assertNotSelf(cfg, slug);
   const v = prView(slug, pr);
   if (v.baseRefName !== cfg.stackBranch) throw new Error(`refusing: PR #${pr} targets ${v.baseRefName}, not ${cfg.stackBranch}`);
   if (!v.headRefName.startsWith("agent/imp-")) throw new Error(`refusing: PR #${pr} head ${v.headRefName} is not an agent/imp-* branch`);
-  if (v.state !== "OPEN") throw new Error(`PR #${pr} is ${v.state}`);
-  runOk(["gh", "pr", "merge", String(pr), "--repo", slug, "--squash"], { cwd: tmpdir() });
-  run(["gh", "api", "-X", "DELETE", `repos/${slug}/git/refs/heads/${v.headRefName}`]);
+  if (v.state !== "OPEN" && v.state !== "MERGED") throw new Error(`PR #${pr} is ${v.state}`);
+  if (v.state === "OPEN") {
+    try {
+      runOk(["gh", "pr", "merge", String(pr), "--repo", slug, "--squash"], { cwd: tmpdir() });
+    } catch (e) {
+      let state: string;
+      try {
+        state = prView(slug, pr).state;
+      } catch {
+        throw new Error(`${(e as Error).message}\nPR #${pr} couldn't be read after that, so it may be merged: run this again`);
+      }
+      if (state !== "MERGED") throw e;
+    }
+  }
+  const left = deleteMergedHead(slug, v);
   const clone = clonePath(slug);
   // Best effort: the PR is merged, and ensureClone fetches again before anything reads this clone.
   try {
@@ -176,8 +192,22 @@ export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
   } catch (e) {
     log(`fetch after merging ${slug}#${pr} failed: ${firstErrorLine((e as Error).message)}`);
   }
-  deleteLocalBranch(clone, v.headRefName);
-  return `squash-merged #${pr} into ${cfg.stackBranch}`;
+  if (!left) deleteLocalBranch(clone, v.headRefName);
+  return `${v.state === "MERGED" ? `#${pr} was already merged` : `squash-merged #${pr}`} into ${cfg.stackBranch}${left ? `; ${left}` : ""}`;
+}
+
+/**
+ * Delete a merged PR's branch on origin: left there, a later job on the same issue would start from it. Returns null once
+ * it's gone, else why it's still there. A branch that has moved since the merge holds someone's newer work, so it stays.
+ */
+function deleteMergedHead(slug: string, v: Pick<PrInfo, "headRefName" | "headRefOid">): string | null {
+  const failed = (r: Result) => `${v.headRefName} couldn't be deleted on origin (${firstErrorLine(r.stderr) || `gh exited ${r.code}`}): run this again`;
+  const gone = (r: Result) => r.code !== 124 && /HTTP 404|Reference does not exist/.test(r.stderr);
+  const ref = run(["gh", "api", `repos/${slug}/git/ref/heads/${v.headRefName}`, "--jq", ".object.sha"]);
+  if (ref.code !== 0) return gone(ref) ? null : failed(ref);
+  if (ref.stdout.trim() !== v.headRefOid) return `${v.headRefName} has moved on origin since the merge, so it was kept`;
+  const del = run(["gh", "api", "-X", "DELETE", `repos/${slug}/git/refs/heads/${v.headRefName}`]);
+  return del.code === 0 || gone(del) ? null : failed(del);
 }
 
 // ---------------------------------------------------------------- umbrella bookkeeping

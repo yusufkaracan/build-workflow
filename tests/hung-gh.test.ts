@@ -52,9 +52,15 @@ describe("run()'s time limit", () => {
     expect(r.ms).toBeLessThan(5_000);
   });
 
+  test("a gh that ignores SIGTERM ends at the limit too", () => {
+    const r = runIn(fakeGh("trap '' TERM"), ["gh", "x"]);
+    expect(r.code).toBe(124);
+    expect(r.ms).toBeLessThan(5_000);
+  });
+
   test("the default is 60 s, and an unusable override doesn't change or lift it", () => {
     expect(GH_TIMEOUT_MS).toBe(60_000);
-    for (const bad of ["", "0", "-5", "x", "1.5"]) {
+    for (const bad of ["", "0", "-5", "x", "1.5", "2147483648", "9".repeat(309)]) {
       const code = `import { defaultTimeoutMs } from ${JSON.stringify(join(REPO_ROOT, "src", "sh.ts"))}; console.log(defaultTimeoutMs(["gh"]), defaultTimeoutMs(["git"]));`;
       const p = Bun.spawnSync([process.execPath, "-e", code], { env: { ...process.env, AGENT_GH_TIMEOUT_MS: bad } });
       expect(p.stdout.toString().trim()).toBe("60000 undefined");
@@ -172,5 +178,66 @@ describe("agentctl with a gh that never answers", () => {
     expect(r.exitCode).not.toBe(0);
     expect(r.stderr.toString()).toContain("can't tell whose repos to work on: `gh api user --jq .login` timed out after 0.3 s");
     expect(r.stderr.toString()).not.toContain("isn't logged in");
+  });
+
+  describe("stack merge", () => {
+    const HEAD = "a".repeat(40);
+    /** `gh` for PR #7: `$S` holds its state and `$S.ref` the branch's head on origin; `merge` and `del` are what those calls do. */
+    const merge = (opts: { state?: string; ref?: string | null; merge?: string; del?: string }) => {
+      const S = join(scratch("hung-gh-pr"), "state");
+      writeFileSync(S, opts.state ?? "OPEN");
+      if (opts.ref !== null) writeFileSync(`${S}.ref`, opts.ref ?? HEAD);
+      const view = JSON.stringify({ number: 7, url: "u", headRefOid: HEAD, baseRefName: "agent/improvements", headRefName: "agent/imp-5", mergeable: "MERGEABLE" });
+      const t = setup(`S=${S}
+case "$*" in
+"pr view"*) echo '${view}' | sed "s/^{/{\\"state\\":\\"$(cat $S)\\",/"; exit 0;;
+"pr merge"*) echo x >> $S.merges; ${opts.merge ?? "printf MERGED > $S; exit 0"};;
+"api repos/o/r1/git/ref/heads/agent/imp-5"*) cat $S.ref 2>/dev/null && exit 0; echo "gh: Not Found (HTTP 404)" >&2; exit 1;;
+"api -X DELETE repos/o/r1/git/refs/heads/agent/imp-5") ${opts.del ?? "rm $S.ref; exit 0"};;
+esac`);
+      const go = () => {
+        const { r } = t.agentctl(["stack", "merge", "o/r1", "7"], { AGENT_GH_TIMEOUT_MS: "1000" });
+        return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+      };
+      return { go, branchLeft: () => existsSync(`${S}.ref`), merges: () => (existsSync(`${S}.merges`) ? readFileSync(`${S}.merges`, "utf8").length / 2 : 0), S };
+    };
+
+    test("a merge that timed out but landed counts as merged, and its branch is deleted", () => {
+      const t = merge({ merge: "printf MERGED > $S" }); // lands, then hangs
+      const r = t.go();
+      expect(r.out).toContain("squash-merged #7 into agent/improvements\n");
+      expect(r.code).toBe(0);
+      expect(t.branchLeft()).toBe(false);
+    });
+
+    test("a merge that timed out and didn't land fails with the timeout, and keeps the branch", () => {
+      const t = merge({ merge: ":" });
+      const r = t.go();
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("failed (124): timed out after 1 s");
+      expect(t.branchLeft()).toBe(true);
+    });
+
+    test("a branch deletion that timed out is reported, and a second run only finishes it", () => {
+      const t = merge({ del: "[ -e $S.hung ] && rm $S.ref && exit 0; touch $S.hung" });
+      expect(t.go().out).toContain("squash-merged #7 into agent/improvements; agent/imp-5 couldn't be deleted on origin (timed out after 1 s): run this again");
+      expect(t.branchLeft()).toBe(true);
+      expect(t.go()).toMatchObject({ code: 0, out: expect.stringContaining("#7 was already merged into agent/improvements\n") });
+      expect(t.branchLeft()).toBe(false);
+      expect(t.merges()).toBe(1);
+    });
+
+    test("an already merged PR whose branch is gone is fine; one whose branch has moved keeps it", () => {
+      expect(merge({ state: "MERGED", ref: null }).go()).toMatchObject({ code: 0, out: expect.stringContaining("#7 was already merged into agent/improvements\n") });
+      const moved = merge({ state: "MERGED", ref: "b".repeat(40) });
+      expect(moved.go().out).toContain("agent/imp-5 has moved on origin since the merge, so it was kept");
+      expect(moved.branchLeft()).toBe(true);
+    });
+
+    test("a closed PR is still refused", () => {
+      const t = merge({ state: "CLOSED" });
+      expect(t.go().err).toContain("PR #7 is CLOSED");
+      expect(t.merges()).toBe(0);
+    });
   });
 });

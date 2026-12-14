@@ -7,11 +7,11 @@ export type Result = { code: number; stdout: string; stderr: string };
 /** How long a `gh` call may take when its caller gives no `timeoutMs`. */
 export const GH_TIMEOUT_MS = 60_000;
 
-/** The limit for a command whose caller gives none: GH_TIMEOUT_MS for `gh`, none for anything else. Tests shorten it with AGENT_GH_TIMEOUT_MS. */
+/** The limit for a command whose caller gives none: GH_TIMEOUT_MS for `gh`, none for anything else. Tests shorten it (never lengthen it) with AGENT_GH_TIMEOUT_MS. */
 export function defaultTimeoutMs(cmd: string[]): number | undefined {
   if (cmd[0] !== "gh") return undefined;
   const ms = process.env.AGENT_GH_TIMEOUT_MS ?? "";
-  return /^[1-9]\d*$/.test(ms) ? Number(ms) : GH_TIMEOUT_MS;
+  return /^[1-9]\d*$/.test(ms) ? Math.min(Number(ms), GH_TIMEOUT_MS) : GH_TIMEOUT_MS;
 }
 
 /**
@@ -28,6 +28,9 @@ export function run(cmd: string[], opts: { cwd?: string; input?: string; timeout
     stdout: "pipe",
     stderr: "pipe",
     timeout,
+    // spawnSync waits on for a process that ignores the signal. `gh` leaves nothing to clean up, so it can't; git gets to
+    // remove its lock files.
+    killSignal: cmd[0] === "gh" ? "SIGKILL" : "SIGTERM",
   });
   const stdout = p.stdout.toString();
   const stderr = p.stderr.toString();
