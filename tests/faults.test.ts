@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { faultLines } from "../src/digest";
 import {
-  codexReviewErrorText, DECISION_RETRY_MINUTES, firstErrorLine, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure, trackUpkeep,
+  codexReviewErrorText, DECISION_RETRY_MINUTES, firstErrorLine, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackDigest, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure, trackUpkeep,
   type FaultInput,
 } from "../src/faults";
 import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure, UpkeepFailure } from "../src/store";
@@ -585,5 +585,43 @@ describe("firstErrorLine (what pr-wait keeps of a failed gh call)", () => {
   test("is cut to TICK_ERROR_MAX and empty for empty output", () => {
     expect(firstErrorLine("x".repeat(1000)).length).toBe(TICK_ERROR_MAX);
     expect(firstErrorLine(" \n ")).toBe("");
+  });
+});
+
+describe("digest-overdue (#145)", () => {
+  const H = 60;
+  const faults = (digest: unknown) => faultsFrom({ at: minAgo(5) }, { digest } as any, [], NOW);
+
+  test("a warning once the last digest is more than 26h old, with both ways out", () => {
+    expect(faults({ lastAt: minAgo(26 * H) })).toEqual([]);
+    const [f, ...rest] = faults({ lastAt: minAgo(48 * H) });
+    expect(rest).toEqual([]);
+    expect(faults({ lastAt: minAgo(26 * H + 1) })).toMatchObject([{ kind: "digest-overdue", severity: "warn" }]);
+    expect(f).toMatchObject({ kind: "digest-overdue", severity: "warn", since: minAgo(48 * H), title: "The daily digest hasn't run for 48h" });
+    expect(f!.action).toContain("`Agent digest` schedule in T3");
+    expect(f!.action).toContain("`agentctl digest`");
+    expect(f!.action).toContain("`t3/control-thread-bootstrap.md`");
+  });
+  test("with no digest on record, counted from when the pump first found none", () => {
+    expect(faults({ trackedSince: minAgo(26 * H) })).toEqual([]);
+    expect(faults({ trackedSince: minAgo(27 * H) })).toMatchObject([{ kind: "digest-overdue", severity: "warn", title: "No daily digest has run on this machine yet" }]);
+    // A digest on record counts, whatever an older baseline says.
+    expect(faults({ trackedSince: minAgo(90 * H), lastAt: minAgo(2 * H) })).toEqual([]);
+  });
+  test("nothing on record, or only malformed or future times: no fault", () => {
+    for (const d of [undefined, null, {}, "x", { lastAt: "soon" }, { lastAt: 5 }, { lastAt: minAgo(-60), trackedSince: "x" }]) expect(faults(d)).toEqual([]);
+  });
+  test("trackDigest notes a start time once, only while no digest is on record", () => {
+    const at = new Date(NOW).toISOString();
+    const after = (digest?: unknown) => {
+      const s = { digest } as Pick<State, "digest">;
+      trackDigest(s, NOW);
+      return s.digest;
+    };
+    expect(after()).toEqual({ trackedSince: at });
+    expect(after({ trackedSince: minAgo(90) })).toEqual({ trackedSince: minAgo(90) });
+    expect(after({ lastAt: minAgo(90) })).toEqual({ lastAt: minAgo(90) });
+    for (const d of [null, "x", { trackedSince: "x" }, { trackedSince: minAgo(-60) }]) expect(after(d)).toEqual({ trackedSince: at });
+    expect(after({ lastAt: minAgo(-60) })).toEqual({ lastAt: minAgo(-60), trackedSince: at });
   });
 });

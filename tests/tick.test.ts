@@ -35,6 +35,7 @@ let gaps: Record<string, ReapOut>;
 let earlyEnds: Record<string, { passes: ReapOut[]; last: ReapOut }>;
 let days: { oldDay: string; recentDay: string };
 let oldUnknown: string;
+let digest: Record<"first" | "later" | "recorded" | "dryRun" | "midPass" | "midPassOld", Out> & { now: number; ranAt: string };
 let login: Record<string, Out & { jobs: Record<string, string>; launchLabels: string[] }>;
 let loginNow: number;
 type NotStarting = Out & { jobs: Record<string, string>; launched: string[] };
@@ -45,7 +46,7 @@ beforeAll(() => {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, oldUnknown, notStarting, login, loginNow, upkeep, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, digest, notStarting, login, loginNow, upkeep, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -100,6 +101,28 @@ describe("tickOnce: umbrella and Roadmap upkeep that keeps failing (#137)", () =
     expect(upkeep.failsAgain.state!.upkeepFailures.umbrella["o/b"]).toEqual(entry(210, 210, 1, UMBRELLA));
     expect(upkeep.works.state).not.toHaveProperty("upkeepFailures");
     expect(faults(upkeep.works, 220)).toEqual([]);
+  });
+});
+
+describe("tickOnce: the digest's record (#145)", () => {
+  const overdue = (o: Out, hours: number) => faultsFrom({ at: new Date(digest.now + hours * 3_600_000).toISOString() }, o.state as any, [], digest.now + hours * 3_600_000).filter((f) => f.kind === "digest-overdue");
+
+  test("with no digest on record, the first pass notes the time, later ones keep it, and the fault comes after 26h", () => {
+    expect(digest.first.state!.digest).toEqual({ trackedSince: new Date(digest.now).toISOString() });
+    expect(digest.later.state!.digest).toEqual(digest.first.state!.digest);
+    expect(overdue(digest.later, 26)).toEqual([]);
+    expect(overdue(digest.later, 27)).toHaveLength(1);
+  });
+  test("a digest on record gets no start time, and a dry run notes nothing", () => {
+    expect(digest.recorded.state!.digest).toEqual({ lastAt: digest.ranAt });
+    expect(digest.dryRun.stateUnchanged).toBe(true);
+  });
+  test("a digest that runs during the pass keeps its record, and the pass its own changes", () => {
+    for (const o of [digest.midPass, digest.midPassOld]) {
+      expect(o.threw).toBeNull();
+      expect(o.state!.digest).toEqual({ lastAt: digest.ranAt });
+      expect(o.state!.lastPassAt).toBe(o.status!.at);
+    }
   });
 });
 

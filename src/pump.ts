@@ -3,7 +3,7 @@ import { readClaudeLogin, trackClaudeLogin, type ClaudeLogin } from "./claudelog
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending, viewIssue } from "./decisions";
 import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, prsForHead, searchOpenIssuesByLabels, type IssueRef } from "./github";
-import { firstErrorLine, PUMP_INTERVAL_MINUTES, tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, trackUpkeep, type UpkeepReport } from "./faults";
+import { firstErrorLine, PUMP_INTERVAL_MINUTES, tickErrorText, trackDigest, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, trackUpkeep, type UpkeepReport } from "./faults";
 import { applyHandoff, needsHandoff, readHandoff, type Handoff, type HandoffIO } from "./handoff";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
@@ -237,6 +237,7 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   const pass: PassSave = { base: structuredClone(state), saved: false };
   if (!dryRun) {
     trackPass(state, now);
+    trackDigest(state, now);
     // Saved before anything else, so a pass that can't load its config, is killed or is cut off by a shutdown still
     // counts as one. If this save fails, the pass's own save writes it.
     try {

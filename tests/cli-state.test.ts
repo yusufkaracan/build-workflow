@@ -89,3 +89,57 @@ describe("agentctl tick", () => {
     expect(readdirSync(join(home, "jobs"))).toEqual([]);
   });
 });
+
+describe("agentctl digest records that it ran (#145)", () => {
+  const HOUR = 3_600_000;
+  const ago = (h: number) => new Date(Date.now() - h * HOUR).toISOString();
+  /** A scratch state folder, a gh that always fails, and a quota feed that isn't there. */
+  function machine(state: string) {
+    const home = scratch("cli-digest");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ grindDir: scratch("cli-digest-repos"), owners: ["o"], quota: { url: "http://127.0.0.1:1/" } }));
+    writeFileSync(join(home, "state.json"), state);
+    writeFileSync(join(home, "status.json"), JSON.stringify({ at: ago(0) }));
+    mkdirSync(join(home, "jobs"));
+    const id = "20261201-0000-implement-a-9-abcd";
+    writeFileSync(join(home, "jobs", `${id}.json`), JSON.stringify({ id, mode: "implement", repo: "o/a", issue: 9, defaultBranch: "main", status: "blocked", attempt: 1, createdAt: ago(35), startedAt: ago(35), finishedAt: ago(34), summary: "needs the owner", notes: [] }));
+    const bin = scratch("cli-digest-bin");
+    writeFileSync(join(bin, "gh"), "#!/usr/bin/env bash\necho 'HTTP 502' >&2\nexit 1\n");
+    chmodSync(join(bin, "gh"), 0o755);
+    const agentctl = (...args: string[]) => {
+      const p = Bun.spawnSync([process.execPath, join(REPO_ROOT, "agentctl.ts"), ...args], { env: { ...process.env, AGENT_HOME: home, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe" });
+      expect(p.exitCode).toBe(0);
+      return p.stdout.toString();
+    };
+    return { home, agentctl, stateText: () => readFileSync(join(home, "state.json"), "utf8") };
+  }
+
+  test("overdue in status and overview --json; --hours changes nothing; a default digest covers the gap and clears it", () => {
+    const { agentctl, stateText } = machine(JSON.stringify({ repos: {}, plansByDay: { kept: 1 }, digest: { lastAt: ago(48) } }));
+    const kinds = () => (JSON.parse(agentctl("overview", "--json")).pipelineFaults ?? []).map((f: { kind: string }) => f.kind);
+    expect(agentctl("status")).toContain("The daily digest hasn't run for 48h");
+    expect(kinds()).toEqual(["digest-overdue"]);
+
+    const before = stateText();
+    expect(agentctl("digest", "--hours", "24")).toContain("## Last 24h (0 job(s) finished)");
+    expect(stateText()).toBe(before);
+
+    const started = Date.now();
+    const md = agentctl("digest");
+    expect(md).toContain("Covers the last 48h: there was no digest since ");
+    expect(md).toContain("## Last 48h (1 job(s) finished: 0 done, 1 didn't finish)");
+    expect(md).toContain("- ⛔ implement **o/a**#9: needs the owner");
+    const s = JSON.parse(stateText());
+    expect(s.plansByDay).toEqual({ kept: 1 });
+    expect(Date.parse(s.digest.lastAt)).toBeGreaterThanOrEqual(started);
+
+    expect(agentctl("status")).not.toContain("daily digest");
+    expect(kinds()).toEqual([]);
+  }, 30_000);
+
+  test("a state.json it can't read: the digest is printed, exit 0, the failure is logged and the file left alone", () => {
+    const { home, agentctl, stateText } = machine("{ damaged");
+    expect(agentctl("digest")).toContain("# 🤖 Agent digest");
+    expect(stateText()).toBe("{ damaged");
+    expect(readFileSync(join(home, "logs", "pump.log"), "utf8")).toContain("digest: couldn't record that it ran: ");
+  }, 30_000);
+});
