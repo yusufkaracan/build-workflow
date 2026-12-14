@@ -192,7 +192,7 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
         // applies the same rule (src/pump.ts healWorking).
         if (takenOver(job)) log(`finish ${id}: left the labels of ${job.repo}#${job.issue} to the job launched after it`);
         else {
-          const h = readHandoff(job, cfg, io);
+          const h = readHandoff(job, listJobs(), cfg, io);
           applyHandoff(job, h, ["agent:working"], io, (m) => log(`finish ${id}: ${m}`));
           if (h.add.length) log(`finish ${id}: added the missing ${h.add.join(", ")} to ${job.repo}#${job.issue}`);
         }

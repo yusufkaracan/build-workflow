@@ -3,9 +3,10 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
-import { needsHandoff, readHandoff } from "../src/handoff";
+import { needsHandoff, readHandoff, workBegan } from "../src/handoff";
 import type { Job } from "../src/store";
 
+type Comment = { author: string; body: string; createdAt: string; mine?: boolean };
 type Played = { launches: string[]; rounds: { round: number; launched: string[]; labels: string[]; comments: number }[]; labels: string[]; comments: string[] };
 
 // Five rounds of tick, launch and finish on one issue, 30 minutes apart, over the same fake GitHub (#141).
@@ -28,6 +29,10 @@ describe("a job that ends without its hand-off label", () => {
   test("done: launches once, and is marked stacked or, with nothing stacked, waits for the owner", () => {
     expect(out.doneStacked).toMatchObject({ launches: ONCE, labels: ["agent:improvement", "agent:stacked"], comments: [] });
     expect(out.doneNotStacked).toMatchObject({ launches: ONCE, labels: WAITS, comments: [expect.stringContaining("nothing was stacked")] });
+  });
+  test("a merge from before the owner reopened the issue doesn't mark the next job's work as stacked", () => {
+    expect(out.reopened.rounds.map((r) => r.launched.length)).toEqual([1, 1, 0, 0, 0]);
+    expect(out.reopened).toMatchObject({ labels: WAITS, comments: [expect.stringContaining("nothing was stacked")] });
   });
   test("with GitHub down or refusing edits, agent:working stays on until a later tick applies the same rule", () => {
     for (const k of ["blockedDown", "blockedEditFails", "doneStackedDown", "doneNotStackedDown"]) {
@@ -64,8 +69,8 @@ describe("readHandoff", () => {
     createdAt: "2026-12-01T00:00:00.000Z", startedAt: "2026-12-01T00:30:00.500Z", notes: [], ...over,
   });
   const cfg = { owners: ["Owner"], stackBranch: "agent/improvements" };
-  const add = (comments: { author: string; body: string; createdAt: string }[], over: Partial<Job> = {}) =>
-    readHandoff(job(over), cfg, { viewIssue: () => ({ state: "OPEN", labels: [], comments }), prsForHead: () => [] }).add;
+  const add = (comments: Comment[], over: Partial<Job> = {}) =>
+    readHandoff(job(over), [], cfg, { viewIssue: () => ({ state: "OPEN", labels: [], comments }), prsForHead: () => [] }).add;
   const note = "Owner decision on #9 (Which?): A";
 
   test("applies to blocked jobs with an issue and done implement jobs only", () => {
@@ -82,12 +87,23 @@ describe("readHandoff", () => {
   });
   test("a worker's own comment naming the job isn't the hand-off note", () => {
     expect(add([{ author: "owner", body: "🤖 Agent job `j1` started", createdAt: "2026-12-01T00:31:00Z" }])).toEqual(["agent:needs-human"]);
-    expect(add([{ author: "owner", body: "🤖 Agent job `j1` finished as `blocked` without…", createdAt: "2026-12-01T00:50:00Z" }])).toEqual([]);
-    expect(add([{ author: "someone", body: "🤖 Agent job `j1` finished as `blocked` without…", createdAt: "2026-12-01T00:50:00Z" }])).toEqual(["agent:needs-human"]);
+    // Posted by the account gh is logged in as, whoever the owner is; anyone else's copy doesn't count.
+    const copy = { author: "bot", body: "🤖 Agent job `j1` finished as `blocked` without…", createdAt: "2026-12-01T00:50:00Z" };
+    expect(add([{ ...copy, mine: true }])).toEqual([]);
+    expect(add([{ ...copy, mine: false }])).toEqual(["agent:needs-human"]);
   });
   test("work that landed is marked stacked even when an owner decision came in while the job ran", () => {
-    const pr = { number: 5, url: "", state: "MERGED", headRefOid: "", baseRefName: "agent/improvements", headRefName: "agent/imp-1" };
+    const pr = { number: 5, url: "", state: "MERGED", headRefOid: "", baseRefName: "agent/improvements", headRefName: "agent/imp-1", mergedAt: "2026-12-01T00:50:00Z" };
     const comments = [{ author: "owner", body: note, createdAt: "2026-12-01T00:40:00Z" }];
-    expect(readHandoff(job({ status: "done" }), cfg, { viewIssue: () => ({ state: "OPEN", labels: [], comments }), prsForHead: () => [pr] })).toMatchObject({ add: ["agent:stacked"] });
+    expect(readHandoff(job({ status: "done" }), [], cfg, { viewIssue: () => ({ state: "OPEN", labels: [], comments }), prsForHead: () => [pr] })).toMatchObject({ add: ["agent:stacked"] });
+  });
+  test("the work began with the first attempt since the last done job", () => {
+    const at = (h: number, status: Job["status"], over: Partial<Job> = {}) => job({ id: `j${h}`, status, createdAt: `2026-12-01T0${h}:00:00.000Z`, ...over });
+    const last = at(5, "done");
+    const began = (...jobs: Job[]) => workBegan(last, [...jobs, last]).slice(11, 13);
+    expect(began()).toBe("05");
+    expect(began(at(3, "stalled"), at(4, "failed"))).toBe("03"); // an attempt that merged and then stalled
+    expect(began(at(1, "stalled"), at(2, "done"), at(3, "stalled"))).toBe("03");
+    expect(began(at(2, "done"), at(6, "done"), at(1, "stalled", { issue: 2 }), at(1, "stalled", { repo: "o/b" }))).toBe("05");
   });
 });

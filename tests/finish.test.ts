@@ -96,7 +96,7 @@ describe("finishing a job", () => {
     test("done with no PR merged into the stack (one into another branch doesn't count): agent:needs-human, with a note", () => {
       expect(calls("unmarked-done")).toEqual([
         "read o/a#22", "prs o/a agent/imp-22 all", "labels o/a#22 +agent:needs-human -",
-        expect.stringContaining("comment o/a#22 🤖 Agent job `unmarked-done` finished as `done`, but no PR from `agent/imp-22` was merged into `agent/improvements`, so nothing was stacked."),
+        expect.stringContaining("comment o/a#22 🤖 Agent job `unmarked-done` finished as `done`, but this work merged no PR from `agent/imp-22` into `agent/improvements`, so nothing was stacked."),
         "labels o/a#22 + -agent:working",
       ]);
     });

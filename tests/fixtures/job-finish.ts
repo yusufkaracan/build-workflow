@@ -92,7 +92,7 @@ const io: FinishIO = {
     calls.push({ job: current, call: `prs ${repo} ${head} ${state}` });
     if (current === "prs-unreadable") throw new Error("gh pr list failed (1): HTTP 502");
     const base = HANDOFFS[Number(head.split("-")[1])]?.merged;
-    return base ? [{ number: 50, url: "", state: "MERGED", headRefOid: "", baseRefName: base, headRefName: head }] : [];
+    return base ? [{ number: 50, url: "", state: "MERGED", headRefOid: "", baseRefName: base, headRefName: head, mergedAt: "2026-12-01T01:00:00Z" }] : [];
   },
 };
 

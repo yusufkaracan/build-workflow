@@ -209,7 +209,8 @@ export function recordInVision(body: string, d: { number: number; question: stri
 
 // ---------------------------------------------------------------- GitHub side
 
-export type IssueFull = { number: number; title: string; body: string; state: string; url: string; labels: string[]; comments: { author: string; body: string; createdAt: string }[] };
+/** A comment's `mine`: posted by the account `gh` is logged in as, which the pipeline posts through. */
+export type IssueFull = { number: number; title: string; body: string; state: string; url: string; labels: string[]; comments: { author: string; body: string; createdAt: string; mine?: boolean }[] };
 
 const ghIssueView = (repo: string, n: number) => run(["gh", "issue", "view", String(n), "--repo", repo, "--json", "number,title,body,state,url,labels,comments"]);
 
@@ -218,7 +219,7 @@ function parseIssue(stdout: string): IssueFull {
   return {
     ...j,
     labels: j.labels.map((l: any) => l.name),
-    comments: (j.comments ?? []).map((c: any) => ({ author: c.author?.login ?? "", body: c.body ?? "", createdAt: c.createdAt })),
+    comments: (j.comments ?? []).map((c: any) => ({ author: c.author?.login ?? "", body: c.body ?? "", createdAt: c.createdAt, mine: c.viewerDidAuthor === true })),
   };
 }
 

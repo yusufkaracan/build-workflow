@@ -25,7 +25,7 @@ const REPO: RepoInfo = { slug: "o/a", localPath: "/x/o/a", defaultBranch: "main"
 const CREATED = "2026-11-01T00:00:00Z";
 const iso = (msAgo = 0) => new Date(Date.now() - msAgo).toISOString();
 
-type GitHub = { state: string; labels: string[]; comments: IssueFull["comments"]; merged: boolean; down: boolean; failEdits: boolean; failRemovals: boolean; searchLabels?: string[] };
+type GitHub = { state: string; labels: string[]; comments: IssueFull["comments"]; mergedAt?: string; down: boolean; failEdits: boolean; failRemovals: boolean; searchLabels?: string[] };
 type Round = { round: number; launched: string[]; labels: string[]; comments: number };
 type Scenario = {
   mode: JobMode;
@@ -41,15 +41,15 @@ async function play(s: Scenario) {
   for (const f of [PATHS.state, PATHS.status]) rmSync(f, { force: true });
   for (const f of readdirSync(PATHS.jobs)) rmSync(join(PATHS.jobs, f), { force: true });
   const queue = s.mode === "task" ? "agent:ready" : "agent:improvement";
-  const gh: GitHub = { state: "OPEN", labels: [queue], comments: [], merged: false, down: false, failEdits: false, failRemovals: false, ...s.github };
+  const gh: GitHub = { state: "OPEN", labels: [queue], comments: [], down: false, failEdits: false, failRemovals: false, ...s.github };
   const handoffIO: HandoffIO = {
     viewIssue: () => (gh.down ? null : { state: gh.state, labels: [...gh.labels], comments: [...gh.comments] }),
-    prsForHead: (_r, head) => (gh.merged ? [{ number: 5, url: "", state: "MERGED", headRefOid: "", baseRefName: cfg.stackBranch, headRefName: head }] : []),
+    prsForHead: (_r, head) => (gh.mergedAt ? [{ number: 5, url: "", state: "MERGED", headRefOid: "", baseRefName: cfg.stackBranch, headRefName: head, mergedAt: gh.mergedAt }] : []),
     editLabels: (_r, _n, add, remove = []) => {
       if (gh.down || gh.failEdits || (gh.failRemovals && remove.length)) throw new Error("label edit on o/a#1 failed: HTTP 502");
       gh.labels = [...gh.labels.filter((l) => !remove.includes(l)), ...add.filter((l) => !gh.labels.includes(l))];
     },
-    comment: (_r, _n, body) => void gh.comments.push({ author: "o", body, createdAt: iso() }),
+    comment: (_r, _n, body) => void gh.comments.push({ author: "o", body, createdAt: iso(), mine: true }),
   };
   const finishIO: FinishIO = {
     ...handoffIO, removeWorkspace: () => {}, kick: () => {}, settleDecisions: () => ({ handled: [], left: [] }), reconcileVision: () => {},
@@ -107,6 +107,7 @@ async function play(s: Scenario) {
     const earlier = (t: string) => new Date(Date.parse(t) - 30 * 60_000).toISOString();
     for (const j of listJobs()) saveJob({ ...j, createdAt: earlier(j.createdAt), startedAt: earlier(j.startedAt!), heartbeatAt: earlier(j.heartbeatAt!), finishedAt: earlier(j.finishedAt!) });
     for (const c of gh.comments) c.createdAt = earlier(c.createdAt);
+    if (gh.mergedAt) gh.mergedAt = earlier(gh.mergedAt);
   }
   return { launches: rounds.flatMap((r) => r.launched), rounds, labels: [...gh.labels].sort(), comments: gh.comments.map((c) => c.body) };
 }
@@ -115,16 +116,23 @@ const breaksIn1 = (key: "down" | "failEdits" | "failRemovals"): Pick<Scenario, "
   working: (gh, r) => void (gh[key] = r === 1),
   after: (gh, r) => void (r === 2 && (gh[key] = false)),
 });
+const merges = (gh: GitHub) => void (gh.mergedAt = iso());
 const decided = (gh: GitHub) => void gh.comments.push({ author: "o", body: "Owner decision on #9 (Which?): A: this one", createdAt: iso() });
 const out: Record<string, unknown> = {
   blocked: await play({ mode: "implement", status: "blocked" }),
   blockedTask: await play({ mode: "task", status: "blocked" }),
   doneNotStacked: await play({ mode: "implement", status: "done" }),
-  doneStacked: await play({ mode: "implement", status: "done", github: { merged: true } }),
+  doneStacked: await play({ mode: "implement", status: "done", working: merges }),
   // GitHub is down, or refuses edits, from the first finish until after the second tick: the third tick's heal does it.
   blockedDown: await play({ mode: "implement", status: "blocked", ...breaksIn1("down") }),
   blockedEditFails: await play({ mode: "implement", status: "blocked", ...breaksIn1("failEdits") }),
-  doneStackedDown: await play({ mode: "implement", status: "done", github: { merged: true }, ...breaksIn1("down") }),
+  doneStackedDown: await play({ mode: "implement", status: "done", ...breaksIn1("down"), working: (gh, r) => (merges(gh), void (gh.down = r === 1)) }),
+  // The owner reopened a landed issue (or took agent:stacked off): the next job ends done without merging anything.
+  reopened: await play({
+    mode: "implement", status: "done",
+    working: (gh, r) => void (r === 1 && merges(gh)),
+    after: (gh, r) => void (r === 1 && (gh.labels = gh.labels.filter((l) => l !== "agent:stacked"))),
+  }),
   doneNotStackedDown: await play({ mode: "implement", status: "done", ...breaksIn1("down") }),
   // The label went on but agent:working didn't come off, and the owner removed the label before the heal.
   releasedBeforeHeal: await play({

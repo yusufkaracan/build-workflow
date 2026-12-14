@@ -33,14 +33,26 @@ export const needsHandoff = (j: Pick<Job, "issue" | "mode" | "status">): boolean
 const notePrefix = (id: string) => `🤖 Agent job \`${id}\` finished as `;
 
 /**
+ * When the work that `job` ended began (ISO): the launch of the first job on its issue since the last one that finished
+ * `done`, or its own. A merge from before that belongs to an earlier round of work: the owner has reopened the issue, or
+ * taken agent:stacked off, since. One by an attempt that merged and then stalled is after it.
+ */
+export function workBegan(job: Job, jobs: Job[]): string {
+  const earlier = jobs.filter((j) => j.repo === job.repo && j.issue === job.issue && j.createdAt < job.createdAt);
+  const lastDone = earlier.filter((j) => j.status === "done").map((j) => j.createdAt).sort().at(-1) ?? "";
+  return earlier.map((j) => j.createdAt).filter((at) => at > lastDone).sort()[0] ?? job.createdAt;
+}
+
+/**
  * What the issue of `job` (one needsHandoff is true for) still needs. Throws when GitHub can't be read: the caller then
- * leaves agent:working on, so the issue isn't launched before a later tick has checked it.
+ * leaves agent:working on, so the issue isn't launched before a later tick has checked it. `jobs` are all job records.
  *  - Nothing when the label is there, or when the issue is closed (a product question handed back to the planner).
- *  - `done`, and its PR was merged into the stack: agent:stacked, whatever the owner decided meanwhile, since the work landed.
+ *  - `done`, and its PR was merged into the stack since the work began (workBegan): agent:stacked, whatever the owner
+ *    decided meanwhile, since the work landed.
  *  - Otherwise agent:needs-human with a note, unless the issue has been released since: by an owner decision recorded
  *    while the job ran (decide() takes agent:needs-human off), or by the owner after this very note was posted.
  */
-export function readHandoff(job: Job, cfg: Pick<Config, "owners" | "stackBranch">, io: Pick<HandoffIO, "viewIssue" | "prsForHead">): Handoff {
+export function readHandoff(job: Job, jobs: Job[], cfg: Pick<Config, "owners" | "stackBranch">, io: Pick<HandoffIO, "viewIssue" | "prsForHead">): Handoff {
   const n = job.issue!;
   const issue = io.viewIssue(job.repo, n);
   if (!issue) throw new Error(`can't read ${job.repo}#${n}`);
@@ -51,15 +63,16 @@ export function readHandoff(job: Job, cfg: Pick<Config, "owners" | "stackBranch"
   const head = `agent/imp-${n}`;
   if (job.status === "done") {
     if (labels.includes("agent:stacked")) return none;
-    if (io.prsForHead(job.repo, head, "all").some((p) => p.state === "MERGED" && p.baseRefName === cfg.stackBranch)) return { ...none, add: ["agent:stacked"] };
+    const began = Date.parse(workBegan(job, jobs));
+    const landed = (p: PrInfo) => p.state === "MERGED" && p.baseRefName === cfg.stackBranch && Date.parse(p.mergedAt ?? "") >= began;
+    if (io.prsForHead(job.repo, head, "all").some(landed)) return { ...none, add: ["agent:stacked"] };
   }
   const prefix = notePrefix(job.id);
-  const owner = cfg.owners[0];
-  const noted = comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.startsWith(prefix));
-  if (noted || releasedSince(comments, owner, job.startedAt ?? job.createdAt)) return none;
+  const noted = comments.some((c) => c.mine && c.body.startsWith(prefix));
+  if (noted || releasedSince(comments, cfg.owners[0], job.startedAt ?? job.createdAt)) return none;
   const why =
     job.status === "done"
-      ? `\`done\`, but no PR from \`${head}\` was merged into \`${cfg.stackBranch}\`, so nothing was stacked`
+      ? `\`done\`, but this work merged no PR from \`${head}\` into \`${cfg.stackBranch}\`, so nothing was stacked`
       : "`blocked` without marking this issue as waiting for you";
   return {
     ...none,

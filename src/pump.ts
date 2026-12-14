@@ -613,7 +613,7 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
       let handoff: Handoff | undefined;
       if (h.handoff) {
         try {
-          handoff = readHandoff(h.handoff, cfg, io);
+          handoff = readHandoff(h.handoff, jobs, cfg, io);
         } catch (e) {
           log(`couldn't check the hand-off of ${h.handoff.id} on ${ref}: ${tickErrorText(e)}; trying again next tick`);
           continue;
