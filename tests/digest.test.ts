@@ -771,6 +771,12 @@ describe("digest: the window since the last one (#145)", () => {
     expect(coverage(lines)).toEqual([]);
   });
 
+  test("a T3 schedule that doesn't match the repo is listed under Needs you (#147)", async () => {
+    const { lines } = await run({ state: { t3Schedules: { "Agent digest": { "outdated prompt": iso(NOW - HOUR) } } } });
+    expect(lines).toContain("## ⚠️ Needs you (1)");
+    expect(lines.find((l) => l.includes("Agent digest (outdated prompt)"))).toStartWith("- ⚠️ **Pipeline: T3's schedules don't match the repo");
+  });
+
   test("digest-overdue is never in the digest itself, with or without --hours", async () => {
     for (const s of [state(48), { digest: { trackedSince: iso(NOW - 48 * HOUR) } }])
       for (const h of [undefined, 24]) expect((await run({ state: s }, cfg(), h)).lines).toContain("## ⚠️ Needs you (0)");

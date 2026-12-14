@@ -15,6 +15,8 @@ import { launchAll, reap, tickOnce, type LaunchIO, type TickIO } from "../../src
 import type { QuotaView } from "../../src/quota";
 import { reconcileRoadmaps } from "../../src/roadmap";
 import type { Launch } from "../../src/select";
+import { checkT3Schedules } from "../../src/t3schedules";
+import { OLD_DIGEST_PROMPT, t3Fixture } from "./t3-schedules-db";
 import { reconcileUmbrellas, type UmbrellaIO } from "../../src/stack";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
 import { dayKey, ensureDirs, listJobs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
@@ -91,6 +93,7 @@ async function run(s: Scenario) {
     realSelfUpdateIO: () => ({}) as SelfUpdateIO,
     liveCheckoutTick: async () => "recent",
     claudeLogin: () => ({ state: "ok" }),
+    t3Schedules: () => ({}),
     syncAnswers: () => [],
     sweepWorktrees: () => ({ removed: [], failed: [] }),
     readWebhook: () => URL,
@@ -758,6 +761,25 @@ login.endsBeforeProbe = await loginPass(endsSoon, { io: { liveCheckoutTick: asyn
 login.endsMidPass = await loginPass(endsSoon, { io: { syncLocalCheckout: () => (tenMinLater(), sync("in-sync")) } });
 out.login = login as unknown;
 out.loginNow = NOW as unknown;
+
+// T3's schedules (#147): the real check on a scratch T3 database, over passes on one state folder.
+const t3 = t3Fixture();
+const schedPass = (min: number, s: Scenario = {}) =>
+  run({ at: NOW + min * MIN, issues: { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z")] }, ...s, cfg: { t3Home: t3.home, ...s.cfg }, io: { fetchQuota: async () => quota({ week: goodWeek }), t3Schedules: (c) => checkT3Schedules(c), ...s.io } });
+t3.set([t3.job(), t3.digest({ prompt: OLD_DIGEST_PROMPT })]);
+const schedules: Record<string, unknown> = {
+  outdated: await schedPass(0),
+  again: await schedPass(10, { keep: true, paused: true }),
+  dryRun: await schedPass(15, { keep: true, dryRun: true }),
+  off: await schedPass(20, { keep: true, cfg: { t3ScheduleCheck: false } }),
+  backOn: await schedPass(30, { keep: true }),
+  unknown: await schedPass(40, { keep: true, cfg: { t3Home: join(t3.home, "nowhere") } }),
+  throwing: await schedPass(50, { keep: true, io: { t3Schedules: () => { throw new Error("boom"); } } }),
+};
+await schedPass(60);
+t3.set([t3.job(), t3.digest()]);
+schedules.fixed = await schedPass(70, { keep: true });
+out.schedules = schedules as unknown;
 
 // T3 takes the launches but no worker claims them (#139): the real reaper and launchAll, over passes on one state folder.
 // Four repos, each with an improvement waiting.

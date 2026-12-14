@@ -38,6 +38,7 @@ let oldUnknown: string;
 let digest: Record<"first" | "later" | "recorded" | "dryRun" | "midPass" | "midPassOld", Out> & { now: number; ranAt: string };
 let login: Record<string, Out & { jobs: Record<string, string>; launchLabels: string[] }>;
 let loginNow: number;
+let schedules: Record<"outdated" | "again" | "dryRun" | "off" | "backOn" | "unknown" | "throwing" | "fixed", Out>;
 type NotStarting = Out & { jobs: Record<string, string>; launched: string[] };
 let notStarting: Record<"steps" | "healed", NotStarting[]> & { modes: Record<string, { early: NotStarting; due: NotStarting }>; once: NotStarting; dryRun: NotStarting; now: number };
 let upkeep: Record<"first" | "second" | "third" | "dryRun" | "oneRepo" | "gone" | "failsAgain" | "works", Out> & { writes: string[]; now: number };
@@ -46,7 +47,7 @@ beforeAll(() => {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, oldUnknown, digest, notStarting, login, loginNow, upkeep, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, digest, notStarting, login, loginNow, schedules, upkeep, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -802,6 +803,42 @@ describe("tickOnce: T3 takes launches but no worker starts (#139)", () => {
     expect(never).toMatchObject({ labelEdits: ["o/a#1 + -agent:working"], comments: [] });
     expect(claimed!.labelEdits).toEqual(["o/a#1 +agent:needs-human -agent:working"]);
     expect(claimed!.comments).toHaveLength(1);
+  });
+});
+
+describe("tickOnce: T3's copies of the schedule prompts (#147)", () => {
+  const iso = (min: number) => new Date(loginNow + min * 60_000).toISOString();
+  const outdated = (min: number) => ({ "Agent digest": { "outdated prompt": iso(min) } });
+
+  test("an old digest prompt is recorded with its start, kept while paused, and launches go on", () => {
+    expect(schedules.outdated.state!.t3Schedules).toEqual(outdated(0));
+    expect(schedules.outdated.status!.decision).toBe("launched 1 job(s)");
+    expect(schedules.again.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(schedules.again.state!.t3Schedules).toEqual(outdated(0));
+    expect(faultsFrom(schedules.again.status!, schedules.again.state as any, [], loginNow + 600_000).map((f) => f.kind)).toEqual(["t3-schedule"]);
+  });
+  test("a dry run neither reads nor records", () => {
+    expect(schedules.dryRun.stateUnchanged).toBe(true);
+    expect(called(schedules.dryRun, "t3Schedules")).toEqual([]);
+  });
+  test("t3ScheduleCheck false drops the record without reading T3; on again, it starts over", () => {
+    expect(schedules.off.state).not.toHaveProperty("t3Schedules");
+    expect(called(schedules.off, "t3Schedules")).toEqual([]);
+    expect(schedules.backOn.state!.t3Schedules).toEqual(outdated(30));
+  });
+  test("T3's state unreadable: no record, launches as before; a check that throws doesn't end the pass", () => {
+    expect(schedules.unknown.state).not.toHaveProperty("t3Schedules");
+    for (const o of [schedules.unknown, schedules.throwing]) {
+      expect(o.threw).toBeNull();
+      expect(o.status!.decision).toBe("launched 1 job(s)");
+    }
+    expect(schedules.throwing.log).toContain("T3 schedule check failed: boom");
+  });
+  test("the pass after the prompt matches clears it", () => {
+    expect(schedules.fixed.state).not.toHaveProperty("t3Schedules");
+  });
+  test("neither prompt text nor the webhook's token or secret is left anywhere", () => {
+    expect(JSON.stringify(schedules)).not.toMatch(/MARKER|Run `agentctl digest`/);
   });
 });
 

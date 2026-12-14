@@ -588,6 +588,40 @@ describe("firstErrorLine (what pr-wait keeps of a failed gh call)", () => {
   });
 });
 
+describe("t3-schedule (#147)", () => {
+  const faults = (t3Schedules: unknown, digest?: unknown) => faultsFrom({ at: minAgo(5) }, { t3Schedules, digest } as any, [], NOW);
+
+  test("one warning names each schedule, its problems and the message that fixes it", () => {
+    const [f, ...rest] = faults({ "Agent digest": { "outdated prompt": minAgo(50) }, "Agent job": { disabled: minAgo(90), "wrong type": minAgo(20) } });
+    expect(rest).toEqual([]);
+    expect(f).toMatchObject({ kind: "t3-schedule", severity: "warn", since: minAgo(90), title: "T3's schedules don't match the repo: Agent job (disabled, wrong type); Agent digest (outdated prompt)" });
+    expect(f!.detail).toContain("`t3/digest-prompt.md`");
+    expect(f!.detail).toContain("isn't `webhook`");
+    expect(f!.action).toContain("`t3/update-schedules.md`");
+    expect(f!.action).toContain('`"t3ScheduleCheck": false`');
+  });
+  test("the off switch is offered only for a prompt", () => {
+    expect(faults({ "Agent job": { missing: minAgo(5) } })[0]!.action).not.toContain("t3ScheduleCheck");
+  });
+  test("no record, or one in no form we know: no fault", () => {
+    for (const r of [undefined, null, {}, "x", { "Agent job": {} }, { "Agent job": { missing: "soon" } }, { Other: { missing: minAgo(5) } }, { "Agent job": { odd: minAgo(5) } }]) expect(faults(r)).toEqual([]);
+  });
+  test("next to digest-overdue, a missing or switched-off digest schedule is named as the cause, not run", () => {
+    const overdue = { lastAt: minAgo(48 * 60) };
+    for (const [problem, text] of [["missing", "is missing"], ["disabled", "is switched off"]] as const) {
+      const both = faults({ "Agent digest": { [problem]: minAgo(5) } }, overdue);
+      expect(both.map((f) => f.kind)).toEqual(["t3-schedule", "digest-overdue"]);
+      expect(both[1]!.detail).toContain(text);
+      expect(both[1]!.detail).not.toContain("machine is off");
+      expect(both[1]!.action).toContain("`t3/update-schedules.md`");
+      expect(both[1]!.action).not.toContain("schedule in T3 now");
+    }
+    // An old prompt, or the other schedule, says nothing about why no digest ran.
+    for (const r of [{ "Agent digest": { "outdated prompt": minAgo(5) } }, { "Agent job": { missing: minAgo(5) } }])
+      expect(faults(r, overdue)[1]!.action).toContain("schedule in T3 now");
+  });
+});
+
 describe("digest-overdue (#145)", () => {
   const H = 60;
   const faults = (digest: unknown) => faultsFrom({ at: minAgo(5) }, { digest } as any, [], NOW);

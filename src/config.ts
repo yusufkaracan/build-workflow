@@ -89,6 +89,11 @@ export type Config = {
    * sets it to false, for workers that use another login than the pump's, e.g. a `claude setup-token` token.
    */
   claudeLoginHold?: boolean;
+  /**
+   * Compare T3's two pipeline schedules with this checkout's t3/ files (src/t3schedules.ts). On unless this machine's
+   * config sets it to false, for a prompt that was customized in T3 on purpose.
+   */
+  t3ScheduleCheck?: boolean;
   maxWorkers: number;
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
@@ -153,7 +158,7 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
     const bad = raw.contributorRepos.find((s) => !/^[\w.-]+\/[\w.-]+$/.test(s));
     if (bad !== undefined) throw new Error(`${path}: "contributorRepos" takes owner/repo slugs, not ${JSON.stringify(bad)}`);
   }
-  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune", "claudeLoginHold"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
+  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune", "claudeLoginHold", "t3ScheduleCheck"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
   return raw;
 }
 
