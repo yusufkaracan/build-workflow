@@ -778,9 +778,9 @@ describe("digest: the window since the last one (#145)", () => {
 });
 
 describe("runDigest: recording the digest (#145)", () => {
-  async function runIt(hours?: number, over: { updateState?: () => never; searchError?: Error; openDecisions?: () => never; quotaError?: Error } = {}) {
+  async function runIt(hours?: number, over: { updateState?: () => never; searchError?: Error; quotaError?: Error; saved?: State["digest"] } = {}) {
     const events: string[] = [];
-    const st = { repos: {}, plansByDay: {}, digest: { trackedSince: iso(NOW - 50 * HOUR) } } as State;
+    const st = { repos: {}, plansByDay: {}, digest: over.saved ?? { trackedSince: iso(NOW - 50 * HOUR) } } as State;
     const { io } = fakeIO({ searchError: over.searchError });
     let clock = NOW;
     await runDigest(cfg(), hours, {
@@ -808,6 +808,10 @@ describe("runDigest: recording the digest (#145)", () => {
   test("a failed save is logged, and the digest is still printed", async () => {
     const { events } = await runIt(undefined, { updateState: () => { throw new Error("ENOSPC: no space left on device"); } });
     expect(events).toEqual([HEAD, "log: digest: couldn't record that it ran: ENOSPC: no space left on device"]);
+  });
+  test("an overlapping digest that started later keeps its record; a time in the future is replaced", async () => {
+    expect((await runIt(undefined, { saved: { lastAt: iso(NOW + 30_000) } })).digest).toEqual({ lastAt: iso(NOW + 30_000) });
+    expect((await runIt(undefined, { saved: { lastAt: iso(NOW + HOUR) } })).digest).toEqual({ lastAt: iso(NOW) });
   });
   test("a digest that fails records nothing", async () => {
     expect((await runIt(undefined, { quotaError: new Error("boom") })).events).toEqual(["threw: boom"]);

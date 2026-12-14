@@ -313,7 +313,8 @@ export async function runDigest(cfg: Config, hours: number | undefined, io: Dige
   io.print(await digest(cfg, hours, { ...io, now: () => now }));
   if (hours !== undefined) return;
   try {
-    io.updateState((s) => void (s.digest = { lastAt: new Date(now).toISOString() }));
+    // Of two digests that overlap, the later start stays, whichever saves last. An unusable time on record is replaced.
+    io.updateState((s) => void (s.digest = { lastAt: new Date(Math.max(now, lastDigestAt(s, io.now()) ?? now)).toISOString() }));
   } catch (e) {
     io.log(`digest: couldn't record that it ran: ${tickErrorText(e)}`);
   }
