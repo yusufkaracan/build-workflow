@@ -7,5 +7,5 @@ Maintenance task. T3 keeps its own copy of each schedule's prompt, made when the
    - enabled: true, only if it is switched off.
    - schedule: {"type": "fixed_time", "timeOfDay": "09:00"}, only for "Agent digest" and only if its schedule isn't of type `fixed_time`.
 4. If "Agent job" exists but its schedule isn't of type `webhook`, don't update it in step 3: follow `t3/recreate-agent-job.md` instead, since only a new webhook schedule gives a URL.
-5. If one is missing, create it as `t3/control-thread-bootstrap.md` says: steps 2 and 3 for "Agent job" (with its new webhook URL written to the file, never printed), step 4 for "Agent digest".
-6. Reply with both scheduledTaskIds, what you changed on each, and the digest's next run time. The pump checks the schedules on its next run (at most 10 minutes), and its warning then clears by itself.
+5. If one is missing, create it as `t3/control-thread-bootstrap.md` says: steps 2 and 3 for "Agent job" (with its new webhook URL written to the file, never printed), step 4 for "Agent digest". T3 gives a webhook URL only when it creates the schedule, so if the new URL didn't get written to the file, or an earlier try at this task stopped before that, follow `t3/recreate-agent-job.md`.
+6. Run `agentctl doctor`. Reply with its `webhook URL configured` and `webhook accepting launches` lines, both scheduledTaskIds, what you changed on each, and the digest's next run time. The pump checks the schedules on its next run (at most 10 minutes), and its warning then clears by itself.

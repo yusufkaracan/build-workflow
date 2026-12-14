@@ -54,8 +54,9 @@ const normalized = (prompt: string) => prompt.replace(/\r\n?/g, "\n").trim();
 
 /**
  * Compare T3's tasks with what the repo expects. A schedule is fine when one enabled task with its title matches;
- * otherwise the problems are those of the closest one: the fewest, and an enabled one before a disabled one. The time
- * of day, the model and the effort are the owner's, so they aren't compared.
+ * otherwise the problems are those of the closest one: an enabled one before any disabled one, then the fewest. So
+ * `disabled` means that no task with the title is switched on. The time of day, the model and the effort are the
+ * owner's, so they aren't compared.
  */
 export function compareT3Schedules(rows: T3ScheduleRow[], prompts: Record<T3ScheduleTitle, string>): T3ScheduleReading {
   const out: T3ScheduleReading = {};
@@ -67,7 +68,7 @@ export function compareT3Schedules(rows: T3ScheduleRow[], prompts: Record<T3Sche
         ...(r.type === T3_SCHEDULES[title].type ? [] : ["wrong type" as const]),
         ...(normalized(r.prompt) === normalized(prompts[title]) ? [] : ["outdated prompt" as const]),
       ])
-      .sort((a, b) => a.length - b.length || Number(a.includes("disabled")) - Number(b.includes("disabled")));
+      .sort((a, b) => Number(a.includes("disabled")) - Number(b.includes("disabled")) || a.length - b.length);
     const closest: T3ScheduleProblem[] = problems[0] ?? ["missing"];
     if (closest.length) out[title] = closest;
   }

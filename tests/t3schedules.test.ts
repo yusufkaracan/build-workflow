@@ -29,7 +29,11 @@ describe("checkT3Schedules, on a real database", () => {
   test("several tasks with one title: fine when one enabled task matches, else the closest one's problems", () => {
     expect(check(t3.digest({ prompt: "old" }), t3.digest({ enabled: 0 }), t3.digest(), t3.job())).toEqual({});
     expect(check(t3.digest({ enabled: 0 }), t3.digest({ prompt: "old" }), t3.job())).toEqual({ "Agent digest": ["outdated prompt"] });
-    expect(check(t3.digest({ prompt: "old", schedule_json: '{"type":"once"}' }), t3.digest({ enabled: 0 }), t3.job())).toEqual({ "Agent digest": ["disabled"] });
+    expect(check(t3.digest({ prompt: "old", schedule_json: '{"type":"once"}' }), t3.digest({ prompt: "old" }), t3.job())).toEqual({ "Agent digest": ["outdated prompt"] });
+  });
+  test("disabled means that none with the title is switched on, however close the disabled one is", () => {
+    expect(check(t3.digest({ enabled: 0 }), t3.digest({ prompt: "old", schedule_json: '{"type":"once"}' }), t3.job())).toEqual({ "Agent digest": ["wrong type", "outdated prompt"] });
+    expect(check(t3.digest({ enabled: 0, prompt: "old" }), t3.digest({ enabled: 0 }), t3.job())).toEqual({ "Agent digest": ["disabled"] });
   });
   test("other tasks don't matter, not even malformed ones", () => {
     expect(check(t3.job(), t3.digest(), { title: "Mine", prompt: new Uint8Array([1]), enabled: 7, schedule_json: "{broken" })).toEqual({});
