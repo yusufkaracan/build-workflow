@@ -427,6 +427,25 @@ describe("syncAnswers: an answer that fails to record is retried, not dropped", 
     expect(f.calls).toHaveLength(4);
   });
 
+  test("the 48 h start when GitHub stops showing the repo, not at an earlier failure of another kind", () => {
+    const state: State = { ...fresh(), decisionFailures: { "o/a#1": { since: at(-72 * 60), lastAt: at(-30), count: 9, error: "vision edit failed" } } };
+    const f = fake([noRepo, noRepo, unreadable, noRepo]);
+    syncAnswers(owned, state, [], f.io, min(0));
+    expect(state.decisionFailures!["o/a#1"]).toMatchObject({ since: at(-72 * 60), repoGoneSince: at(0), count: 10 });
+    syncAnswers(owned, state, [], f.io, min(60));
+    expect(state.decisionFailures!["o/a#1"]!.repoGoneSince).toBe(at(0));
+    // Another error in between ends that run, so a later one starts over.
+    syncAnswers(owned, state, [], f.io, min(120));
+    expect(state.decisionFailures!["o/a#1"]).not.toHaveProperty("repoGoneSince");
+    syncAnswers(owned, state, [], f.io, min(49 * 60));
+    expect(state.decisionFailures!["o/a#1"]!.repoGoneSince).toBe(at(49 * 60));
+  });
+
+  test("a decision that left the open list is looked at before the open ones", () => {
+    const f = fake([issue("CLOSED"), issue()], [null]);
+    expect(syncAnswers(owned, seen(), [open("o/b", 2)], f.io, min(0))).toEqual(["o/a#1", "o/b#2"]);
+  });
+
   test("access to the repo that comes back before that still records the answer", () => {
     const state = seen();
     const f = fake([noRepo, issue("CLOSED")]);

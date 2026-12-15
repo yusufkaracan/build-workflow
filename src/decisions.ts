@@ -550,19 +550,24 @@ export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: Sy
       if (isOpen && updatedAt !== undefined) seen[key] = updatedAt;
       else delete seen[key];
     } catch (e) {
+      const goneSince = failures[key]?.repoGoneSince ?? new Date(now).toISOString();
       trackDecisionFailure(state, key, e, now);
       // GitHub says the same for a deleted repo and one this login can't read for now, so keep trying for a while. A
       // deleted one has nowhere to record the answer, and its fault would stay forever.
-      if (updatedAt === undefined && tickErrorText(e).includes("Could not resolve to a Repository") && now - Date.parse(failures[key]!.since) >= REPO_GONE_HOURS * 3_600_000) {
-        delete failures[key];
-        say(`decision ${key}: given up after ${REPO_GONE_HOURS} h, its repo is deleted or this login can't read it`);
-        return;
+      if (updatedAt === undefined && tickErrorText(e).includes("Could not resolve to a Repository")) {
+        failures[key]!.repoGoneSince = goneSince;
+        if (now - Date.parse(goneSince) >= REPO_GONE_HOURS * 3_600_000) {
+          delete failures[key];
+          say(`decision ${key}: given up after ${REPO_GONE_HOURS} h, its repo is deleted or this login can't read it`);
+          return;
+        }
       }
       say(`decision ${key}: ${tickErrorText(e)} (retrying in ${DECISION_RETRY_MINUTES} min)`);
     }
   };
-  for (const i of open) if (decisionDue(state, i, now)) look(`${i.repo}#${i.number}`, i.repo, i.number, i.updatedAt ?? "");
+  // Those that left first: the open ones' answers could otherwise push a record they're checked against out of decisions.json.
   for (const d of left) if (d.due) look(d.key, d.repo, d.number);
+  for (const i of open) if (decisionDue(state, i, now)) look(`${i.repo}#${i.number}`, i.repo, i.number, i.updatedAt ?? "");
   // What left the open list was looked at just now (or is a failure, kept for its retry), or is out of scope.
   const live = new Set(open.map((i) => `${i.repo}#${i.number}`));
   const inScope = new Set(left.map((d) => d.key));

@@ -188,6 +188,8 @@ export type UpkeepFailure = {
 export type DecisionFailure = {
   /** When the first of these failures happened; kept while they continue. */
   since: string;
+  /** While the last attempts failed because GitHub doesn't show the repo (deleted, or no access): when that began. */
+  repoGoneSince?: string;
   /** The last attempt; the next comes DECISION_RETRY_MINUTES after it. */
   lastAt: string;
   count: number;
