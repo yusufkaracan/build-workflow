@@ -279,7 +279,7 @@ describe("decision-unrecorded", () => {
     expect(f).toEqual({
       kind: "decision-unrecorded",
       title: "Your answer on decision o/a#7 isn't recorded",
-      detail: `2 attempt(s) to record it failed since 2026-12-03 08:20 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile the decision stays open and its repo gets no turn for it`,
+      detail: `2 attempt(s) to record it failed since 2026-12-03 08:20 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile its repo gets no turn for it`,
       action: 'Record it by hand with `agentctl decide o/a#7 "<your answer>"` (last error: can\'t read <url> second line)',
       since: minAgo(40),
     });

@@ -355,6 +355,17 @@ describe("tickOnce: one GitHub search per pass", () => {
     expect(out.retryDue.state!.decisionSeen).toEqual({});
   });
 
+  test("a decision that left the open list: looked at once, and an issue its answer freed launches in the same pass", () => {
+    const o = out.closedWithAnswer;
+    expect(o.answersFrom).toEqual([[]]);
+    expect(o.answerViews).toEqual(["o/a#7"]);
+    expect(o.status!.decisionsRecorded).toEqual(["o/a#7"]);
+    expect(o.state!.decisionSeen).toEqual({});
+    expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }, { scopes: ["o"], labels: LAUNCH_LABELS }]);
+    expect(o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`)).toContain("implement o/a#1");
+    for (const quiet of [out.leftExcluded, out.leftNotDue]) expect(quiet.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
+  });
+
   test("an excluded repo's decision issue goes neither to the answer sync nor triggers a second search", () => {
     expect(out.excludedDecision.answersFrom).toEqual([[]]);
     expect(out.excludedDecision.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);

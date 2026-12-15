@@ -10,7 +10,10 @@ import type { DecideResult } from "../src/decisions";
 type Pass = { recorded: string[]; pending: string[]; state: Record<string, any>; gh: { calls: string[]; lockedCalls?: string[]; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }> } };
 type Scenario = Record<"first" | "early" | "retry", Pass> & { digest: { error: string | null; result?: DecideResult; gh: Pass["gh"]; pending: string[] } | null };
 type Name = "changed" | "blockedRead" | "visionRead" | "secondRead" | "blockedNote" | "digestAnswer" | "digestLater" | "noSuchBlocked" | "noVision";
-let out: Scenario & Record<Name, Scenario> & { stale: string; reconciled: string; reconcileError: string | null; log: string };
+/** One pass of a `closing` scenario: what it recorded, the GitHub calls it made, and what it left. `log` is decisions.json's. */
+type Look = { recorded: string[]; calls: string[]; state: Record<string, any>; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }>; log: { number: number; answer: string; handledAt?: string; handledBy?: string }[] };
+type Closing = "withAnswer" | "machineOff" | "afterFailure" | "failsPartway" | "byHand" | "byDecide" | "changed" | "raced" | "many" | "noAnswer" | "noteAfter" | "noteBefore";
+let out: Scenario & Record<Name, Scenario> & { closing: Record<Closing, Record<string, Look>>; stale: string; reconciled: string; reconcileError: string | null; log: string };
 const NOTE = "Owner decision on #7 (Ship it?): A: Yes.";
 const decided = (pass: Pass) => pass.gh.issues["1"].body.match(/you decided \(#7\)/g)?.length ?? 0;
 const notes = (gh: Pass["gh"]) => gh.issues["8"].comments.map((c) => c.body);
@@ -172,5 +175,123 @@ describe("decide, when a GitHub call before the close fails", () => {
 
   test("reconcileVision throws when the vision issue can't be read", () => {
     expect(out.reconcileError).toContain("HTTP 502: Bad Gateway");
+  });
+});
+
+describe("a decision the owner closed", () => {
+  const N7B = "Owner decision on #7 (Ship it?): B: No.";
+  const bodies = (p: Look, n: number) => p.issues[n].comments.map((c) => c.body);
+  const answers = (p: Look) => p.log.map((d) => `#${d.number} ${d.answer}`);
+  const inVision = (p: Look) => p.issues[1].body.match(/you decided \(#\d+\):\*\* .*/g);
+  /** `p` recorded "B" on #7 everywhere, once, without closing the issue again. */
+  const recordedB = (p: Look) => {
+    expect(p.recorded).toEqual(["o/a#7"]);
+    expect(answers(p)).toEqual(["#7 B: No."]);
+    expect(inVision(p)).toEqual(["you decided (#7):** Ship it? → **B: No.**"]);
+    expect(bodies(p, 8)).toEqual([N7B]);
+    expect(p.issues[8].labels).toEqual([]);
+    expect(p.calls).not.toContain("issue close 7");
+    expect(p.state.decisionFailures).toBeUndefined();
+    expect(p.state.decisionSeen).not.toHaveProperty("o/a#7");
+  };
+  /** Nothing left to do: no GitHub call, nothing recorded. */
+  const quiet = (p: Look) => expect([p.recorded, p.calls]).toEqual([[], []]);
+
+  test("with an answer is recorded on the next pass, once, also after the machine was off", () => {
+    for (const s of [out.closing.withAnswer, out.closing.machineOff]) {
+      expect(s.seen.recorded).toEqual([]);
+      expect(s.seen.state.decisionSeen).toHaveProperty("o/a#7");
+      recordedB(s.look);
+      quiet(s.later);
+    }
+  });
+
+  test("after an earlier attempt failed is still retried 30 min after that attempt", () => {
+    const s = out.closing.afterFailure;
+    expect(s.seen.state.decisionFailures["o/a#7"].count).toBe(1);
+    quiet(s.early);
+    expect(s.early.state.decisionFailures["o/a#7"].count).toBe(1);
+    recordedB(s.look);
+    quiet(s.later);
+  });
+
+  test("whose recording fails partway keeps its failure and is retried after 30 min", () => {
+    const s = out.closing.failsPartway;
+    expect(s.failed.recorded).toEqual([]);
+    expect(s.failed.state.decisionFailures["o/a#7"]).toMatchObject({ count: 1, error: expect.stringContaining("comment on o/a#8 failed") });
+    expect(s.failed.issues[8].labels).toEqual(["agent:needs-human"]);
+    expect(answers(s.failed)).toEqual([]);
+    quiet(s.early);
+    recordedB(s.look);
+    quiet(s.later);
+  });
+
+  test("can be answered by hand with `agentctl decide`, and the pump keeps that answer; once recorded it's refused", () => {
+    const s = out.closing.byHand;
+    expect(answers(s.look)).toEqual(["#7 A: Yes."]);
+    expect(s.look.calls).toEqual(["issue view 7"]);
+    expect(s.look.recorded).toEqual([]);
+    expect(s.look.issues[8].labels).toEqual([]);
+    expect(s.look.state.decisionFailures).toBeUndefined();
+    quiet(s.later);
+    expect(s.error as unknown as string).toBe("o/a#7 is already closed (decided earlier?)");
+  });
+
+  test("by `decide` itself isn't recorded again, even with a later comment, and stays handled", () => {
+    const s = out.closing.byDecide;
+    expect(s.seen.recorded).toEqual(["o/a#7"]);
+    expect(s.look.recorded).toEqual([]);
+    expect(s.look.calls).toEqual(["issue view 7"]);
+    expect(s.look.log).toEqual([{ ...s.seen.log[0], handledAt: expect.any(String), handledBy: "job-1" }]);
+    expect(s.look.issues[1]).toEqual(s.seen.issues[1]);
+    quiet(s.later);
+  });
+
+  test("with an answer changed since the recorded one gets the new answer", () => {
+    const s = out.closing.changed;
+    expect(answers(s.seen)).toEqual(["#7 A: Yes."]);
+    expect(s.look.recorded).toEqual(["o/a#7"]);
+    expect(answers(s.look)).toEqual(["#7 B: No."]);
+    expect(inVision(s.look)).toEqual(["you decided (#7):** Ship it? → **B: No.**"]);
+    quiet(s.later);
+  });
+
+  test("with a changed answer, between the pump's look and the recording, gets the changed one", () => {
+    const { look } = out.closing.raced;
+    expect(answers(look)).toEqual(["#7 B: No."]);
+    expect(bodies(look, 8)).toEqual([N7B]);
+  });
+
+  test("isn't recorded again after many other answers", () => {
+    const { look } = out.closing.many;
+    expect(look.recorded).toEqual([]);
+    expect(look.calls).toEqual(["issue view 7"]);
+  });
+
+  test("without an answer records nothing, changes nothing and logs one line", () => {
+    const s = out.closing.noAnswer;
+    expect(s.look.calls).toEqual(["issue view 7"]);
+    expect(s.look.recorded).toEqual([]);
+    expect(s.look.log).toEqual([]);
+    expect(s.look.issues[8].labels).toEqual(["agent:needs-human"]);
+    quiet(s.later);
+    expect(out.log.match(/decision o\/a#7: closed without an answer from the owner/g)).toHaveLength(1);
+  });
+
+  test("leaves its note on a blocked decision, which isn't taken for that one's answer, unlike the owner's comment before or after it", () => {
+    const note = "Owner decision on #7 (Ship it?): A: Yes.";
+    const { noteAfter, noteBefore } = out.closing;
+    expect(noteAfter.noted.recorded).toEqual([]);
+    expect(bodies(noteAfter.noted, 9)).toEqual([note]);
+    expect(noteAfter.noted.issues[9].state).toBe("OPEN");
+    expect(answers(noteAfter.noted)).toEqual(["#7 A: Yes."]);
+    expect(noteAfter.look.recorded).toEqual(["o/a#9"]);
+    // Both answered before one pass: the note goes on #9 after the owner's comment, and before #9 is looked at.
+    expect(bodies(noteBefore.look, 9)).toEqual(["B", note]);
+    expect(noteBefore.look.recorded).toEqual(["o/a#7", "o/a#9"]);
+    for (const p of [noteAfter.look, noteBefore.look]) {
+      expect(answers(p)).toEqual(["#7 A: Yes.", "#9 B: Keep."]);
+      expect(p.issues[9].state).toBe("CLOSED");
+    }
   });
 });

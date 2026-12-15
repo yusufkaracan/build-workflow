@@ -6,7 +6,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-type Issue = { number: number; title: string; body: string; state: string; labels: string[]; comments: { author: string; body: string }[] };
+type Issue = { number: number; title: string; body: string; state: string; closedAt?: string; labels: string[]; comments: { author: string; body: string; createdAt?: string }[] };
 type Db = { issues: Record<string, Issue>; calls: string[]; lockedCalls?: string[]; fail: Record<string, number> };
 const file = join(process.env.FAKE_GH!, "gh.json");
 const db = JSON.parse(readFileSync(file, "utf8")) as Db;
@@ -32,13 +32,13 @@ else if (cmd === "issue" && sub === "list") {
   console.log(JSON.stringify(Object.values(db.issues).filter((i) => i.labels.includes("agent:vision")).map((i) => ({ number: i.number, body: i.body }))));
 } else if (cmd === "issue" && sub === "view") {
   const i = issue();
-  console.log(JSON.stringify({ ...i, url: "", labels: i.labels.map((name) => ({ name })), comments: i.comments.map((c) => ({ author: { login: c.author }, body: c.body, createdAt: "" })) }));
-} else if (cmd === "issue" && sub === "comment") issue().comments.push({ author: "o", body: stdin() });
+  console.log(JSON.stringify({ ...i, url: "", labels: i.labels.map((name) => ({ name })), comments: i.comments.map((c) => ({ author: { login: c.author }, body: c.body, createdAt: c.createdAt ?? "" })) }));
+} else if (cmd === "issue" && sub === "comment") issue().comments.push({ author: "o", body: stdin(), createdAt: new Date().toISOString() });
 else if (cmd === "issue" && sub === "edit") {
   const i = issue();
   if (args.includes("--body-file")) i.body = stdin();
   i.labels = [...i.labels.filter((l) => !flag("--remove-label").includes(l)), ...flag("--add-label")];
-} else if (cmd === "issue" && sub === "close") issue().state = "CLOSED";
+} else if (cmd === "issue" && sub === "close") Object.assign(issue(), { state: "CLOSED", closedAt: new Date().toISOString() });
 else {
   console.error(`fake gh: unsupported ${args.join(" ")}`);
   save();

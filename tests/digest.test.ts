@@ -195,7 +195,7 @@ describe("digest: Needs you", () => {
     const { lines } = await run({ status: { at: iso(NOW - 300_000) }, state: { repos: {}, decisionFailures } as Partial<State> as State });
     expect(section(lines, "⚠️ Needs you")).toEqual([
       "## ⚠️ Needs you (1)",
-      "- 🛠 **Pipeline: Your answer on decision o/a#9 isn't recorded.** 3 attempt(s) to record it failed since 2026-12-03 08:00 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every 30 min, and meanwhile the decision stays open and its repo gets no turn for it. Record it by hand with `agentctl decide o/a#9 \"<your answer>\"` (last error: can't read o/a#9).",
+      "- 🛠 **Pipeline: Your answer on decision o/a#9 isn't recorded.** 3 attempt(s) to record it failed since 2026-12-03 08:00 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every 30 min, and meanwhile its repo gets no turn for it. Record it by hand with `agentctl decide o/a#9 \"<your answer>\"` (last error: can't read o/a#9).",
       "",
     ]);
   });

@@ -343,7 +343,7 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
     out.push({
       kind: "decision-unrecorded",
       title: `Your answer on decision ${ref} isn't recorded`,
-      detail: `${f.count} attempt(s) to record it failed since ${utc(f.since)}, the last at ${utc(f.lastAt)}; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile the decision stays open and its repo gets no turn for it`,
+      detail: `${f.count} attempt(s) to record it failed since ${utc(f.since)}, the last at ${utc(f.lastAt)}; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile its repo gets no turn for it`,
       action: `Record it by hand with \`agentctl decide ${ref} "<your answer>"\` (last error: ${clean(f.error, TICK_ERROR_MAX) || "none recorded"})`,
       since: f.since,
     });
@@ -672,7 +672,7 @@ export function trackUpkeep(state: Pick<State, "upkeepFailures">, check: UpkeepC
 /**
  * Record a failed attempt to record the owner's answer on decision issue `ref` ("owner/repo#n") in state.decisionFailures:
  * `since` stays from the first failure, `count` goes up, `lastAt` (which the retry waits on) moves to now, and the error is
- * kept like a tick failure's. syncAnswers drops the entry when the answer records or the issue is closed or gone.
+ * kept like a tick failure's. syncAnswers drops the entry when the answer records, or the issue is gone or closed with nothing left to record.
  */
 export function trackDecisionFailure(state: Pick<State, "decisionFailures">, ref: string, error: unknown, now: number) {
   const at = new Date(now).toISOString();

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { AGENT_HOME, decisionsLockPath, searchScopes, type Config } from "./config";
+import { AGENT_HOME, decisionsLockPath, ownedOrContributed, searchScopes, type Config } from "./config";
 import { DECISION_RETRY_MINUTES, tickErrorText, trackDecisionFailure } from "./faults";
 import { commentChecked, editLabels, searchOpenIssues, type IssueRef } from "./github";
 import { log, run, runOk } from "./sh";
@@ -40,6 +40,14 @@ const updateLog = (mutate: (dl: DecisionLog) => void) =>
     dl.repos ??= {};
     mutate(dl);
   });
+
+/**
+ * Recorded answers kept per repo. Far more than can be answered between two passes: a closed decision the pump still has
+ * to look at must find its record here, or its answer would be recorded again.
+ */
+const MAX_RECORDED = 200;
+/** A decision whose repo GitHub no longer shows is given up after this long: enough for a daily digest to show the fault. */
+export const REPO_GONE_HOURS = 48;
 
 /** A plan turn that leaves a decision unhandled this many times stops getting priority for it. */
 export const MAX_DECISION_TURNS = 3;
@@ -210,9 +218,9 @@ export function recordInVision(body: string, d: { number: number; question: stri
 // ---------------------------------------------------------------- GitHub side
 
 /** A comment's `mine`: posted by the account `gh` is logged in as, which the pipeline posts through. */
-export type IssueFull = { number: number; title: string; body: string; state: string; url: string; labels: string[]; comments: { author: string; body: string; createdAt: string; mine?: boolean }[] };
+export type IssueFull = { number: number; title: string; body: string; state: string; closedAt?: string | null; url: string; labels: string[]; comments: { author: string; body: string; createdAt: string; mine?: boolean }[] };
 
-const ghIssueView = (repo: string, n: number) => run(["gh", "issue", "view", String(n), "--repo", repo, "--json", "number,title,body,state,url,labels,comments"]);
+const ghIssueView = (repo: string, n: number) => run(["gh", "issue", "view", String(n), "--repo", repo, "--json", "number,title,body,state,closedAt,url,labels,comments"]);
 
 function parseIssue(stdout: string): IssueFull {
   const j = JSON.parse(stdout);
@@ -229,10 +237,11 @@ export function viewIssue(repo: string, n: number): IssueFull | null {
 }
 
 /**
- * An issue listed under a decision's `## Blocks`: null only when GitHub says the repo has no such number. Any other
- * failed read throws, so `decide` never takes an issue it couldn't read as one with nothing to unblock.
+ * An issue, or null only when GitHub says the repo has no such number. Any other failed read throws, so an issue that
+ * couldn't be read is never taken for a missing one: not one under a decision's `## Blocks` (`decide`), and not a
+ * decision that may hold the owner's answer (syncAnswers).
  */
-function viewBlocked(repo: string, n: number): IssueFull | null {
+function findIssue(repo: string, n: number): IssueFull | null {
   const r = ghIssueView(repo, n);
   if (r.code === 0) return parseIssue(r.stdout);
   if (r.stderr.includes(`Could not resolve to an issue or pull request with the number of ${n}`)) return null;
@@ -312,23 +321,32 @@ export function recordAnswer(repo: string, d: Pick<Recorded, "number" | "questio
     if (same(dl)) return;
     const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
     r.decidedAt = at;
-    r.decided = [...r.decided.filter((x) => x.number !== d.number), { number: d.number, at, question: d.question, answer: d.answer, urgent: d.urgent }].slice(-30);
+    r.decided = [...r.decided.filter((x) => x.number !== d.number), { number: d.number, at, question: d.question, answer: d.answer, urgent: d.urgent }].slice(-MAX_RECORDED);
   });
 }
 
 /**
  * Record the owner's answer to a decision issue. `postAnswer` is false when the answer is already an
- * owner comment on the issue (found by the pump), true when it came in through the digest thread.
- * Any GitHub call that fails throws before the close, so the decision stays open and syncAnswers retries it from the
+ * owner comment on the issue (found by the pump), true when it came in through the digest thread. With false, the answer
+ * is read from the issue again here: one the owner changed since the pump's look must not be recorded as it was then.
+ * Any GitHub call that fails throws and leaves the issue as open or closed as it was, so syncAnswers retries it from the
  * owner's comment on it. Each step leaves alone what an earlier attempt already did. Only a digest answer that can't be
  * posted isn't retried: it isn't on GitHub, so the error says to send it again.
+ * A decision the owner closed before its answer was recorded goes through the same steps, except the close.
  */
 export function decide(cfg: Config, repo: string, number: number, answer: string, opts: { postAnswer: boolean; via: string }): DecideResult {
   const ref = `${repo}#${number}`;
   if (!answer.trim()) throw new Error("the answer is empty");
   const issue = viewIssue(repo, number) ?? (() => { throw new Error(`can't read ${ref}`); })();
   if (!issue.labels.includes(DECISION_LABEL)) throw new Error(`${ref} is not an ${DECISION_LABEL} issue`);
-  if (issue.state !== "OPEN") throw new Error(`${ref} is already closed (decided earlier?)`);
+  const closed = issue.state !== "OPEN";
+  const recorded = closed ? recordedAnswer(repo, number) : undefined;
+  const current = unrecordedAnswer(issue, cfg.owners[0], recorded);
+  if (recorded !== undefined && current === null) throw new Error(`${ref} is already closed (decided earlier?)`);
+  if (!opts.postAnswer) {
+    if (current === null) throw new Error(`${ref} no longer has an answer from the owner`);
+    answer = current;
+  }
   const parsed = parseDecision(issue.title, issue.body);
   const full = expandAnswer(answer, parsed.options);
   const date = new Date().toISOString().slice(0, 10);
@@ -339,7 +357,7 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
     try {
       commentChecked(repo, number, `**Decision:** ${full}\n\n_@${owner} answered this ${opts.via} on ${date}._`);
     } catch (e) {
-      throw new Error(`${(e as Error).message}. Nothing was recorded, and the pump can't retry an answer that isn't on the issue: run \`agentctl decide ${ref} "<your answer>"\`, or comment the answer on ${ref}`);
+      throw new Error(`${(e as Error).message}. Nothing was recorded, and the pump can't retry an answer that isn't on the issue: run \`agentctl decide ${ref} "<your answer>"\`, or ${closed ? "reopen it and " : ""}comment the answer on ${ref}`);
     }
   }
 
@@ -357,13 +375,13 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   //    retry can't remove an agent:needs-human that a job on a released issue put back meanwhile.
   const waiting: number[] = [];
   for (const b of new Set(parsed.blocks)) {
-    const v = viewBlocked(repo, b);
+    const v = findIssue(repo, b);
     if (!v) {
       // A typo under "## Blocks": failing on it would keep the decision open forever.
       log(`decision ${ref}: skipped #${b} under "## Blocks": ${repo} has no such issue`);
       continue;
     }
-    const note = `Owner decision on #${number} (${parsed.question}): ${full}`;
+    const note = `${NOTE_START}${number} (${parsed.question}): ${full}`;
     if (!hasDecisionComment(v.comments, owner, number, note)) commentChecked(repo, b, note);
     if (v.state === "OPEN" && v.labels.includes("agent:needs-human")) waiting.push(b);
   }
@@ -378,11 +396,20 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   //    Only this read-modify-write runs under the decisions.json lock: no GitHub call does.
   recordAnswer(repo, { number, question: parsed.question, answer: full, urgent: isUrgent(issue.title) || undefined });
 
-  // 5. Close it.
-  runOk(["gh", "issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
+  // 5. Close it, unless the owner did.
+  if (!closed) runOk(["gh", "issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
   log(`decision ${ref} recorded (${opts.via}): ${oneLine(full).slice(0, 120)}`);
   return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };
 }
+
+/** How the note `decide` posts on a blocked issue starts. It goes out through the owner's account without 🤖, as the owner's instruction. */
+const NOTE_START = "Owner decision on #";
+const NOTE = new RegExp(`^${NOTE_START}(\\d+) \\(`);
+/** The decision such a note is about; null for any other comment. */
+const notedDecision = (body: string): number | null => {
+  const m = body.trim().match(NOTE);
+  return m && Number(m[1]);
+};
 
 /**
  * Whether a blocked issue already carries `note` as its latest note for decision #number: the owner's last comment
@@ -390,8 +417,7 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
  * answer changed A → B → A is posted again.
  */
 export function hasDecisionComment(comments: IssueFull["comments"], owner: string, number: number, note: string): boolean {
-  const prefix = `Owner decision on #${number} (`;
-  const latest = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.trim().startsWith(prefix)).at(-1);
+  const latest = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && notedDecision(c.body) === number).at(-1);
   return latest?.body.trim() === note.trim();
 }
 
@@ -402,88 +428,151 @@ export function hasDecisionComment(comments: IssueFull["comments"], owner: strin
 export function releasedSince(comments: IssueFull["comments"], owner: string, since: string): boolean {
   // GitHub's times have whole seconds, so compare in those.
   const from = Math.floor(Date.parse(since) / 1000) * 1000;
-  return comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && /^Owner decision on #\d+ \(/.test(c.body.trim()) && Date.parse(c.createdAt) >= from);
+  return comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && notedDecision(c.body) !== null && Date.parse(c.createdAt) >= from);
 }
 
-/** The owner's latest comment that isn't an agent's (🤖) and isn't a reply relayed by `decide`. */
+/** Starts an answer `decide` posted on the decision issue itself, for one that came in through the digest thread. */
+const RELAYED = /^\*\*Decision:\*\*\s*/;
+
+/**
+ * The owner's latest comment that isn't an agent's (🤖) and isn't the note `decide` posts on an issue that another decision
+ * blocked: a decision can itself be blocked by one, and that note answers the other question. An answer `decide` relayed
+ * from the digest is unwrapped.
+ */
 export function ownerAnswer(comments: IssueFull["comments"], owner: string): string | null {
-  const mine = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && !c.body.trimStart().startsWith("🤖"));
+  const mine = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && !c.body.trimStart().startsWith("🤖") && notedDecision(c.body) === null);
   const last = mine.at(-1);
   if (!last) return null;
-  return last.body.replace(/^\*\*Decision:\*\*\s*/, "").replace(/\n+_@[\w-]+ answered this [\s\S]*$/, "").trim() || null;
+  return last.body.replace(RELAYED, "").replace(/\n+_@[\w-]+ answered this [^\n]*\._\s*$/, "").trim() || null;
+}
+
+/** The answer decisions.json holds for a decision; undefined when it has none. */
+const recordedAnswer = (repo: string, n: number) => readLog().repos[repo]?.decided.find((d) => d.number === n)?.answer;
+
+/**
+ * The owner's answer on a closed decision issue when decisions.json doesn't have it (`recorded` is what it has), else null.
+ * With an answer recorded, another one counts only if the owner gave it before the close (an earlier recording failed, and
+ * they changed their mind) or `decide` relayed it: a later comment, such as a "thanks", isn't a new answer.
+ */
+export function unrecordedAnswer(issue: IssueFull, owner: string, recorded: string | undefined): string | null {
+  if (recorded === undefined) return ownerAnswer(issue.comments, owner);
+  const answer = ownerAnswer(issue.comments.filter((c) => !issue.closedAt || c.createdAt <= issue.closedAt || RELAYED.test(c.body)), owner);
+  if (answer === null) return null;
+  const same = oneLine(expandAnswer(answer, parseDecision(issue.title, issue.body).options)) === oneLine(recorded);
+  return same ? null : answer;
 }
 
 /** What syncAnswers talks to on GitHub. Tests swap it out. */
 export type SyncAnswersIO = {
   searchOpenIssues: (scope: string, label: string) => IssueRef[];
+  /** Null when GitHub says there is no such issue; throws when it can't be read. */
   viewIssue: (repo: string, n: number) => IssueFull | null;
+  /** The answer decisions.json holds for this decision, if any. */
+  recordedAnswer: (repo: string, n: number) => string | undefined;
   decide: (cfg: Config, repo: string, number: number, answer: string, opts: { postAnswer: boolean; via: string }) => unknown;
   /** pump.log; tests keep it off the live log. */
   log?: (msg: string) => void;
 };
-const realSyncAnswersIO: SyncAnswersIO = { searchOpenIssues: (o, l) => searchOpenIssues(o, l), viewIssue, decide, log };
+const realSyncAnswersIO: SyncAnswersIO = { searchOpenIssues: (o, l) => searchOpenIssues(o, l), viewIssue: findIssue, recordedAnswer, decide, log };
+
+type DecisionState = Pick<State, "decisionSeen" | "decisionFailures">;
+
+/** Whether the last failed attempt on `key` was at least DECISION_RETRY_MINUTES ago. */
+function retryDue(failed: { lastAt: string }, now: number): boolean {
+  const last = Date.parse(failed.lastAt);
+  return !Number.isFinite(last) || now - last >= DECISION_RETRY_MINUTES * 60_000;
+}
 
 /**
  * Whether syncAnswers looks at open decision issue `i` on a pass at `now`: when it changed since the last look, or, while
  * recording its answer keeps failing, once DECISION_RETRY_MINUTES have passed since the last attempt (changed or not).
  * The pump asks this too, so a failure waiting for its retry doesn't make every tick search the launch labels again.
  */
-export function decisionDue(state: Pick<State, "decisionSeen" | "decisionFailures">, i: Pick<IssueRef, "repo" | "number" | "updatedAt">, now: number): boolean {
+export function decisionDue(state: DecisionState, i: Pick<IssueRef, "repo" | "number" | "updatedAt">, now: number): boolean {
   const key = `${i.repo}#${i.number}`;
   const failed = state.decisionFailures?.[key];
-  if (failed) {
-    const last = Date.parse(failed.lastAt);
-    return !Number.isFinite(last) || now - last >= DECISION_RETRY_MINUTES * 60_000;
-  }
-  return state.decisionSeen?.[key] !== (i.updatedAt ?? "");
+  return failed ? retryDue(failed, now) : state.decisionSeen?.[key] !== (i.updatedAt ?? "");
+}
+
+/**
+ * The decisions open at an earlier look that aren't in `open` now, so the owner may have closed them with an answer:
+ * decisionSeen and decisionFailures still name them. `due` says whether syncAnswers looks at one on a pass at `now`: at
+ * once, or, when an attempt failed, once its retry is. Not those in excluded repos or repos no longer in scope: they're
+ * forgotten without a look.
+ */
+export function leftDecisions(cfg: Config, state: DecisionState, open: Pick<IssueRef, "repo" | "number">[], now: number): { key: string; repo: string; number: number; due: boolean }[] {
+  const listed = new Set(open.map((i) => `${i.repo}#${i.number}`));
+  const known = new Set([...Object.keys(state.decisionSeen ?? {}), ...Object.keys(state.decisionFailures ?? {})]);
+  return [...known].filter((key) => !listed.has(key)).flatMap((key) => {
+    const [repo = "", n] = key.split("#");
+    if (!ownedOrContributed(cfg, repo) || isExcluded(cfg, repo)) return [];
+    const failed = state.decisionFailures?.[key];
+    return [{ key, repo, number: Number(n), due: !failed || retryDue(failed, now) }];
+  });
 }
 
 /**
  * Pump hook: pick up answers the owner wrote directly on decision issues on GitHub.
- * Only issues decisionDue says are due are fetched. An issue that can't be read, or whose answer `decide` fails to record,
- * isn't marked seen: the failure goes into state.decisionFailures (shown as the decision-unrecorded fault once it
- * persists) and is retried on a later pass.
+ * Only open issues decisionDue says are due are fetched, and, once, each decision that left the open list since the last
+ * look (leftDecisions): the owner may have answered it while closing it. A closed one is recorded only if decisions.json
+ * doesn't have its answer yet, so one `decide` closed is just forgotten.
+ * An issue that can't be read, or whose answer `decide` fails to record, isn't marked seen: the failure goes into
+ * state.decisionFailures (shown as the decision-unrecorded fault once it persists) and is retried on a later pass.
  * `open` is every search scope's open decision issues when the caller already searched for them (the pump does, in its one
  * search per pass); without it, this searches itself. Repos taken out of scope with `exclude` are skipped (and forgotten).
  */
 export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: SyncAnswersIO = realSyncAnswersIO, now = Date.now()): string[] {
   const seen = (state.decisionSeen ??= {});
   const failures = (state.decisionFailures ??= {});
+  const say = io.log ?? log;
   open = (open ?? searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, DECISION_LABEL))).filter((i) => !isExcluded(cfg, i.repo));
+  const left = leftDecisions(cfg, state, open, now);
   const recorded: string[] = [];
-  const fail = (key: string, e: unknown) => {
-    trackDecisionFailure(state, key, e, now);
-    (io.log ?? log)(`decision ${key}: ${tickErrorText(e)} (retrying in ${DECISION_RETRY_MINUTES} min)`);
-  };
-  for (const i of open) {
-    const key = `${i.repo}#${i.number}`;
-    if (!decisionDue(state, i, now)) continue;
-    const full = io.viewIssue(i.repo, i.number);
-    if (!full) {
-      fail(key, new Error(`can't read ${key}`));
-      continue;
-    }
-    if (full.state !== "OPEN") {
-      // Search lags behind a close we just made (or the owner's own close): nothing is left to record.
-      delete failures[key];
-      continue;
-    }
-    const answer = ownerAnswer(full.comments, cfg.owners[0]);
-    if (answer) {
-      try {
-        io.decide(cfg, i.repo, i.number, answer, { postAnswer: false, via: "on GitHub" });
-        recorded.push(key);
-      } catch (e) {
-        fail(key, e);
-        continue;
+  /** `updatedAt` is the open list's; undefined for a decision that left it. */
+  const look = (key: string, repo: string, number: number, updatedAt?: string) => {
+    try {
+      const full = io.viewIssue(repo, number);
+      const isOpen = full?.state === "OPEN";
+      let answer: string | null = null;
+      if (isOpen) {
+        // Open but not listed (the search lags, or it lost its label): it's looked at when the search lists it.
+        if (updatedAt !== undefined) answer = ownerAnswer(full!.comments, cfg.owners[0]);
+      } else if (full?.labels.includes(DECISION_LABEL)) {
+        const known = io.recordedAnswer(repo, number);
+        answer = unrecordedAnswer(full, cfg.owners[0], known);
+        if (answer === null && known === undefined) say(`decision ${key}: closed without an answer from the owner, so nothing is recorded`);
       }
+      if (answer !== null) {
+        io.decide(cfg, repo, number, answer, { postAnswer: false, via: "on GitHub" });
+        recorded.push(key);
+      }
+      delete failures[key];
+      if (isOpen && updatedAt !== undefined) seen[key] = updatedAt;
+      else delete seen[key];
+    } catch (e) {
+      const goneSince = failures[key]?.repoGoneSince ?? new Date(now).toISOString();
+      trackDecisionFailure(state, key, e, now);
+      // GitHub says the same for a deleted repo and one this login can't read for now, so keep trying for a while. A
+      // deleted one has nowhere to record the answer, and its fault would stay forever.
+      if (updatedAt === undefined && tickErrorText(e).includes("Could not resolve to a Repository")) {
+        failures[key]!.repoGoneSince = goneSince;
+        if (now - Date.parse(goneSince) >= REPO_GONE_HOURS * 3_600_000) {
+          delete failures[key];
+          say(`decision ${key}: given up after ${REPO_GONE_HOURS} h, its repo is deleted or this login can't read it`);
+          return;
+        }
+      }
+      say(`decision ${key}: ${tickErrorText(e)} (retrying in ${DECISION_RETRY_MINUTES} min)`);
     }
-    delete failures[key];
-    seen[key] = i.updatedAt ?? "";
-  }
+  };
+  // Those that left first: the open ones' answers could otherwise push a record they're checked against out of decisions.json.
+  for (const d of left) if (d.due) look(d.key, d.repo, d.number);
+  for (const i of open) if (decisionDue(state, i, now)) look(`${i.repo}#${i.number}`, i.repo, i.number, i.updatedAt ?? "");
+  // What left the open list was looked at just now (or is a failure, kept for its retry), or is out of scope.
   const live = new Set(open.map((i) => `${i.repo}#${i.number}`));
+  const inScope = new Set(left.map((d) => d.key));
   for (const k of Object.keys(seen)) if (!live.has(k)) delete seen[k];
-  for (const k of Object.keys(failures)) if (!live.has(k)) delete failures[k];
+  for (const k of Object.keys(failures)) if (!live.has(k) && !inScope.has(k)) delete failures[k];
   if (!Object.keys(failures).length) delete state.decisionFailures;
   return recorded;
 }
