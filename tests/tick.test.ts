@@ -35,14 +35,19 @@ let gaps: Record<string, ReapOut>;
 let earlyEnds: Record<string, { passes: ReapOut[]; last: ReapOut }>;
 let days: { oldDay: string; recentDay: string };
 let oldUnknown: string;
+let digest: Record<"first" | "later" | "recorded" | "dryRun" | "midPass" | "midPassOld", Out> & { now: number; ranAt: string };
 let login: Record<string, Out & { jobs: Record<string, string>; launchLabels: string[] }>;
 let loginNow: number;
+let schedules: Record<"outdated" | "again" | "dryRun" | "off" | "backOn" | "unknown" | "throwing" | "fixed", Out>;
+type NotStarting = Out & { jobs: Record<string, string>; launched: string[] };
+let notStarting: Record<"steps" | "healed", NotStarting[]> & { modes: Record<string, { early: NotStarting; due: NotStarting }>; once: NotStarting; dryRun: NotStarting; now: number };
+let upkeep: Record<"first" | "second" | "third" | "dryRun" | "oneRepo" | "gone" | "failsAgain" | "works", Out> & { writes: string[]; now: number };
 beforeAll(() => {
   const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, oldUnknown, login, loginNow, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, digest, notStarting, login, loginNow, schedules, upkeep, machineOff, gaps, earlyEnds, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -52,6 +57,75 @@ const ref = (i: Issue) => `${i.repo}#${i.number}`;
 const called = (o: Out, ...names: string[]) => names.filter((n) => o.calls.includes(n));
 /** The given calls in the order the pass made them (called() keeps the order they're named in). */
 const order = (o: Out, ...names: string[]) => o.calls.filter((c) => names.includes(c));
+
+describe("tickOnce: umbrella and Roadmap upkeep that keeps failing (#137)", () => {
+  const iso = (min: number) => new Date(upkeep.now + min * 60_000).toISOString();
+  const entry = (since: number, last: number, count: number, error: string) => ({ since: iso(since), lastAt: iso(last), count, error });
+  const faults = (o: Out, min: number) => faultsFrom(o.status!, o.state as any, [], upkeep.now + min * 60_000).filter((f) => f.kind === "upkeep-failing");
+  const UMBRELLA = "umbrella read returned no data: gh: You have exceeded a secondary rate limit (<url>";
+  const ROADMAP = "roadmap vision read returned no data: gh: You have exceeded a secondary rate limit (<url>";
+
+  test("a refused read is logged, counts against every repo, edits nothing, and the pass goes on to launch", () => {
+    const o = upkeep.first;
+    expect(o.threw).toBeNull();
+    expect(o.log).toContain(`umbrella check failed: ${UMBRELLA}`);
+    expect(o.log).toContain(`roadmap check failed: ${ROADMAP}`);
+    expect(called(o, "launchAll")).toEqual(["launchAll"]);
+    expect(o.state!.upkeepFailures).toEqual({
+      umbrella: { "o/a": entry(0, 0, 1, UMBRELLA), "o/b": entry(0, 0, 1, UMBRELLA) },
+      roadmap: { "o/a": entry(0, 0, 1, ROADMAP), "o/b": entry(0, 0, 1, ROADMAP) },
+    });
+    expect(upkeep.writes).toEqual([]);
+  });
+
+  test("since survives the passes, and the faults come once it has gone on for 3 hours, one per check", () => {
+    expect(upkeep.second.state!.upkeepFailures.umbrella["o/a"]).toEqual(entry(0, 90, 2, UMBRELLA));
+    expect(faults(upkeep.second, 90)).toEqual([]);
+    expect(upkeep.third.state!.upkeepFailures.umbrella["o/a"]).toEqual(entry(0, 180, 3, UMBRELLA));
+    expect(faults(upkeep.third, 179)).toEqual([]);
+    expect(faults(upkeep.third, 180).map((f) => f.title)).toEqual(["The umbrella PR check for 2 repos keeps failing", "The Roadmap check for 2 repos keeps failing"]);
+  });
+
+  test("a dry run records nothing", () => {
+    expect(upkeep.dryRun.stateUnchanged).toBe(true);
+  });
+
+  test("a working check clears its repo's entry; one repo's failed block keeps only that repo's", () => {
+    const o = upkeep.oneRepo;
+    expect(o.state!.upkeepFailures).toEqual({ umbrella: { "o/b": entry(0, 190, 4, "left as is, its stack couldn't be read: Something went wrong") } });
+    expect(o.status!.umbrellas).toEqual(["o/b: umbrella check failed: left as is, its stack couldn't be read: Something went wrong"]);
+    expect(faults(o, 190).map((f) => f.title)).toEqual(["The umbrella PR check for o/b keeps failing"]);
+  });
+
+  test("a repo that's no longer eligible loses its entry, and one working pass clears the rest", () => {
+    expect(upkeep.gone.state).not.toHaveProperty("upkeepFailures");
+    expect(upkeep.failsAgain.state!.upkeepFailures.umbrella["o/b"]).toEqual(entry(210, 210, 1, UMBRELLA));
+    expect(upkeep.works.state).not.toHaveProperty("upkeepFailures");
+    expect(faults(upkeep.works, 220)).toEqual([]);
+  });
+});
+
+describe("tickOnce: the digest's record (#145)", () => {
+  const overdue = (o: Out, hours: number) => faultsFrom({ at: new Date(digest.now + hours * 3_600_000).toISOString() }, o.state as any, [], digest.now + hours * 3_600_000).filter((f) => f.kind === "digest-overdue");
+
+  test("with no digest on record, the first pass notes the time, later ones keep it, and the fault comes after 26h", () => {
+    expect(digest.first.state!.digest).toEqual({ trackedSince: new Date(digest.now).toISOString() });
+    expect(digest.later.state!.digest).toEqual(digest.first.state!.digest);
+    expect(overdue(digest.later, 26)).toEqual([]);
+    expect(overdue(digest.later, 27)).toHaveLength(1);
+  });
+  test("a digest on record gets no start time, and a dry run notes nothing", () => {
+    expect(digest.recorded.state!.digest).toEqual({ lastAt: digest.ranAt });
+    expect(digest.dryRun.stateUnchanged).toBe(true);
+  });
+  test("a digest that runs during the pass keeps its record, and the pass its own changes", () => {
+    for (const o of [digest.midPass, digest.midPassOld]) {
+      expect(o.threw).toBeNull();
+      expect(o.state!.digest).toEqual({ lastAt: digest.ranAt });
+      expect(o.state!.lastPassAt).toBe(o.status!.at);
+    }
+  });
+});
 
 describe("tickOnce: early returns, in order", () => {
   test("a self-update that just updated the checkout ends the tick before anything else, even while paused", () => {
@@ -281,6 +355,17 @@ describe("tickOnce: one GitHub search per pass", () => {
     expect(out.retryDue.state!.decisionSeen).toEqual({});
   });
 
+  test("a decision that left the open list: looked at once, and an issue its answer freed launches in the same pass", () => {
+    const o = out.closedWithAnswer;
+    expect(o.answersFrom).toEqual([[]]);
+    expect(o.answerViews).toEqual(["o/a#7"]);
+    expect(o.status!.decisionsRecorded).toEqual(["o/a#7"]);
+    expect(o.state!.decisionSeen).toEqual({});
+    expect(o.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }, { scopes: ["o"], labels: LAUNCH_LABELS }]);
+    expect(o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`)).toContain("implement o/a#1");
+    for (const quiet of [out.leftExcluded, out.leftNotDue]) expect(quiet.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
+  });
+
   test("an excluded repo's decision issue goes neither to the answer sync nor triggers a second search", () => {
     expect(out.excludedDecision.answersFrom).toEqual([[]]);
     expect(out.excludedDecision.searches).toEqual([{ scopes: ["o"], labels: ALL_LABELS }]);
@@ -404,10 +489,7 @@ describe("tickOnce: the machine was off or asleep (#122)", () => {
   });
   test("a launched job gets launchTimeoutMinutes from the resume", () => {
     expect(machineOff.map((o) => o.jobs[LAUNCHED])).toEqual(["launched", "launched", ...Array(6).fill("stalled")]);
-    expect(machineOff[2]!.reaped).toEqual([
-      `remove ${LAUNCHED}`, "labels o/c#5 + -agent:working",
-      `comment o/c#5 🤖 Agent job \`${LAUNCHED}\` stalled (its thread never started within 15 min). It will be retried.`,
-    ]);
+    expect(machineOff[2]!.reaped).toEqual([`remove ${LAUNCHED}`, "labels o/c#5 + -agent:working"]); // no attempt, so no comment (#139)
   });
   test("running jobs that never beat again are stalled once staleMinutes pass after the resume, with the usual effects", () => {
     for (const id of [RUN, PLAN]) expect(machineOff.map((o) => o.jobs[id!])).toEqual([...Array(7).fill("running"), "stalled"]);
@@ -648,6 +730,11 @@ describe("tickOnce: clearing a stale agent:working (#110)", () => {
     expect(o.searches).toHaveLength(1);
     expect(o.launches).toEqual([[]]);
   });
+  test("an issue the heal marks agent:stacked counts toward the stack cap in the same pass (#141)", () => {
+    const o = out.healStackCap;
+    expect(o.labelEdits).toEqual(["o/a#3 +agent:stacked -", "o/a#3 + -agent:working"]);
+    expect(o.launches).toEqual([[expect.objectContaining({ mode: "plan", repo: "o/b" })]]);
+  });
   test("a dry run changes nothing", () => {
     expect(out.healDryRun.labelEdits).toEqual([]);
     expect(out.healDryRun.comments).toEqual([]);
@@ -683,6 +770,86 @@ describe("kickedAt", () => {
   });
   test("no KICK file gives 0", () => {
     expect(kickedAt(join(dir, "missing"))).toBe(0);
+  });
+});
+
+describe("tickOnce: T3 takes launches but no worker starts (#139)", () => {
+  const at = (min: number) => new Date(notStarting.now + min * 60_000).toISOString().slice(0, 16).replace("T", " ");
+  const HOLD = (n: string) => `holding launches: the last ${n} never started a worker in T3; `;
+  const WAITING = "waiting to see whether the one now launched does";
+
+  test("over 4 repos: full width until it's seen, then a hold, one probe, a hold while it's unclaimed, a longer hold, and full width after a claim", () => {
+    const s = notStarting.steps;
+    expect(s.map((o) => o.launched)).toEqual([["o/a#1", "o/b#2", "o/c#3"], [], [], ["o/a#1"], [], [], ["o/a#1"], ["o/b#2", "o/c#3"]]);
+    expect(s.map((o) => o.status!.decision)).toEqual([
+      "launched 3 job(s)",
+      `${HOLD("3 launches")}next probe at ${at(80)} UTC`, // all 3 reaped at +20 min
+      `${HOLD("3 launches")}next probe at ${at(80)} UTC`,
+      "launched 1 job(s) (one at a time, as a probe: the last 3 launches never started a worker in T3)",
+      `${HOLD("3 launches")}${WAITING}`,
+      `${HOLD("4 launches")}next probe at ${at(220)} UTC`, // reaped at +100 min
+      "launched 1 job(s) (one at a time, as a probe: the last 4 launches never started a worker in T3)",
+      "launched 2 job(s)", // the probe's worker claimed it and runs in the third slot
+    ]);
+    // The hold is logged, and no attempt, cap or comment came of any of it.
+    expect(s[1]!.log).toContain(`tick: ${s[1]!.status!.decision}`);
+    expect(JSON.stringify(s.map((o) => [o.labelEdits, o.comments, o.state!.repos]))).not.toMatch(/needs-human|cooldownUntil|stalled/);
+  });
+  test.each(["task", "implement", "plan"])("a %s job waits for the backoff and then goes out alone", (mode) => {
+    const { early, due } = notStarting.modes[mode]!;
+    expect(early).toMatchObject({ launches: [], launched: [] });
+    expect(early.status!.decision).toStartWith(HOLD("2 launches"));
+    expect(due.launches.flat().map((l) => l.mode)).toEqual([mode]);
+  });
+  test("after a single one the next pass launches just one, without a wait", () => {
+    expect(notStarting.once.launched).toEqual(["o/a#1"]);
+    expect(notStarting.once.status!.decision).toContain("as a probe: the last launch never started");
+  });
+  test("a dry run shows the hold too", () => {
+    expect(notStarting.dryRun.printed!.decision).toStartWith(HOLD("2 launches"));
+    expect(notStarting.dryRun.stateUnchanged).toBe(true);
+  });
+  test("the heal only takes agent:working off when the last job never started, whatever older attempts there are", () => {
+    const [never, claimed] = notStarting.healed;
+    expect(never).toMatchObject({ labelEdits: ["o/a#1 + -agent:working"], comments: [] });
+    expect(claimed!.labelEdits).toEqual(["o/a#1 +agent:needs-human -agent:working"]);
+    expect(claimed!.comments).toHaveLength(1);
+  });
+});
+
+describe("tickOnce: T3's copies of the schedule prompts (#147)", () => {
+  const iso = (min: number) => new Date(loginNow + min * 60_000).toISOString();
+  const outdated = (min: number) => ({ "Agent digest": { "outdated prompt": iso(min) } });
+
+  test("an old digest prompt is recorded with its start, kept while paused, and launches go on", () => {
+    expect(schedules.outdated.state!.t3Schedules).toEqual(outdated(0));
+    expect(schedules.outdated.status!.decision).toBe("launched 1 job(s)");
+    expect(schedules.again.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(schedules.again.state!.t3Schedules).toEqual(outdated(0));
+    expect(faultsFrom(schedules.again.status!, schedules.again.state as any, [], loginNow + 600_000).map((f) => f.kind)).toEqual(["t3-schedule"]);
+  });
+  test("a dry run neither reads nor records", () => {
+    expect(schedules.dryRun.stateUnchanged).toBe(true);
+    expect(called(schedules.dryRun, "t3Schedules")).toEqual([]);
+  });
+  test("t3ScheduleCheck false drops the record without reading T3; on again, it starts over", () => {
+    expect(schedules.off.state).not.toHaveProperty("t3Schedules");
+    expect(called(schedules.off, "t3Schedules")).toEqual([]);
+    expect(schedules.backOn.state!.t3Schedules).toEqual(outdated(30));
+  });
+  test("T3's state unreadable: no record, launches as before; a check that throws doesn't end the pass", () => {
+    expect(schedules.unknown.state).not.toHaveProperty("t3Schedules");
+    for (const o of [schedules.unknown, schedules.throwing]) {
+      expect(o.threw).toBeNull();
+      expect(o.status!.decision).toBe("launched 1 job(s)");
+    }
+    expect(schedules.throwing.log).toContain("T3 schedule check failed: boom");
+  });
+  test("the pass after the prompt matches clears it", () => {
+    expect(schedules.fixed.state).not.toHaveProperty("t3Schedules");
+  });
+  test("neither prompt text nor the webhook's token or secret is left anywhere", () => {
+    expect(JSON.stringify(schedules)).not.toMatch(/MARKER|Run `agentctl digest`/);
   });
 });
 

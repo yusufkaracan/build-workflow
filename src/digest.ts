@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
 import { PATHS, searchScopes, type Config } from "./config";
 import { localHolds, ownerAttention, type Attention } from "./attention";
-import { faultsFrom, firstErrorLine, type PipelineFault } from "./faults";
+import { DIGEST_OVERDUE_HOURS, faultsFrom, firstErrorLine, lastDigestAt, tickErrorText, type PipelineFault } from "./faults";
 import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex, type Decision } from "./decisions";
 import { openUmbrella, searchOpenIssuesByLabels, taskPr, type IssueRef } from "./github";
 import { readCiBlocked, recentCiBlocked } from "./prwait";
 import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
-import { ACTIVE, activeWebhookError, describeWebhookError, listJobs, loadState, readJson, type Job, type WebhookError } from "./store";
+import { log } from "./sh";
+import { ACTIVE, activeWebhookError, describeWebhookError, listJobs, loadState, readJson, updateState, type Job, type State, type WebhookError } from "./store";
 import { readWebhook } from "./pump";
 import { t3PruneLine } from "./t3prune";
 
@@ -175,14 +176,35 @@ function unreadClosingLine(listed: boolean): string {
     `${listed ? ' Then see what is listed under "Needs you" above.' : ""} This digest can't tell whether anything else needs you.`;
 }
 
+/** The time a digest covers: at least this long without `--hours`, and at most DIGEST_MAX_HOURS however long ago the last one was. */
+export const DIGEST_HOURS = 24;
+export const DIGEST_MAX_HOURS = 7 * 24;
+
+/**
+ * The window of a digest without `--hours`: the time since the last one, between DIGEST_HOURS and DIGEST_MAX_HOURS, or
+ * DIGEST_HOURS when none is on record. `since` is exact, so a digest that starts some minutes later than the day before
+ * misses nothing; `hours` is its length in whole hours, for the text. `note` says so when a digest was missed, by the
+ * same limit as the digest-overdue fault, which the digest leaves out.
+ */
+export function digestWindow(state: Pick<State, "digest">, now: number): { hours: number; since: number; note?: string } {
+  const last = lastDigestAt(state, now) ?? now;
+  const since = Math.max(now - DIGEST_MAX_HOURS * 3_600_000, Math.min(now - DIGEST_HOURS * 3_600_000, last));
+  const hours = Math.round((now - since) / 3_600_000);
+  if (now - last <= DIGEST_OVERDUE_HOURS * 3_600_000) return { hours, since };
+  const none = `there was no digest since ${new Date(last).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  return { hours, since, note: last < since ? `Covers the last ${hours}h, the most a digest goes back: ${none}, so anything older isn't listed.` : `Covers the last ${hours}h: ${none}.` };
+}
+
 /**
  * Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what
  * happened. When GitHub can't be read it still reports everything known locally (faults, holds, jobs, capacity), and
- * says which lists are missing and why, ending with a closing line of its own (unreadClosingLine).
+ * says which lists are missing and why, ending with a closing line of its own (unreadClosingLine). Without
+ * `explicitHours` it covers the time since the last digest (digestWindow).
  */
-export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestIO): Promise<string> {
+export async function digest(cfg: Config, explicitHours?: number, io: DigestIO = realDigestIO): Promise<string> {
   const now = io.now();
-  const since = now - hours * 3_600_000;
+  const state = io.loadState();
+  const { hours, since, note } = explicitHours === undefined ? digestWindow(state, now) : { hours: explicitHours, since: now - explicitHours * 3_600_000, note: undefined };
   const jobs = io.listJobs();
   const finished = jobs.filter((j) => j.finishedAt && Date.parse(j.finishedAt) >= since);
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
@@ -194,9 +216,9 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   const status = io.readStatus();
 
   const out: string[] = [`# 🤖 Agent digest — ${new Date(now).toISOString().slice(0, 16).replace("T", " ")}`, ""];
+  if (note) out.push(`> 🕘 ${note}`, "");
   if (io.isPaused()) out.push("> ⏸ **The pipeline is paused.** Run `agentctl resume` to restart it.", "");
   const webhook = io.readWebhook();
-  const state = io.loadState();
   if (!webhook) out.push("> ⚠️ **Not configured:** no webhook URL, so no jobs can launch.", "");
   out.push(...webhookBanner(activeWebhookError(state, webhook)));
 
@@ -223,7 +245,8 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
   const stuck = of("umbrella").filter((a) => a.stuck);
   const needsYou = [...of("needs-human"), ...of("local-checkout"), ...of("ci-blocked")];
-  const faults = faultsFrom(status, state, jobs, now, hours, excluded);
+  // A digest being printed isn't overdue: its note says what was missed.
+  const faults = faultsFrom(status, state, jobs, now, hours, excluded, since).filter((f) => f.kind !== "digest-overdue");
   const count = faults.length + needsYou.length + stuck.length;
   out.push(`## ⚠️ Needs you (${!unread ? count : count ? `at least ${count}` : "unknown"})`, ...faultLines(faults));
   for (const a of needsYou) {
@@ -262,9 +285,37 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   out.push(`## Capacity`);
   out.push(`- Quota: **${quota.state}** — ${quota.detail}`);
   out.push(`- Weekly projection: ${describeProjection(projectWeek(quota, now), quota.week?.budget)}`);
-  const pruned = t3PruneLine(cfg, state, now, hours);
+  const pruned = t3PruneLine(cfg, state, now, hours, since);
   if (pruned) out.push(pruned);
   if (status.decision) out.push(`- Last pump decision (${String(status.at).slice(11, 16)} UTC): ${status.decision}`);
   if (unread) out.push("", unreadClosingLine(count > 0));
   return out.join("\n");
+}
+
+/** What `agentctl digest` uses besides the digest's own reads. Tests swap these out. */
+export type DigestRunIO = DigestIO & { print: (md: string) => void; updateState: (mutate: (s: State) => void) => unknown; log: typeof log };
+
+export const realDigestRunIO: DigestRunIO = {
+  ...realDigestIO,
+  print: (md) => console.log(md),
+  // Like a review's outcome (src/helpers.ts): never replace a state.json that can't be read with one holding only this.
+  updateState: (mutate) => updateState(mutate, { refuseUnreadable: true }),
+  log,
+};
+
+/**
+ * `agentctl digest`: print the digest, then, unless `hours` was given (it may cover less), record it in state.digest for
+ * the next one's window and the digest-overdue fault. What's recorded is the time the digest started, where its window
+ * ends, so a job that finishes while it's put together is in the next one. A failed save is only logged.
+ */
+export async function runDigest(cfg: Config, hours: number | undefined, io: DigestRunIO = realDigestRunIO): Promise<void> {
+  const now = io.now();
+  io.print(await digest(cfg, hours, { ...io, now: () => now }));
+  if (hours !== undefined) return;
+  try {
+    // Of two digests that overlap, the later start stays, whichever saves last. An unusable time on record is replaced.
+    io.updateState((s) => void (s.digest = { lastAt: new Date(Math.max(now, lastDigestAt(s, io.now()) ?? now)).toISOString() }));
+  } catch (e) {
+    io.log(`digest: couldn't record that it ran: ${tickErrorText(e)}`);
+  }
 }

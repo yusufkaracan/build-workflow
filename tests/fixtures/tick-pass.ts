@@ -15,6 +15,9 @@ import { launchAll, reap, tickOnce, type LaunchIO, type TickIO } from "../../src
 import type { QuotaView } from "../../src/quota";
 import { reconcileRoadmaps } from "../../src/roadmap";
 import type { Launch } from "../../src/select";
+import { checkT3Schedules } from "../../src/t3schedules";
+import { OLD_DIGEST_PROMPT, t3Fixture } from "./t3-schedules-db";
+import { reconcileUmbrellas, type UmbrellaIO } from "../../src/stack";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
 import { dayKey, ensureDirs, listJobs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
 
@@ -90,6 +93,7 @@ async function run(s: Scenario) {
     realSelfUpdateIO: () => ({}) as SelfUpdateIO,
     liveCheckoutTick: async () => "recent",
     claudeLogin: () => ({ state: "ok" }),
+    t3Schedules: () => ({}),
     syncAnswers: () => [],
     sweepWorktrees: () => ({ removed: [], failed: [] }),
     readWebhook: () => URL,
@@ -103,6 +107,8 @@ async function run(s: Scenario) {
     searchOpenIssuesByLabels: (scopes, labels) =>
       new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => scopes.some((x) => (x.includes("/") ? i.repo === x : i.repo.startsWith(`${x}/`))))])),
     issueView: () => null,
+    viewIssue: () => null,
+    prsForHead: () => [],
     syncLocalCheckout: () => sync("in-sync"),
     pendingCounts: () => ({}),
     urgentPending: () => new Set<string>(),
@@ -191,6 +197,26 @@ out.pausedQuotaUnknown = await run({ ...pausedUnknown, io: { fetchQuota: async (
 out.pausedQuotaUnknownNew = await run({ paused: true, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
 out.pausedQuotaThrows = await run({ ...pausedUnknown, io: { fetchQuota: async () => { throw new Error("review.proxyUrl.trim is not a function"); } } });
 out.oldUnknown = OLD_UNKNOWN as unknown;
+// The digest's record (#145): the first pass notes when it started looking for one, and a digest that runs mid-pass keeps
+// its record through the pass's own saves.
+const DIGEST_AT = new Date(NOW - 1000).toISOString();
+const digestRuns: Partial<TickIO> = {
+  sweepWorktrees: () => {
+    updateState((st) => void (st.digest = { lastAt: DIGEST_AT }));
+    return { removed: [], failed: [] };
+  },
+};
+const digestState = (digest: State["digest"]): State => ({ repos: {}, plansByDay: {}, digest });
+out.digest = {
+  now: NOW,
+  ranAt: DIGEST_AT,
+  first: await run({ at: NOW }),
+  later: await run({ at: NOW + HOUR, keep: true }),
+  recorded: await run({ state: digestState({ lastAt: DIGEST_AT }) }),
+  dryRun: await run({ dryRun: true, state: { repos: {}, plansByDay: {} } }),
+  midPass: await run({ io: digestRuns }),
+  midPassOld: await run({ io: digestRuns, state: digestState({ lastAt: new Date(NOW - 48 * HOUR).toISOString() }) }),
+};
 out.noWebhook = await run({ ...busy, io: { readWebhook: () => null } });
 out.slotsBusy = await run({ ...busy, io: { ...lowMem.io } });
 out.quotaExhausted = await run({ io: { ...lowMem.io, fetchQuota: async () => quota({ state: "exhausted", maxWorkers: 0, detail: "weekly budget used up" }) } });
@@ -437,6 +463,7 @@ out.syncFailed = await run({
 // syncAnswers, with GitHub faked, so what it records reaches state.json through the pass's commit.
 const answerIO = (views: string[]): SyncAnswersIO => ({
   searchOpenIssues: () => [],
+  recordedAnswer: () => undefined,
   viewIssue: (r, n) => (views.push(`${r}#${n}`), { number: n, title: "", body: "", state: "OPEN", url: "", labels: ["agent:decision"], comments: [{ author: "o", body: "B", createdAt: "" }] }),
   decide: () => {
     throw new Error("gh issue close 7 --repo o/a failed (1): HTTP 502");
@@ -451,6 +478,22 @@ for (const [name, min] of [["retryNotDue", 10], ["retryDue", 31]] as const) {
   const o = await run({ issues: decidedIssues(), state: failedAgo(min), io: { syncAnswers: (c, st, open) => realSyncAnswers(c, st, open, answerIO(views), NOW) } });
   out[name] = { ...o, answerViews: views };
 }
+// The owner closed o/a#7 with the answer since the last pass: it's gone from the open list, so the sync looks at it once and
+// records it. That frees o/a#1 (agent:needs-human), which the second search shows and this same pass launches.
+const blocked = issue("o/a", 1, ["agent:improvement", "agent:needs-human"], "2026-11-01T00:00:00Z");
+const closedWithAnswer: Scenario = { issues: { "agent:improvement": [blocked] }, state: seen7 };
+const closedViews: string[] = [];
+closedWithAnswer.io = {
+  syncAnswers: (c, st, open) => realSyncAnswers(c, st, open, {
+    ...answerIO(closedViews),
+    viewIssue: (r, n) => ({ ...answerIO(closedViews).viewIssue(r, n)!, state: "CLOSED" }),
+    decide: () => void (closedWithAnswer.issues!["agent:improvement"] = [{ ...blocked, labels: ["agent:improvement"] }]),
+  }, NOW),
+};
+out.closedWithAnswer = { ...(await run(closedWithAnswer)), answerViews: closedViews };
+// The same decision, but its repo is excluded now, or a failed look's retry isn't due: no look and no second search.
+out.leftExcluded = await run({ cfg: { exclude: ["o/a"] }, state: seen7 });
+out.leftNotDue = await run({ state: failedAgo(10) });
 // A decision issue in an excluded repo, never looked at before: skipped, so it doesn't make every pass search again.
 out.excludedDecision = await run({ cfg: { exclude: ["o/a"] }, issues: decidedIssues() });
 // Two owners: one search for both, and each bucket holds both owners' issues.
@@ -499,6 +542,40 @@ out.roadmapRateLimited = { ...(await run({
       }),
   },
 })), roadmapEdits };
+
+// Upkeep that keeps failing (#137): the real umbrella and roadmap checks, with GitHub faked, over passes on one state
+// folder. Rate-limited for every repo, then o/b alone fails its umbrella read, o/b leaves the scope, and all works again.
+const upkeepWrites: string[] = [];
+type Answer = ReturnType<UmbrellaIO["graphql"]>;
+const refused = (): Answer => ({ data: null, errors: [{ message: "gh: You have exceeded a secondary rate limit (https://docs.github.com/x)" }] });
+const emptyLists = { labeled: { nodes: [] }, umbrellas: { nodes: [] }, stackMerged: { nodes: [] } };
+const clean = (): Answer => ({ data: { r0: emptyLists, r1: emptyLists }, errors: [] });
+const noVisions = (): Answer => ({ data: { r0: { issues: { nodes: [] } }, r1: { issues: { nodes: [] } } }, errors: [] });
+const write = (what: string) => (): never => {
+  upkeepWrites.push(what);
+  throw new Error(`no ${what} expected`);
+};
+const upkeepIO = (umbrella: () => Answer, vision: () => Answer, over: Partial<TickIO> = {}): Partial<TickIO> => ({
+  reconcileUmbrellas: (repos, cfg, dryRun, _io, report) =>
+    reconcileUmbrellas(repos, cfg, dryRun, { graphql: umbrella, closeIssue: write("close"), stackAhead: write("stack"), visionIssue: write("vision"), editPr: write("edit"), createPr: write("create") }, report),
+  reconcileRoadmaps: (slugs, dryRun, _io, report) => reconcileRoadmaps(slugs, dryRun, { graphql: vision, readIssue: write("read"), editBody: write("editBody") }, report),
+  ...over,
+});
+const oneErrored = (): Answer => ({ data: { r0: emptyLists, r1: { ...emptyLists, labeled: null } }, errors: [{ path: ["r1", "labeled"], message: "Something went wrong" }] });
+const onlyA = { allRepos: () => [REPOS[0]!, { ...REPOS[1]!, eligible: false }] };
+const upkeepPass = (min: number, io: Partial<TickIO>, over: Scenario = {}) => run({ keep: min > 0, at: NOW + min * 60_000, issues: twoImpls, io, ...over });
+out.upkeep = {
+  first: await upkeepPass(0, upkeepIO(refused, refused)),
+  second: await upkeepPass(90, upkeepIO(refused, refused)),
+  third: await upkeepPass(180, upkeepIO(refused, refused)),
+  dryRun: await upkeepPass(185, upkeepIO(clean, noVisions), { dryRun: true }),
+  oneRepo: await upkeepPass(190, upkeepIO(oneErrored, noVisions)),
+  gone: await upkeepPass(200, upkeepIO(clean, noVisions, onlyA)),
+  failsAgain: await upkeepPass(210, upkeepIO(refused, noVisions)),
+  works: await upkeepPass(220, upkeepIO(clean, noVisions)),
+  writes: upkeepWrites,
+  now: NOW,
+} as unknown;
 
 // Self-heal of agent:working (#110). o/a#1 still carries it two days after its job failed with attempts left (the finish
 // couldn't remove it), so selection skipped it for good. o/b#2's job is running, o/a#3's ended 5 minutes ago (its finish
@@ -571,6 +648,18 @@ out.healSnapshots = await run({
   cfg: healCfg, jobs: healJobs().slice(0, 1), io: healIO,
   state: { repos: {}, plansByDay: {}, decisionSeen: { "o/a#1": "2026-11-01T00:00:00Z" } },
   issues: { "agent:decision": [seenLater([])], "agent:improvement": [seenLater(["agent:needs-human"])] },
+});
+// o/a#3's job merged its PR but its agent:stacked never went on. The heal adds it, and the stack cap of 1 counts it in this
+// same pass: the plan turn goes to o/b.
+const stackedPr = { number: 5, url: "", state: "MERGED", headRefOid: "", baseRefName: "agent/improvements", headRefName: "agent/imp-3", mergedAt: new Date(NOW - 65 * 60_000).toISOString() };
+out.healStackCap = await run({
+  cfg: { ...healCfg, maxStackedPerRepo: 1, maxConcurrentPlans: 2 }, jobs: [endedJob("20261207-0000-implement-a-3-done", "o/a", 3, "done", 60)],
+  issues: { "agent:improvement": [working("o/a", 3)] },
+  io: {
+    fetchQuota: async () => quota({ maxWorkers: 5, week: goodWeek }),
+    viewIssue: () => ({ state: "OPEN", labels: ["agent:improvement", "agent:working"], comments: [] }),
+    prsForHead: () => [stackedPr],
+  },
 });
 // A dry run changes nothing.
 out.healDryRun = await run({ dryRun: true, cfg: healCfg, jobs: healJobs(), issues: healIssues(), io: healIO });
@@ -689,6 +778,79 @@ login.endsBeforeProbe = await loginPass(endsSoon, { io: { liveCheckoutTick: asyn
 login.endsMidPass = await loginPass(endsSoon, { io: { syncLocalCheckout: () => (tenMinLater(), sync("in-sync")) } });
 out.login = login as unknown;
 out.loginNow = NOW as unknown;
+
+// T3's schedules (#147): the real check on a scratch T3 database, over passes on one state folder.
+const t3 = t3Fixture();
+const schedPass = (min: number, s: Scenario = {}) =>
+  run({ at: NOW + min * MIN, issues: { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z")] }, ...s, cfg: { t3Home: t3.home, ...s.cfg }, io: { fetchQuota: async () => quota({ week: goodWeek }), t3Schedules: (c) => checkT3Schedules(c), ...s.io } });
+t3.set([t3.job(), t3.digest({ prompt: OLD_DIGEST_PROMPT })]);
+const schedules: Record<string, unknown> = {
+  outdated: await schedPass(0),
+  again: await schedPass(10, { keep: true, paused: true }),
+  dryRun: await schedPass(15, { keep: true, dryRun: true }),
+  off: await schedPass(20, { keep: true, cfg: { t3ScheduleCheck: false } }),
+  backOn: await schedPass(30, { keep: true }),
+  unknown: await schedPass(40, { keep: true, cfg: { t3Home: join(t3.home, "nowhere") } }),
+  throwing: await schedPass(50, { keep: true, io: { t3Schedules: () => { throw new Error("boom"); } } }),
+};
+await schedPass(60);
+t3.set([t3.job(), t3.digest()]);
+schedules.fixed = await schedPass(70, { keep: true });
+out.schedules = schedules as unknown;
+
+// T3 takes the launches but no worker claims them (#139): the real reaper and launchAll, over passes on one state folder.
+// Four repos, each with an improvement waiting.
+const fourImpls = { "agent:improvement": ["o/a", "o/b", "o/c", "o/d"].map((r, i) => issue(r, i + 1, "agent:improvement", `2026-11-0${i + 1}T00:00:00Z`)) };
+const posted: string[] = [];
+const startPass = async (min: number, s: Scenario = {}) => {
+  posted.length = 0;
+  const before = new Set(s.keep ? listJobs().map((j) => j.id) : (s.jobs ?? []).map((j) => j.id));
+  const o = await run({
+    at: NOW + min * MIN, issues: fourImpls, ...s, cfg: { ...offCfg, maxWorkers: 3, ...s.cfg },
+    io: {
+      ...realReap,
+      allRepos: () => [...REPOS, repo("o/c", "2026-11-30T00:00:00Z"), repo("o/d", "2026-11-29T00:00:00Z")],
+      fetchQuota: async () => quota({ week: goodWeek }),
+      launchAll: (c, st, l, q, w, rs) => (posted.push(...l.map((x) => `${x.repo}${x.issue ? `#${x.issue}` : ""}`)), launchAll(c, st, l, q, w, rs, launchOK)),
+      ...s.io,
+    },
+  });
+  // launch() stamps createdAt with the real clock, not the pass's: put this pass's launches at its own time, in order.
+  listJobs().filter((j) => !before.has(j.id)).forEach((j, i) => saveJob({ ...j, createdAt: at(NOW + min * MIN + i) }));
+  return { ...o, launched: [...posted] };
+};
+const steps = [await startPass(0)];
+// Passes every 10 min in between would read as downtime if left out, so each step sets lastPassAt itself.
+const step = async (min: number) => {
+  updateState((st) => void (st.lastPassAt = at(NOW + (min - 10) * MIN)));
+  steps.push(await startPass(min, { keep: true }));
+};
+for (const min of [20, 79, 80, 90, 100, 220]) await step(min);
+// The second probe's worker runs `job brief`.
+const probe = listJobs().find((j) => j.status === "launched")!;
+saveJob({ ...probe, status: "running", startedAt: at(NOW + 221 * MIN), heartbeatAt: at(NOW + 221 * MIN) });
+await step(230);
+const neverJob = (id: string, r: string, n: number | undefined, minsAgo: number): Job => ({ ...endedJob(id, r, n ?? 0, "stalled", minsAgo), issue: n, startedAt: undefined, heartbeatAt: undefined });
+const twoNever = (minsAgo: number) => [neverJob("20261209-0000-implement-a-9-nev1", "o/a", 9, minsAgo + 20), neverJob("20261209-0100-implement-b-9-nev2", "o/b", 9, minsAgo)];
+const modes: Record<string, unknown> = {};
+for (const [mode, issues] of Object.entries<Record<string, IssueRef[]>>({
+  task: { "agent:ready": [issue("o/a", 1, "agent:ready", "2026-11-01T00:00:00Z"), issue("o/b", 2, "agent:ready", "2026-11-01T00:00:00Z")] },
+  implement: fourImpls,
+  plan: {},
+})) modes[mode] = { early: await startPass(0, { issues, jobs: twoNever(29), cfg: { maxConcurrentPlans: 3 } }), due: await startPass(0, { issues, jobs: twoNever(30), cfg: { maxConcurrentPlans: 3 } }) };
+// The heal: two counted attempts on o/a#1, then a job that never started (or, to compare, one that was claimed).
+const healLast = (last: Job) => startPass(0, {
+  issues: { "agent:improvement": [working("o/a", 1)] },
+  jobs: [endedJob("20261201-0000-implement-a-1-try1", "o/a", 1, "failed", 900), endedJob("20261201-0100-implement-a-1-try2", "o/a", 1, "failed", 800), last],
+});
+out.notStarting = {
+  steps,
+  modes,
+  once: await startPass(0, { jobs: twoNever(5).slice(0, 1) }),
+  dryRun: await startPass(0, { jobs: twoNever(5), dryRun: true }),
+  healed: [await healLast(neverJob("20261202-0000-implement-a-1-nev", "o/a", 1, 60)), await healLast(endedJob("20261202-0000-implement-a-1-try3", "o/a", 1, "stalled", 60))],
+  now: NOW,
+} as unknown;
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };

@@ -32,6 +32,7 @@ const io: TickIO = {
   realSelfUpdateIO: () => ({}) as SelfUpdateIO,
   liveCheckoutTick: async () => "recent",
   claudeLogin: () => ({ state: "ok" }),
+  t3Schedules: () => ({}),
   syncAnswers: () => [],
   sweepWorktrees: () => ({ removed: [], failed: [] }),
   readWebhook: () => "https://hooks.example.test/secret-token",
@@ -45,6 +46,8 @@ const io: TickIO = {
     throw new Error(RATE_LIMIT);
   },
   issueView: () => null,
+  viewIssue: () => null,
+  prsForHead: () => [],
   syncLocalCheckout: () => ({ status: "in-sync", detail: "", ahead: 0, behind: 0, blocking: false }),
   pendingCounts: () => ({}),
   urgentPending: () => new Set<string>(),

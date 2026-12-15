@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { existsSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { run, type Result } from "./sh"; // sh.ts imports PATHS from here: fine, as neither uses the other while loading
 
 export const REPO_ROOT = resolve(import.meta.dir, "..");
 export const AGENT_HOME = process.env.AGENT_HOME ?? join(homedir(), ".agent-workflow");
@@ -88,6 +89,11 @@ export type Config = {
    * sets it to false, for workers that use another login than the pump's, e.g. a `claude setup-token` token.
    */
   claudeLoginHold?: boolean;
+  /**
+   * Compare T3's two pipeline schedules with this checkout's t3/ files (src/t3schedules.ts). On unless this machine's
+   * config sets it to false, for a prompt that was customized in T3 on purpose.
+   */
+  t3ScheduleCheck?: boolean;
   maxWorkers: number;
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
@@ -152,7 +158,7 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
     const bad = raw.contributorRepos.find((s) => !/^[\w.-]+\/[\w.-]+$/.test(s));
     if (bad !== undefined) throw new Error(`${path}: "contributorRepos" takes owner/repo slugs, not ${JSON.stringify(bad)}`);
   }
-  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune", "claudeLoginHold"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
+  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune", "claudeLoginHold", "t3ScheduleCheck"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
   return raw;
 }
 
@@ -209,12 +215,15 @@ export function searchScopes(cfg: Pick<Config, "owners" | "contributorRepos">): 
 /** The GitHub account `gh` is logged in as. Agents post through it, so its repos are the ones in scope by default. */
 export function ghLogin(): string {
   const ask = (cmd: string[]) => {
+    let r: Result;
     try {
-      const p = Bun.spawnSync(cmd, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
-      return p.exitCode === 0 ? p.stdout.toString().trim() : "";
+      r = run(cmd);
     } catch {
-      return "";
+      return ""; // no `gh` on this machine
     }
+    // No answer isn't "logged out": the fault would send the owner to `gh auth login`.
+    if (r.code === 124) throw new Error(`can't tell whose repos to work on: \`${cmd.join(" ")}\` ${r.stderr.split("\n")[0] || "was killed"}. Try again, or set "owners" in ${PATHS.machineConfig}`);
+    return r.code === 0 ? r.stdout.trim() : "";
   };
   // gh's own record of the login first (no network). A token from the environment has no record, so ask GitHub then.
   const login = ask(["gh", "config", "get", "user", "-h", "github.com"]) || ask(["gh", "api", "user", "--jq", ".login"]);

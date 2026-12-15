@@ -1,16 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { faultLines } from "../src/digest";
 import {
-  codexReviewErrorText, DECISION_RETRY_MINUTES, firstErrorLine, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure,
+  codexReviewErrorText, DECISION_RETRY_MINUTES, firstErrorLine, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackDigest, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure, trackUpkeep,
   type FaultInput,
 } from "../src/faults";
-import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "../src/store";
+import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure, UpkeepFailure } from "../src/store";
 
 const NOW = Date.parse("2026-12-03T09:00:00Z");
 const minAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
 const job = (id: string, status: Job["status"], finishedMinAgo: number, over: Partial<Job> = {}): Job => ({
   id, mode: "implement", repo: "o/a", issue: 1, defaultBranch: "main", status, attempt: 1, quotaState: "normal", teamAllowed: false,
-  codexReview: true, createdAt: minAgo(finishedMinAgo + 60), finishedAt: minAgo(finishedMinAgo), notes: [], ...over,
+  codexReview: true, createdAt: minAgo(finishedMinAgo + 60), startedAt: minAgo(finishedMinAgo + 59), finishedAt: minAgo(finishedMinAgo), notes: [], ...over,
 });
 const healthy: FaultInput = { now: NOW, statusAt: minAgo(5), jobs: [job("j-done", "done", 30), job("j-stall", "stalled", 60, { summary: "no heartbeat for 45 min" })] };
 const kinds = (inp: Partial<FaultInput>) => pipelineFaults({ ...healthy, ...inp }).map((f) => f.kind);
@@ -92,7 +92,7 @@ describe("pipelineFaults", () => {
   });
 
   test("repeated-stalls: 2 or more stalled jobs in the window, with ids, repos and reasons", () => {
-    const second = job("j-stall-2", "stalled", 300, { repo: "o/b", issue: 7, summary: "its thread never started within 20 min" });
+    const second = job("j-stall-2", "stalled", 300, { repo: "o/b", issue: 7, summary: "no heartbeat for 60 min" });
     expect(kinds({})).toEqual([]); // 1 stall
     expect(kinds({ jobs: [...healthy.jobs, second] })).toEqual(["repeated-stalls"]);
     expect(kinds({ jobs: [...healthy.jobs, job("j-old", "stalled", 25 * 60)] })).toEqual([]); // outside 24h
@@ -100,7 +100,33 @@ describe("pipelineFaults", () => {
     expect(kinds({ jobs: [...healthy.jobs, job("j-fail", "failed", 10)] })).toEqual([]); // failed isn't stalled
     const [f] = pipelineFaults({ ...healthy, jobs: [...healthy.jobs, second] });
     expect(f).toMatchObject({ title: "2 jobs stalled in the last 24h", since: minAgo(300) });
-    expect(f.detail).toBe("j-stall-2 (o/b#7): its thread never started within 20 min; j-stall (o/a#1): no heartbeat for 45 min");
+    expect(f.detail).toBe("j-stall-2 (o/b#7): no heartbeat for 60 min; j-stall (o/a#1): no heartbeat for 45 min");
+  });
+
+  test("workers-not-starting: from 2 launches in a row no worker claimed, with the count, since when, the next probe and what to do (#139)", () => {
+    // Launched 60 min before they ended. The last names an excluded repo and a URL; neither may show.
+    const never = (m: number, over: Partial<Job> = {}) => job(`n-${m}`, "stalled", m, { startedAt: undefined, summary: "see https://hooks.example.test/secret-token", ...over });
+    const two = [never(30), never(10, { repo: "x/excluded" })];
+    expect(kinds({ jobs: [never(10)] })).toEqual([]);
+    const fault = {
+      kind: "workers-not-starting",
+      title: "The last 2 launches never started a worker in T3",
+      detail: "None of the 2 launches since 2026-12-03 07:30 UTC started a worker; they don't count as attempts, and the pump now launches one job at a time as a probe; the next is due at 2026-12-03 09:20 UTC",
+      action: 'Open the newest "Agent job" thread in T3 to see why it didn\'t start; if its model is gone or there is no such thread, recreate the webhook with `t3/recreate-agent-job.md`',
+      since: minAgo(90),
+    };
+    const fs = pipelineFaults({ ...healthy, jobs: two, excluded: (r) => r === "x/excluded" });
+    expect(fs).toEqual([fault] as typeof fs); // not repeated-stalls too
+    expect(JSON.stringify(fs)).not.toMatch(/:\/\/|excluded/);
+    expect(faultLines(fs)[0]).toStartWith("- 🛠 **Pipeline: The last 2 launches never started a worker in T3.**");
+    const detail = (jobs: Job[], now = NOW) => pipelineFaults({ ...healthy, now, statusAt: new Date(now).toISOString(), jobs })[0]!.detail;
+    expect(detail(two, NOW + 20 * 60_000)).toEndWith("the next goes out on the next run that has a job to launch");
+    expect(detail([...two, job("probe", "launched", 0, { createdAt: minAgo(2), startedAt: undefined, finishedAt: undefined })])).toEndWith("one is out now, waiting for its worker to start");
+    // It lasts past the stall window, until a worker claims a job; what a worker had started stays with repeated-stalls.
+    expect(kinds({ jobs: [never(60 * 60), never(50 * 60)] })).toEqual(["workers-not-starting"]);
+    expect(kinds({ jobs: [...two, job("claimed", "running", 0, { createdAt: minAgo(5), startedAt: minAgo(4), finishedAt: undefined })] })).toEqual([]);
+    expect(kinds({ jobs: [job("s1", "stalled", 300), job("s2", "stalled", 290), ...two] })).toEqual(["workers-not-starting", "repeated-stalls"]);
+    expect(kinds({ jobs: [...healthy.jobs, never(20), never(10)] })).toEqual(["workers-not-starting"]); // plus 1 real stall, before them
   });
 
   test("leftover-worktrees: only once a path has been stuck for an hour; names job ids and error codes, not home paths", () => {
@@ -253,7 +279,7 @@ describe("decision-unrecorded", () => {
     expect(f).toEqual({
       kind: "decision-unrecorded",
       title: "Your answer on decision o/a#7 isn't recorded",
-      detail: `2 attempt(s) to record it failed since 2026-12-03 08:20 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile the decision stays open and its repo gets no turn for it`,
+      detail: `2 attempt(s) to record it failed since 2026-12-03 08:20 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile its repo gets no turn for it`,
       action: 'Record it by hand with `agentctl decide o/a#7 "<your answer>"` (last error: can\'t read <url> second line)',
       since: minAgo(40),
     });
@@ -445,6 +471,81 @@ describe("trackTickFailure (the pump's bookkeeping)", () => {
   });
 });
 
+describe("upkeep-failing", () => {
+  const uf = (sinceMin: number, over: Partial<UpkeepFailure> = {}): UpkeepFailure => ({ since: minAgo(sinceMin), lastAt: minAgo(5), count: 18, error: "umbrella read returned no data: gh: API rate limit exceeded", ...over });
+
+  test("only once a check has kept failing for 3 hours, and at least 3 times", () => {
+    expect(kinds({ upkeepFailures: { umbrella: { "o/a": uf(179) } } })).toEqual([]);
+    expect(kinds({ upkeepFailures: { umbrella: { "o/a": uf(180) } } })).toEqual(["upkeep-failing"]);
+    // One or two failures before the machine was off for the night aren't a check that keeps failing.
+    expect(kinds({ upkeepFailures: { umbrella: { "o/a": uf(600, { count: 2 }) } } })).toEqual([]);
+    expect(kinds({ upkeepFailures: { umbrella: { "o/a": uf(600, { count: 3 }) } } })).toEqual(["upkeep-failing"]);
+    expect(kinds({ upkeepFailures: { roadmap: { "o/a": uf(600, { since: "garbage" }) } } })).toEqual([]);
+    expect(kinds({ upkeepFailures: {} })).toEqual([]);
+  });
+
+  test("one warning per check, naming its repos, what is affected and what to do by the error", () => {
+    const fs = pipelineFaults({ ...healthy, upkeepFailures: {
+      umbrella: { "o/b": uf(200), "o/a": uf(300, { error: "gh issue close 8 failed (1): HTTP 502" }), "o/new": uf(10) },
+      roadmap: { "o/a": uf(240, { error: "" }) },
+    } });
+    expect(fs).toHaveLength(2);
+    expect(fs[0]).toMatchObject({ kind: "upkeep-failing", severity: "warn", since: minAgo(300), title: "The umbrella PR check for 2 repos keeps failing", action: "See `~/.agent-workflow/logs/pump.log` for the failing step" });
+    expect(fs[0].detail).toStartWith("o/a since 2026-12-03 04:00 UTC (18 times, the last at 2026-12-03 08:55 UTC): gh issue close 8 failed (1): HTTP 502; o/b since 2026-12-03 05:40 UTC");
+    expect(fs[0].detail).toContain("count toward the stack cap");
+    expect(fs[0].detail).not.toContain("o/new");
+    expect(fs[1]).toMatchObject({ title: "The Roadmap check for o/a keeps failing", since: minAgo(240) });
+    expect(fs[1].detail).toContain("no error recorded");
+    const [rate] = pipelineFaults({ ...healthy, upkeepFailures: { umbrella: { "o/b": uf(200) } } });
+    expect(rate.action).toStartWith("GitHub is rate-limiting");
+  });
+
+  test("faultsFrom reads state's upkeepFailures, leaves out excluded repos, and the digest marks it as a warning", () => {
+    const state = { upkeepFailures: { roadmap: { "o/a": uf(200) } } };
+    const fs = faultsFrom({ at: minAgo(5) }, state, [], NOW);
+    expect(faultLines(fs)[0]).toStartWith("- ⚠️ **Pipeline: The Roadmap check for o/a keeps failing.** o/a since");
+    expect(faultsFrom({ at: minAgo(5) }, state, [], NOW, undefined, (r) => r === "o/a")).toEqual([]);
+  });
+});
+
+describe("trackUpkeep (the pump's bookkeeping)", () => {
+  const M = 60_000;
+  const track = (s: Pick<State, "upkeepFailures">, check: "umbrella" | "roadmap", outcomes: Record<string, string | null>, ago: number, repos = ["o/a", "o/b"]) =>
+    trackUpkeep(s, check, repos, new Map(Object.entries(outcomes)), NOW - ago * M);
+
+  test("keeps since per check and repo, counts up, clears a repo whose check works, and leaves one without an outcome", () => {
+    const s: Pick<State, "upkeepFailures"> = {};
+    track(s, "umbrella", { "o/a": "boom", "o/b": "boom" }, 30);
+    track(s, "roadmap", { "o/a": null, "o/b": "bad" }, 30);
+    track(s, "umbrella", { "o/a": "later" }, 20);
+    expect(s.upkeepFailures).toEqual({
+      umbrella: { "o/a": { since: minAgo(30), lastAt: minAgo(20), count: 2, error: "later" }, "o/b": { since: minAgo(30), lastAt: minAgo(30), count: 1, error: "boom" } },
+      roadmap: { "o/b": { since: minAgo(30), lastAt: minAgo(30), count: 1, error: "bad" } },
+    });
+    track(s, "umbrella", { "o/a": null, "o/b": null }, 10);
+    expect(Object.keys(s.upkeepFailures!)).toEqual(["roadmap"]);
+    track(s, "roadmap", { "o/b": null }, 0);
+    expect("upkeepFailures" in s).toBe(false);
+  });
+
+  test("drops a repo that's no longer eligible, and starts over when it's back", () => {
+    const s: Pick<State, "upkeepFailures"> = {};
+    track(s, "umbrella", { "o/a": "boom", "o/b": "boom" }, 30);
+    track(s, "umbrella", { "o/a": "boom" }, 20, ["o/a"]);
+    expect(Object.keys(s.upkeepFailures!.umbrella!)).toEqual(["o/a"]);
+    track(s, "umbrella", { "o/a": "boom", "o/b": "boom" }, 10);
+    expect(s.upkeepFailures!.umbrella!["o/b"]).toMatchObject({ since: minAgo(10), count: 1 });
+  });
+
+  test("keeps the error's first line without URLs or credentials", () => {
+    const s: Pick<State, "upkeepFailures"> = {};
+    track(s, "umbrella", { "o/a": "HTTP 401 (https://api.github.com/graphql) token=MARKERsecret ghp_abcdefghijkl1234\nmore" }, 0);
+    const { error } = s.upkeepFailures!.umbrella!["o/a"];
+    expect(error).toStartWith("HTTP 401 (<url>");
+    expect(error).not.toMatch(/:\/\/|MARKER|ghp_|more/);
+  });
+});
+
 describe("trackStuckWorktrees (the pump's bookkeeping)", () => {
   test("keeps since while a path stays stuck, adds new ones, drops the ones the sweep removed, clears when none are left", () => {
     const s: Pick<State, "stuckWorktrees"> = {};
@@ -484,5 +585,77 @@ describe("firstErrorLine (what pr-wait keeps of a failed gh call)", () => {
   test("is cut to TICK_ERROR_MAX and empty for empty output", () => {
     expect(firstErrorLine("x".repeat(1000)).length).toBe(TICK_ERROR_MAX);
     expect(firstErrorLine(" \n ")).toBe("");
+  });
+});
+
+describe("t3-schedule (#147)", () => {
+  const faults = (t3Schedules: unknown, digest?: unknown) => faultsFrom({ at: minAgo(5) }, { t3Schedules, digest } as any, [], NOW);
+
+  test("one warning names each schedule, its problems and the message that fixes it", () => {
+    const [f, ...rest] = faults({ "Agent digest": { "outdated prompt": minAgo(50) }, "Agent job": { disabled: minAgo(90), "wrong type": minAgo(20) } });
+    expect(rest).toEqual([]);
+    expect(f).toMatchObject({ kind: "t3-schedule", severity: "warn", since: minAgo(90), title: "T3's schedules don't match the repo: Agent job (disabled, wrong type); Agent digest (outdated prompt)" });
+    expect(f!.detail).toContain("`t3/digest-prompt.md`");
+    expect(f!.detail).toContain("isn't `webhook`");
+    expect(f!.action).toContain("`t3/update-schedules.md`");
+    expect(f!.action).toContain('`"t3ScheduleCheck": false`');
+  });
+  test("the off switch is offered only for a prompt", () => {
+    expect(faults({ "Agent job": { missing: minAgo(5) } })[0]!.action).not.toContain("t3ScheduleCheck");
+  });
+  test("no record, or one in no form we know: no fault", () => {
+    for (const r of [undefined, null, {}, "x", { "Agent job": {} }, { "Agent job": { missing: "soon" } }, { Other: { missing: minAgo(5) } }, { "Agent job": { odd: minAgo(5) } }]) expect(faults(r)).toEqual([]);
+  });
+  test("next to digest-overdue, a missing or switched-off digest schedule is named as the cause, not run", () => {
+    const overdue = { lastAt: minAgo(48 * 60) };
+    for (const [problem, text] of [["missing", "is missing"], ["disabled", "is switched off"]] as const) {
+      const both = faults({ "Agent digest": { [problem]: minAgo(5) } }, overdue);
+      expect(both.map((f) => f.kind)).toEqual(["t3-schedule", "digest-overdue"]);
+      expect(both[1]!.detail).toContain(text);
+      expect(both[1]!.detail).not.toContain("machine is off");
+      expect(both[1]!.action).toContain("`t3/update-schedules.md`");
+      expect(both[1]!.action).not.toContain("schedule in T3 now");
+    }
+    // An old prompt, or the other schedule, says nothing about why no digest ran.
+    for (const r of [{ "Agent digest": { "outdated prompt": minAgo(5) } }, { "Agent job": { missing: minAgo(5) } }])
+      expect(faults(r, overdue)[1]!.action).toContain("schedule in T3 now");
+  });
+});
+
+describe("digest-overdue (#145)", () => {
+  const H = 60;
+  const faults = (digest: unknown) => faultsFrom({ at: minAgo(5) }, { digest } as any, [], NOW);
+
+  test("a warning once the last digest is more than 26h old, with both ways out", () => {
+    expect(faults({ lastAt: minAgo(26 * H) })).toEqual([]);
+    const [f, ...rest] = faults({ lastAt: minAgo(48 * H) });
+    expect(rest).toEqual([]);
+    expect(faults({ lastAt: minAgo(26 * H + 1) })).toMatchObject([{ kind: "digest-overdue", severity: "warn" }]);
+    expect(f).toMatchObject({ kind: "digest-overdue", severity: "warn", since: minAgo(48 * H), title: "The daily digest hasn't run for 48h" });
+    expect(f!.action).toContain("`Agent digest` schedule in T3");
+    expect(f!.action).toContain("`agentctl digest`");
+    expect(f!.action).toContain("`t3/control-thread-bootstrap.md`");
+  });
+  test("with no digest on record, counted from when the pump first found none", () => {
+    expect(faults({ trackedSince: minAgo(26 * H) })).toEqual([]);
+    expect(faults({ trackedSince: minAgo(27 * H) })).toMatchObject([{ kind: "digest-overdue", severity: "warn", title: "No daily digest has run on this machine yet" }]);
+    // A digest on record counts, whatever an older baseline says.
+    expect(faults({ trackedSince: minAgo(90 * H), lastAt: minAgo(2 * H) })).toEqual([]);
+  });
+  test("nothing on record, or only malformed or future times: no fault", () => {
+    for (const d of [undefined, null, {}, "x", { lastAt: "soon" }, { lastAt: 5 }, { lastAt: minAgo(-60), trackedSince: "x" }]) expect(faults(d)).toEqual([]);
+  });
+  test("trackDigest notes a start time once, only while no digest is on record", () => {
+    const at = new Date(NOW).toISOString();
+    const after = (digest?: unknown) => {
+      const s = { digest } as Pick<State, "digest">;
+      trackDigest(s, NOW);
+      return s.digest;
+    };
+    expect(after()).toEqual({ trackedSince: at });
+    expect(after({ trackedSince: minAgo(90) })).toEqual({ trackedSince: minAgo(90) });
+    expect(after({ lastAt: minAgo(90) })).toEqual({ lastAt: minAgo(90) });
+    for (const d of [null, "x", { trackedSince: "x" }, { trackedSince: minAgo(-60) }]) expect(after(d)).toEqual({ trackedSince: at });
+    expect(after({ lastAt: minAgo(-60) })).toEqual({ lastAt: minAgo(-60), trackedSince: at });
   });
 });

@@ -4,15 +4,38 @@ import { PATHS } from "./config";
 
 export type Result = { code: number; stdout: string; stderr: string };
 
+/** How long a `gh` call may take when its caller gives no `timeoutMs`. */
+export const GH_TIMEOUT_MS = 60_000;
+
+/** The limit for a command whose caller gives none: GH_TIMEOUT_MS for `gh`, none for anything else. Tests shorten it (never lengthen it) with AGENT_GH_TIMEOUT_MS. */
+export function defaultTimeoutMs(cmd: string[]): number | undefined {
+  if (cmd[0] !== "gh") return undefined;
+  const ms = process.env.AGENT_GH_TIMEOUT_MS ?? "";
+  return /^[1-9]\d*$/.test(ms) ? Math.min(Number(ms), GH_TIMEOUT_MS) : GH_TIMEOUT_MS;
+}
+
+/**
+ * Run a command and wait for it. This blocks the whole process (no timer, heartbeat or deadline runs meanwhile), so
+ * anything that talks to the network needs a limit: `gh` always has one (defaultTimeoutMs), other commands get it from
+ * `timeoutMs`. A command its limit ended returns code 124, whatever it exited with, and a stderr that starts with
+ * `timed out after <n> s`: first, since most callers keep only the first line.
+ */
 export function run(cmd: string[], opts: { cwd?: string; input?: string; timeoutMs?: number } = {}): Result {
+  const timeout = opts.timeoutMs ?? defaultTimeoutMs(cmd);
   const p = Bun.spawnSync(cmd, {
     cwd: opts.cwd,
     stdin: opts.input !== undefined ? Buffer.from(opts.input) : "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    timeout: opts.timeoutMs,
+    timeout,
+    // spawnSync waits on for a process that ignores the signal. `gh` leaves nothing to clean up, so it can't; git gets to
+    // remove its lock files.
+    killSignal: cmd[0] === "gh" ? "SIGKILL" : "SIGTERM",
   });
-  return { code: p.exitCode ?? 124, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
+  const stdout = p.stdout.toString();
+  const stderr = p.stderr.toString();
+  if (p.exitedDueToTimeout) return { code: 124, stdout, stderr: `timed out after ${timeout! / 1000} s${stderr && `\n${stderr}`}` };
+  return { code: p.exitCode ?? 124, stdout, stderr };
 }
 
 export function runOk(cmd: string[], opts: { cwd?: string; input?: string; timeoutMs?: number } = {}): string {

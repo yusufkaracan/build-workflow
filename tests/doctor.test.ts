@@ -334,19 +334,23 @@ describe("doctor: the live checkout behind origin, with self-update off", () => 
 
 describe("doctor: pipeline faults and repos on hold", () => {
   const cfgWith = (over: Record<string, unknown> = {}) => ({ owners: ["octo"], grindDir: "/grind", review: {}, exclude: [], ...over }) as unknown as Config;
-  const stalled = (id: string, m: number) => ({ id, repo: "octo/app", mode: "implement", status: "stalled", issue: 7, createdAt: minsAgo(m + 60), finishedAt: minsAgo(m), summary: "no heartbeat" }) as Job;
+  const stalled = (id: string, m: number) => ({ id, repo: "octo/app", mode: "implement", status: "stalled", issue: 7, createdAt: minsAgo(m + 60), startedAt: minsAgo(m + 59), finishedAt: minsAgo(m), summary: "no heartbeat" }) as Job;
   /** One input per fault kind but self-update, each enough to raise it. */
   const FAULT_INPUTS: Record<Exclude<PipelineFaultKind, "self-update">, Partial<DoctorIO>> = {
     "pump-not-ticking": { readStatus: () => ({ at: minsAgo(45) }) },
     "claude-login": { loadState: () => ({ claudeLogin: { endsAt: minsAgo(60), heldSince: minsAgo(55) } }) },
     "quota-unknown": { loadState: () => ({ quotaUnknownSince: minsAgo(120) }) },
+    "workers-not-starting": { listJobs: () => [stalled("j1", 60), stalled("j2", 20)].map((j) => ({ ...j, startedAt: undefined })) },
     "repeated-stalls": { listJobs: () => [stalled("j1", 300), stalled("j2", 60)] },
     "leftover-worktrees": { loadState: () => ({ stuckWorktrees: [{ path: "/w/j9", jobId: "j9", error: "EACCES", since: minsAgo(90) }] }) },
     "decision-unrecorded": { loadState: () => ({ decisionFailures: { "octo/app#9": { since: minsAgo(45), lastAt: minsAgo(15), count: 2, error: "gh issue close 9 failed (1): HTTP 502" } } }) },
     "codex-review-failing": { loadState: () => ({ codexReview: { failure: { since: minsAgo(300), lastAt: minsAgo(20), count: 2, exit: 1, viaProxy: true, error: "stream error: error sending request for url (<url>)" } } }) },
     "live-checkout-behind": { loadState: () => ({ liveCheckout: { checkedAt: minsAgo(10), path: "/srv/build-workflow", branch: "main", defaultBranch: "main", head: "a".repeat(40), target: "b".repeat(40), behind: 10, dirty: false, behindSince: minsAgo(25 * 60) } }) },
     "repo-lookup-failing": { loadState: () => ({ repoCache: { at: minsAgo(5), repos: [{ slug: "octo/app", localPath: "/grind/app", defaultBranch: "master", hasWorkflows: false, pushedAt: "", eligible: true, lookupFailedSince: minsAgo(90), lookupError: "HTTP 502: Bad Gateway" }] } }) },
+    "upkeep-failing": { loadState: () => ({ upkeepFailures: { umbrella: { "octo/app": { since: minsAgo(181), lastAt: minsAgo(1), count: 18, error: "umbrella read returned no data: HTTP 401: Bad credentials" } } } }) },
     "launch-failing": { listJobs: () => [90, 60, 30].map((m) => ({ ...stalled(`j${m}`, m), status: "failed", summary: "launch failed: gh down", launchFailed: true, labelStepFailed: "edit" }) as Job) },
+    "digest-overdue": { loadState: () => ({ digest: { lastAt: minsAgo(27 * 60) } }) },
+    "t3-schedule": { loadState: () => ({ t3Schedules: { "Agent digest": { "outdated prompt": minsAgo(60) } } }) },
     "tick-failing": { loadState: () => ({ tickFailure: { since: minsAgo(25), lastAt: minsAgo(5), count: 3, error: "gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit" } }) },
   };
   /** The faults the digest and overview compute from the same inputs. */

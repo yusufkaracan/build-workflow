@@ -7,6 +7,7 @@ import type { QuotaState } from "./quota";
 import type { LiveCheckoutState } from "./livecheckout";
 import type { SelfUpdateState } from "./selfupdate";
 import type { T3PruneState } from "./t3prune";
+import type { T3ScheduleState } from "./t3schedules";
 
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
@@ -95,10 +96,11 @@ export type State = {
   repos: Record<string, RepoState>;
   plansByDay: Record<string, number>;
   repoCache?: { at: string; repos: RepoInfo[] };
-  /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. */
+  /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. An entry whose issue left
+   *  the open list gets one more look, for an answer given while closing it, and then goes. */
   decisionSeen?: Record<string, string>;
-  /** Open agent:decision issues whose owner answer failed to record, keyed "owner/repo#n" (src/faults.ts trackDecisionFailure).
-   *  Retried every DECISION_RETRY_MINUTES; an entry goes once the answer records or the issue is closed or no longer open. */
+  /** agent:decision issues, open or just closed, whose owner answer failed to record, keyed "owner/repo#n" (src/faults.ts trackDecisionFailure).
+   *  Retried every DECISION_RETRY_MINUTES; an entry goes once the answer records, or the issue is gone or closed with nothing left to record. */
   decisionFailures?: Record<string, DecisionFailure>;
   /** The worker webhook's last run of failed launches; cleared by the next successful launch. */
   webhookError?: WebhookError;
@@ -106,6 +108,8 @@ export type State = {
   quotaUnknownSince?: string;
   /** When this machine's Claude sign-in ends, as the pump's last pass read it (src/claudelogin.ts trackClaudeLogin). */
   claudeLogin?: ClaudeLoginState;
+  /** What is wrong with T3's copies of the pipeline's schedules, as the pump's last pass read them (src/t3schedules.ts). */
+  t3Schedules?: T3ScheduleState;
   /** Job worktrees the pump's sweep couldn't delete (src/workspace.ts sweepWorktrees); an entry goes once its path is gone. */
   stuckWorktrees?: StuckWorktree[];
   /** The live checkout's self-update (src/selfupdate.ts): a hold on launches, the last failure or skip. Only with `selfUpdate` on. */
@@ -118,11 +122,22 @@ export type State = {
   pumpResumedAt?: string;
   /** The pump's run of tick passes that threw (src/faults.ts trackTickFailure); cleared by the next pass that completes. */
   tickFailure?: TickFailure;
+  /** Repos whose umbrella or Roadmap check keeps failing (src/faults.ts trackUpkeep), per check and then per repo slug. */
+  upkeepFailures?: Partial<Record<UpkeepCheck, Record<string, UpkeepFailure>>>;
   /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */
   t3Prune?: T3PruneState;
   /** How the workers' Codex reviews (`agentctl review`, src/helpers.ts) have gone: the last success, and the current run of
    *  failures (src/faults.ts trackCodexReview). Written by workers, never by the pump. */
   codexReview?: CodexReviewState;
+  /** When the daily digest last ran (src/digest.ts runDigest), for its next window and the digest-overdue fault. */
+  digest?: DigestState;
+};
+
+export type DigestState = {
+  /** When the last default `agentctl digest` started: the next one covers the time since then. */
+  lastAt?: string;
+  /** With no digest on record: when the pump first found none (src/faults.ts trackDigest). The next digest drops it. */
+  trackedSince?: string;
 };
 
 export type CodexReviewState = {
@@ -156,10 +171,25 @@ export type TickFailure = {
   error: string;
 };
 
+/** The GitHub upkeep the pump does on every pass: each repo's umbrella PR and stacked issues, and its vision's Roadmap. */
+export type UpkeepCheck = "umbrella" | "roadmap";
+
+/** One repo's consecutive failures of one upkeep check; cleared by a pass in which the check works for the repo. */
+export type UpkeepFailure = {
+  /** When the first of these failures happened; kept while they continue. */
+  since: string;
+  lastAt: string;
+  count: number;
+  /** The last error's first line, URLs and credentials removed, at most TICK_ERROR_MAX chars. */
+  error: string;
+};
+
 /** An owner answer on a decision issue that the pump couldn't record: the issue couldn't be read, or `decide` threw. */
 export type DecisionFailure = {
   /** When the first of these failures happened; kept while they continue. */
   since: string;
+  /** While the last attempts failed because GitHub doesn't show the repo (deleted, or no access): when that began. */
+  repoGoneSince?: string;
   /** The last attempt; the next comes DECISION_RETRY_MINUTES after it. */
   lastAt: string;
   count: number;
@@ -645,8 +675,18 @@ export function newJobId(mode: JobMode, repo: string, issue: number | undefined,
   return [stamp, mode, name, issue ? String(issue) : null, rand].filter(Boolean).join("-");
 }
 
-/** A failed or stalled run on an issue, which counts toward maxAttempts. A launch that failed before a thread could start (launchFailed) never ran, so it doesn't. */
-export const countsAsAttempt = (j: Job): boolean => j.issue !== undefined && j.issue !== null && FAILED.includes(j.status) && !j.launchFailed;
+/**
+ * A launch T3 accepted (or may have: the POST got no answer) whose worker never claimed it with `job brief`, which always
+ * sets startedAt: the reaper stalled it after launchTimeoutMinutes. Its worker had seen only the job id, so it says
+ * nothing about the job's issue or repo, only that T3 isn't starting workers (src/startstreak.ts).
+ */
+export const neverStarted = (j: Job): boolean => j.status === "stalled" && !j.startedAt && !j.launchFailed;
+
+/**
+ * A failed or stalled run on an issue, which counts toward maxAttempts. A launch that failed before a thread could start
+ * (launchFailed), or whose worker never started (neverStarted), never ran, so it doesn't.
+ */
+export const countsAsAttempt = (j: Job): boolean => j.issue !== undefined && j.issue !== null && FAILED.includes(j.status) && !j.launchFailed && !neverStarted(j);
 
 export function failedAttempts(jobs: Job[], repo: string, issue: number): number {
   return jobs.filter((j) => j.repo === repo && j.issue === issue && countsAsAttempt(j)).length;

@@ -49,9 +49,27 @@ describe("reaping stalled jobs", () => {
     const cooldown = { cooldownUntil: new Date(out.now + 6 * 3_600_000).toISOString() };
     expect(out.repos).toEqual({ "o/c": cooldown, "o/e": cooldown });
   });
-  test("below maxAttempts the issue is freed and will be retried", () => {
-    expect(out.labels).toContain("o/a#1 + -agent:working");
-    expect(comment(1)).toEqual(["o/a#1 🤖 Agent job `launched-old` stalled (its thread never started within 15 min). It will be retried."]);
+  test("a job that never started only frees its issue: no attempt, no comment, no agent:needs-human, whatever older attempts the issue has (#139)", () => {
+    const edits = (n: number) => out.labels.filter((l: string) => l.startsWith(`o/a#${n} `));
+    expect(edits(1)).toEqual(["o/a#1 + -agent:working"]);
+    expect(edits(30)).toEqual(["o/a#30 + -agent:working"]);
+    expect(edits(31)).toEqual(["o/a#31 + -agent:working", "o/a#31 + -agent:working"]);
+    for (const n of [1, 30, 31, 32]) expect(comment(n)).toEqual([]);
+    expect(out.attempts).toEqual({ 1: 0, 3: 2, 30: 2, 31: 0, 32: 0 });
+    for (const id of ["never-30", "never-31-a", "never-31-b", "never-32", "never-plan"]) {
+      expect(out.jobs[id]).toMatchObject({ status: "stalled", summary: "its thread never started within 15 min" });
+      expect(out.log).toContain(`reaped ${id}: its thread never started within 15 min; not counted as an attempt`);
+    }
+    expect(out.log).toContain("reap never-32: label update failed: gh: label edit failed");
+  });
+  test("a plan that never started gives its slot back on the day it was launched, never below 0; one that stalled after its claim doesn't", () => {
+    // rm-fails-plan and council-expired were launched on 2026-11-30 too, and keep their slots.
+    expect(out.plansByDay).toEqual({ "2026-11-29": 0, "2026-11-30": 2, "2026-12-01": 1 });
+    for (const repo of ["o/g", "o/h", "o/i"]) expect(out.repos[repo]).toBeUndefined();
+  });
+  test("a thread that starts after its job was stalled is still told to stop", () => {
+    expect(out.lateBrief.ok).toBe(false);
+    expect(out.lateBrief.text).toBe("JOB launched-old IS ALREADY STALLED: this is a duplicate run.\nStop now and end your turn without doing anything else.");
   });
   test("at maxAttempts the issue goes to the owner and retrying stops", () => {
     expect(out.labels).toContain("o/a#3 +agent:needs-human -agent:working");
@@ -82,7 +100,7 @@ describe("reaping stalled jobs", () => {
     for (const id of ["rm-fails", "rm-fails-plan", "label-fails", "launched-old"]) expect(out.log).toContain(`reaped ${id}: `);
   });
   test("each reaped job's workspace is removed, and finished jobs are never touched", () => {
-    expect(out.removed.sort()).toEqual(["comment-fails", "council-expired", "label-fails", "launched-old", "rm-fails", "rm-fails-plan", "running-stale-3", "running-stale-4"]);
+    expect(out.removed.sort()).toEqual(["comment-fails", "council-expired", "label-fails", "launched-old", "never-30", "never-31-a", "never-31-b", "never-32", "never-plan", "never-plan-yesterday", "never-plan-zero", "rm-fails", "rm-fails-plan", "running-stale-3", "running-stale-4"]);
     expect(out.finishedUntouched).toBe(true);
     for (const s of ["done", "failed", "blocked", "stalled"]) expect(out.jobs[`finished-${s}`]).toMatchObject({ status: s, summary: `was ${s}` });
     expect(out.labels.concat(out.comments).join("\n")).not.toContain("o/d#");

@@ -208,12 +208,12 @@ export function ensureLabels(repo: string, exec: (cmd: string[]) => Result = run
   return null;
 }
 
-export type PrInfo = { number: number; url: string; state: string; headRefOid: string; baseRefName: string; headRefName: string };
+export type PrInfo = { number: number; url: string; state: string; headRefOid: string; baseRefName: string; headRefName: string; mergedAt?: string | null };
 
 export function prsForHead(repo: string, head: string, state: "open" | "all"): PrInfo[] {
   const out = runOk([
     "gh", "pr", "list", "--repo", repo, "--head", head, "--state", state,
-    "--json", "number,url,state,headRefOid,baseRefName,headRefName", "--limit", "10",
+    "--json", "number,url,state,headRefOid,baseRefName,headRefName,mergedAt", "--limit", "10",
   ]);
   return (JSON.parse(out) as PrInfo[]).sort((a, b) => b.number - a.number);
 }
@@ -317,4 +317,27 @@ export function graphql(query: string, timeoutMs = 60_000, exec: (cmd: string[],
   const errors = Array.isArray(body.errors) ? body.errors : [];
   if (!body.data && !errors.length) errors.push({ message: r.stderr.trim().split("\n")[0] || body.message || `gh api graphql returned no data (${r.code})` });
   return { data: body.data ?? null, errors };
+}
+
+/** The data of a GraphQL read, or a throw naming its first error when there's none (a rate limit, a 5xx with a JSON body). */
+export function dataOf(res: GraphqlResult, what: string): Record<string, any> {
+  if (res.data) return res.data;
+  throw new Error(`${what} returned no data: ${res.errors[0]?.message ?? "no data"}`);
+}
+
+/**
+ * The repo blocks (`r<i>`) a read's errors make unreliable, each with its first error's message; `all` when an error
+ * can't be placed in one block. An issue number that's really a PR comes back null with a NOT_FOUND error on its own
+ * node (`["r0", "i74"]`): that's an answer ("not an issue"), not a failed read, so it doesn't count. A NOT_FOUND
+ * anywhere else (the repo, or a field below an issue node, such as its labels) does.
+ */
+export function failedBlocks(errors: GraphqlResult["errors"]): { all: string | null; repos: Map<number, string> } {
+  const repos = new Map<number, string>();
+  let all: string | null = null;
+  for (const e of errors) {
+    const m = String(e.path?.[0] ?? "").match(/^r(\d+)$/);
+    if (!m) all ??= e.message;
+    else if (!(e.type === "NOT_FOUND" && e.path!.length === 2 && /^i\d+$/.test(String(e.path![1]))) && !repos.has(Number(m[1]))) repos.set(Number(m[1]), e.message);
+  }
+  return { all, repos };
 }

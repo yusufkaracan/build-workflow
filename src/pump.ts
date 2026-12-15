@@ -1,9 +1,10 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readClaudeLogin, trackClaudeLogin, type ClaudeLogin } from "./claudelogin";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
-import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
-import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
-import { PUMP_INTERVAL_MINUTES, tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
+import { DECISION_LABEL, decisionDue, isExcluded, leftDecisions, pendingCounts, syncAnswers, urgentPending, viewIssue } from "./decisions";
+import { comment, commentChecked, editLabels, ensureLabels, issueView, LABELS_VERSION, prsForHead, searchOpenIssuesByLabels, type IssueRef } from "./github";
+import { firstErrorLine, PUMP_INTERVAL_MINUTES, tickErrorText, trackDigest, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, trackUpkeep, type UpkeepReport } from "./faults";
+import { applyHandoff, needsHandoff, readHandoff, type Handoff, type HandoffIO } from "./handoff";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { housekeep } from "./prune";
@@ -13,13 +14,15 @@ import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
 import { selectLaunches, type Launch } from "./select";
 import { liveCheckoutTick } from "./livecheckout";
+import { checkT3Schedules, trackT3Schedules, type T3ScheduleReading } from "./t3schedules";
 import { failingOutsideChecks, ghAuthed, timerActive, type OutsideProbe } from "./outsidechecks";
 import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
+import { probeHold, probeNote, startStreak } from "./startstreak";
 import { log, memAvailableMb } from "./sh";
 import {
-  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, listJobsStrict, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
-  saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State,
+  ACTIVE, activeWebhookError, commitState, releaseTickLock, tryTickLock, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, listJobsStrict, loadJob, loadState, neverStarted, newJobId, recordWebhookFailure, repoState,
+  saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State, type UpkeepCheck,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
 
@@ -116,7 +119,7 @@ function recordTickFailure(e: unknown) {
 
 /**
  * What one pass talks to outside the pump: config, GitHub, git, the quota dashboard, /proc, the self-update, the
- * `claude` CLI and the webhook. State, job records and the files under PATHS stay real. Tests swap these out.
+ * `claude` CLI, T3's database and the webhook. State, job records and the files under PATHS stay real. Tests swap these out.
  */
 export type TickIO = {
   loadConfig: typeof loadConfig;
@@ -124,6 +127,8 @@ export type TickIO = {
   realSelfUpdateIO: typeof realSelfUpdateIO;
   liveCheckoutTick: typeof liveCheckoutTick;
   claudeLogin: (now: number) => ClaudeLogin;
+  /** What is wrong with T3's copies of the pipeline's schedules; null when that can't be told. */
+  t3Schedules: (cfg: Config) => T3ScheduleReading | null;
   syncAnswers: typeof syncAnswers;
   sweepWorktrees: () => ReturnType<typeof sweepWorktrees>;
   readWebhook: typeof readWebhook;
@@ -142,6 +147,8 @@ export type TickIO = {
   editLabels: typeof editLabels;
   /** Posts an issue comment, throwing when it fails. */
   comment: (repo: string, n: number, body: string) => void;
+  viewIssue: HandoffIO["viewIssue"];
+  prsForHead: HandoffIO["prsForHead"];
 };
 
 export const realTickIO: TickIO = {
@@ -150,6 +157,7 @@ export const realTickIO: TickIO = {
   realSelfUpdateIO,
   liveCheckoutTick,
   claudeLogin: (now) => readClaudeLogin(now),
+  t3Schedules: (cfg) => checkT3Schedules(cfg),
   syncAnswers,
   sweepWorktrees: () => sweepWorktrees(),
   readWebhook,
@@ -167,6 +175,8 @@ export const realTickIO: TickIO = {
   launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
   editLabels,
   comment: (repo, n, body) => commentChecked(repo, n, body),
+  viewIssue,
+  prsForHead,
 };
 
 /**
@@ -231,6 +241,7 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   const pass: PassSave = { base: structuredClone(state), saved: false };
   if (!dryRun) {
     trackPass(state, now);
+    trackDigest(state, now);
     // Saved before anything else, so a pass that can't load its config, is killed or is cut off by a shutdown still
     // counts as one. If this save fails, the pass's own save writes it.
     try {
@@ -321,6 +332,13 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
     } catch (e) {
       log(`live checkout check failed: ${(e as Error)?.message ?? e}`);
     }
+    // T3's copies of the schedule prompts against this checkout's, also while paused: a warning at most, never a hold.
+    // The process that just self-updated stopped above, so this always compares with the files of the code that runs.
+    try {
+      trackT3Schedules(state, cfg.t3ScheduleCheck === false ? null : io.t3Schedules(cfg), now);
+    } catch (e) {
+      log(`T3 schedule check failed: ${tickErrorText(e)}`);
+    }
   } else hold = recordedHold(cfg, state.selfUpdate);
 
   // This machine's Claude sign-in, also while paused, so its fault stays current. Once it has ended no worker can run,
@@ -343,10 +361,10 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       // Not the excluded repos': syncAnswers skips them, so they'd look changed on every pass.
       const decisions = labeled.get(DECISION_LABEL)!.filter((i) => !isExcluded(cfg, i.repo));
       // Recording an answer closes its decision issue and unblocks others. Only a decision issue the sync looks at (changed
-      // since the last look, or a failed recording whose retry is due) can carry a new answer, so then the launch labels
-      // are searched again, whether recording succeeds, fails partway or finds nothing to record. A failure still waiting
-      // for its retry doesn't, so it can't make every tick search twice.
-      if (decisions.some((i) => decisionDue(state, i, now))) relabeled = true;
+      // since the last look, gone from the open list, or a failed recording whose retry is due) can carry a new answer, so
+      // then the launch labels are searched again, whether recording succeeds, fails partway or finds nothing to record. A
+      // failure still waiting for its retry doesn't, so it can't make every tick search twice.
+      if (decisions.some((i) => decisionDue(state, i, now)) || leftDecisions(cfg, state, decisions, now).some((d) => d.due)) relabeled = true;
       try {
         const got = io.syncAnswers(cfg, state, decisions, undefined, now);
         if (got.length) status.decisionsRecorded = got;
@@ -386,26 +404,37 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const webhook = io.readWebhook();
   if (!webhook && !dryRun) return idle("not configured: no webhook URL in ~/.agent-workflow/secrets/webhook-url");
   if (!dryRun) io.reap(cfg, state, now);
-  try {
-    // Before the slot checks, so it runs while every worker is busy too.
-    const fixed = io.reconcileUmbrellas(io.allRepos(cfg, state).filter((r) => r.eligible), cfg, dryRun);
-    if (fixed.length) {
-      status.umbrellas = fixed;
-      if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
-      if (!dryRun && fixed.some((f) => f.includes(": closed, "))) relabeled = true;
+  // One upkeep check over every eligible repo. What fails is recorded per repo, for the upkeep-failing fault.
+  const upkeep = (check: UpkeepCheck, reconcile: (repos: RepoInfo[], report: UpkeepReport) => string[]): string[] => {
+    try {
+      const repos = io.allRepos(cfg, state).filter((r) => r.eligible);
+      const outcomes = new Map<string, string | null>();
+      try {
+        return reconcile(repos, (repo, error) => void outcomes.set(repo, error));
+      } catch (e) {
+        // A throw without a failed repo reported (a read that covers them all) counts against every repo still without an outcome.
+        if (![...outcomes.values()].some((o) => o !== null)) for (const r of repos) if (!outcomes.has(r.slug)) outcomes.set(r.slug, (e as Error).message);
+        throw e;
+      } finally {
+        if (!dryRun) trackUpkeep(state, check, repos.map((r) => r.slug), outcomes, now);
+      }
+    } catch (e) {
+      log(`${check} check failed: ${firstErrorLine((e as Error).message)}`);
+      return [];
     }
-  } catch (e) {
-    log(`umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
+  };
+  // Before the slot checks, so it runs while every worker is busy too.
+  const fixed = upkeep("umbrella", (repos, report) => io.reconcileUmbrellas(repos, cfg, dryRun, undefined, report));
+  if (fixed.length) {
+    status.umbrellas = fixed;
+    if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
+    if (!dryRun && fixed.some((f) => f.includes(": closed, "))) relabeled = true;
   }
-  try {
-    // After the umbrella check, so issues it just closed show as done.
-    const roadmaps = io.reconcileRoadmaps(io.allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug), dryRun);
-    if (roadmaps.length) {
-      status.roadmaps = roadmaps;
-      if (!dryRun) for (const r of roadmaps) log(`roadmap: ${r}`);
-    }
-  } catch (e) {
-    log(`roadmap check failed: ${(e as Error).message.split("\n")[0]}`);
+  // After the umbrella check, so issues it just closed show as done.
+  const roadmaps = upkeep("roadmap", (repos, report) => io.reconcileRoadmaps(repos.map((r) => r.slug), dryRun, undefined, report));
+  if (roadmaps.length) {
+    status.roadmaps = roadmaps;
+    if (!dryRun) for (const r of roadmaps) log(`roadmap: ${r}`);
   }
 
   const jobs = listJobs();
@@ -422,6 +451,10 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const slots = Math.min(limit - active.length, memSlots);
   Object.assign(status, { quota, projection: describeProjection(projection, quota.week?.budget), memMb: mem, limit, memSlots, slots, active: active.map(describe) });
   if (hold) return done(hold);
+  // T3 takes launches but its workers don't start: one probe at a time, with growing waits, until one is claimed.
+  const streak = startStreak(jobs, now);
+  const backoff = streak && probeHold(streak, now);
+  if (backoff) return done(backoff);
   if (slots <= 0)
     return done(quota.state === "exhausted" ? `quota exhausted, waiting: ${quota.detail}` : cfg.maxWorkers <= 0 ? "maxWorkers is 0, so nothing launches" : "all worker slots busy");
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
@@ -440,7 +473,7 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const blockedRepos = new Set<string>();
   const synced = new Map<string, LocalSync>();
   const select = () =>
-    selectLaunches({ cfg, now, slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, answered: io.pendingCounts(), answeredUrgent: io.urgentPending(), state });
+    selectLaunches({ cfg, now, slots: streak ? 1 : slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, answered: io.pendingCounts(), answeredUrgent: io.urgentPending(), state });
 
   // Pick launches, re-selecting whenever a candidate turns out to be unusable:
   //  - a plan whose repo's last filed improvement isn't stacked/closed yet (GitHub search can lag), or
@@ -491,9 +524,10 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
     localSync: Object.fromEntries([...synced].map(([k, v]) => [k, `${v.status}: ${v.detail}`])),
     launches: sel.launches,
   });
+  const probing = streak ? probeNote(streak) : "";
   // It may have ended while the pass worked.
   if (loginEnded()) return done(loginHold);
-  if (dryRun) return done(sel.launches.length ? `would launch ${sel.launches.length}` : "nothing to launch");
+  if (dryRun) return done(sel.launches.length ? `would launch ${sel.launches.length}${probing}` : "nothing to launch");
   const { launched, held } = await io.launchAll(cfg, state, sel.launches, quota, webhook!, repos);
   for (const d of Object.keys(state.plansByDay)) if (Date.parse(d) < now - 14 * 86_400_000) delete state.plansByDay[d];
   const idleWhy = !sel.pipelineEmpty || projection.planAllowed
@@ -504,24 +538,30 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   const e = held >= 0 ? state.webhookError : undefined;
   const refused = e ? `the webhook ${e.status ? "refused" : "failed"} a launch (${describeWebhookError(e)})${held ? `; ${held} more held for the next tick` : ""}` : "";
   if (refused) status.webhookError = e;
-  done(launched ? `launched ${launched} job(s)${refused ? `; ${refused}` : ""}` : refused || (sel.launches.length ? "launch failed" : `nothing to launch${idleWhy}`));
+  done(launched ? `launched ${launched} job(s)${probing}${refused ? `; ${refused}` : ""}` : refused || (sel.launches.length ? "launch failed" : `nothing to launch${idleWhy}`));
   return held >= 0;
 }
 
 /** How long after a job on an issue ended the heal leaves the issue's agent:working alone: its finish may still be cleaning up. */
 export const HEAL_GRACE_MS = 10 * 60_000;
 
-/** The label edit that clears one stale agent:working, as its last job's own cleanup would have made it. */
-export type WorkingHeal = { issue: IssueRef; add: string[]; remove: string[]; capped?: { jobId: string; fails: number } };
+/**
+ * The label edit that clears one stale agent:working, as its last job's own cleanup would have made it. With `handoff`
+ * (that last job), the label to add isn't known from the search: it takes a fresh read (src/handoff.ts).
+ */
+export type WorkingHeal = { issue: IssueRef; add: string[]; remove: string[]; capped?: { jobId: string; fails: number }; handoff?: Job };
 
 /**
  * The issues among `issues` (in the `repos` slugs) that carry agent:working while no job is working on them: none
  * launched or running for that repo and issue, and none that ended within HEAL_GRACE_MS. Each issue once, with the edit
  * the issue's last job's cleanup (finish() or the reaper) would have made, so a failed one is made good, not undone:
  *  - its last job failed or stalled at the attempt cap: agent:needs-human goes on as agent:working comes off, so the
- *    cap still stops the issue until the owner removes agent:needs-human;
+ *    cap still stops the issue until the owner removes agent:needs-human (not when its last job never started: that is
+ *    no attempt, and the owner may have removed the label to allow this very try);
  *  - its last job was a task that finished done, and the issue has agent:ready without agent:review: that is the old
  *    approval (finish() clears it), not the owner's new request, so it comes off too;
+ *  - its last job finished blocked, or was an implement job that finished done: the label its worker hands off with has
+ *    to be there before agent:working comes off (`handoff`), or the issue would launch again every time;
  *  - otherwise only agent:working comes off.
  */
 export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], now: number, maxAttempts: number): WorkingHeal[] {
@@ -545,10 +585,11 @@ export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], n
     seen.add(k);
     const j = last.get(k);
     const fails = j ? failedAttempts(jobs, j.repo, i.number) : 0;
-    if (j && (j.status === "stalled" || (j.status === "failed" && !j.launchFailed)) && fails >= maxAttempts)
+    if (j && !neverStarted(j) && (j.status === "stalled" || (j.status === "failed" && !j.launchFailed)) && fails >= maxAttempts)
       heals.push({ issue: i, add: i.labels.includes("agent:needs-human") ? [] : ["agent:needs-human"], remove: ["agent:working"], capped: { jobId: j.id, fails } });
     else if (j?.mode === "task" && j.status === "done" && i.labels.includes("agent:ready") && !i.labels.includes("agent:review"))
       heals.push({ issue: i, add: [], remove: ["agent:working", "agent:ready"] });
+    else if (j && needsHandoff(j)) heals.push({ issue: i, add: [], remove: ["agent:working"], handoff: j });
     else heals.push({ issue: i, add: [], remove: ["agent:working"] });
   }
   return heals;
@@ -563,7 +604,7 @@ export function staleWorking(issues: IssueRef[], jobs: Job[], repos: string[], n
  * edit, so selection sees the issue as GitHub now does. A failed edit is logged and tried again next tick; nothing here
  * fails the pass.
  */
-function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "issueView">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, now: number) {
+function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "issueView" | "viewIssue" | "prsForHead">, cfg: Config, state: State, labeled: Map<string, IssueRef[]>, now: number) {
   try {
     // Every job record, read strictly: listJobs() leaves out one it can't read, and a running job left out would look
     // like no job at all. Then nothing is cleared this tick.
@@ -581,6 +622,20 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
       // The search may be minutes old, and agent:ready with agent:review is the owner's new request: decide on a fresh
       // read, as finish() does. Unreadable, nothing changes until a later tick, so the old approval can't launch.
       let fresh: string[] | undefined;
+      let handoff: Handoff | undefined;
+      if (h.handoff) {
+        try {
+          handoff = readHandoff(h.handoff, jobs, cfg, io);
+        } catch (e) {
+          log(`couldn't check the hand-off of ${h.handoff.id} on ${ref}: ${tickErrorText(e)}; trying again next tick`);
+          continue;
+        }
+        // A closed issue leaves every bucket, since selection takes what is in them as open.
+        fresh = handoff.open ? handoff.labels : [];
+        // agent:working came off since the search, so the cleanup did happen: a missing label is the owner's retry.
+        if (!handoff.labels.includes("agent:working")) handoff = undefined;
+        else h.add = handoff.add;
+      }
       if (h.remove.includes("agent:ready")) {
         try {
           fresh = io.issueView(repo, number)?.labels;
@@ -592,7 +647,8 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
         if (!fresh.includes("agent:ready") || fresh.includes("agent:review")) h.remove = ["agent:working"];
       }
       try {
-        io.editLabels(repo, number, h.add, h.remove);
+        if (!h.handoff) io.editLabels(repo, number, h.add, h.remove);
+        else if (handoff) applyHandoff(h.handoff, handoff, h.remove, io, log);
       } catch (e) {
         log(`couldn't clear stale agent:working on ${ref}: ${tickErrorText(e)}`);
         continue;
@@ -607,6 +663,12 @@ function healWorking(io: Pick<TickIO, "allRepos" | "editLabels" | "comment" | "i
         if (!edited(fresh ?? [label]).includes(label)) labeled.set(label, found.filter((x) => !same(x)));
         for (const x of found) if (same(x)) x.labels = edited(fresh ?? x.labels);
       }
+      // And it joins the bucket of a label it got, so a healed agent:stacked counts toward the stack cap in this pass.
+      for (const l of h.add) {
+        const found = labeled.get(l);
+        if (found && !found.some(same)) found.push({ ...h.issue, labels: edited(fresh ?? h.issue.labels) });
+      }
+      if (h.handoff && !handoff) continue;
       const also = [...h.add.map((l) => `added ${l}`), ...h.remove.filter((l) => l !== "agent:working").map((l) => `removed ${l}`)];
       log(`cleared stale agent:working on ${ref} (no active job${also.length ? `; ${also.join(", ")}` : ""})`);
       if (h.capped && h.add.length)
@@ -677,7 +739,8 @@ function neverSent(e: unknown): boolean {
  * - webhook-unsure: no answer after the POST went out (timeout, dropped connection). T3 may have started the thread,
  *   so the job stays launched and the reaper settles it.
  * - failed: the repo's label setup or the issue's label edit failed before the POST: no thread started.
- * A refused or failed launch is saved with launchFailed, so it never counts as an attempt.
+ * A refused or failed launch is saved with launchFailed, so it never counts as an attempt. Neither does one whose
+ * worker never claims it (neverStarted), which the reaper settles.
  */
 export type LaunchResult = "launched" | "webhook-refused" | "webhook-unsure" | "failed";
 
@@ -723,7 +786,8 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   const takePlanTurn = () => {
     if (l.mode !== "plan") return;
     rs.lastPlannedAt = now;
-    state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
+    const day = dayKey(new Date(now)); // the job's createdAt, so the reaper can give the slot back
+    state.plansByDay[day] = (state.plansByDay[day] ?? 0) + 1;
   };
   // No thread started, so this isn't an attempt (launchFailed: failedAttempts skips it): fail the job and free its issue.
   const fail = (msg: string, why: "refused" | "labels"): LaunchResult => {
@@ -766,7 +830,7 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     recordWebhookFailure(state, webhook, null, msg);
     if (neverSent(e)) return fail(msg, "refused");
     // The POST may have reached T3, and its worker may already have claimed the job with `job brief`. Leave the job
-    // and its label as they are: if no thread started, the reaper's launch timeout fails it as an ordinary attempt.
+    // and its label as they are: if no thread started, the reaper's launch timeout stalls it, without counting an attempt.
     takePlanTurn();
     const onDisk = loadJob(job.id);
     log(`launch of ${job.id}: no answer from the webhook (${msg}); ${onDisk?.status === "launched" ? "left launched for the reaper in case its thread never started" : `its worker already claimed it (${onDisk?.status ?? "gone"})`}`);
@@ -807,7 +871,12 @@ export function stallReason(job: Job, cfg: Config, now: number, resumed: number)
   return null;
 }
 
-/** Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. */
+/**
+ * Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. One that never started
+ * uses nothing up, since neither its issue nor its repo can be the cause: no attempt, agent:needs-human or comment, no
+ * plan cooldown, and its slot of the daily plan cap comes back. What bounds those launches is the backoff in
+ * src/startstreak.ts, and the workers-not-starting fault tells the owner.
+ */
 export function reap(cfg: Config, state: State, now: number, io: ReapIO = realReapIO) {
   const resumed = pumpResumed(state, now);
   for (const listed of (io.listJobs ?? listJobs)().filter((j) => ACTIVE.includes(j.status) && stallReason(j, cfg, now, resumed))) {
@@ -825,6 +894,19 @@ export function reap(cfg: Config, state: State, now: number, io: ReapIO = realRe
     } catch (e) {
       // The pump's sweep retries it every tick, and reports it if it stays stuck.
       log(`reap ${job.id}: workspace removal failed: ${(e as Error).message}`);
+    }
+    if (neverStarted(job)) {
+      if (job.mode === "plan") {
+        const day = dayKey(new Date(job.createdAt));
+        if (state.plansByDay[day]! > 0) state.plansByDay[day]!--;
+      }
+      try {
+        if (job.issue) io.editLabels(job.repo, job.issue, [], ["agent:working"]);
+      } catch (e) {
+        log(`reap ${job.id}: label update failed: ${(e as Error).message}`);
+      }
+      log(`reaped ${job.id}: ${reason}; not counted as an attempt`);
+      continue;
     }
     if (job.mode === "plan") repoState(state, job.repo).cooldownUntil = new Date(now + cfg.planCooldownHours * 3_600_000).toISOString();
     if (job.issue) {

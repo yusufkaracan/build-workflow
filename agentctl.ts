@@ -2,7 +2,7 @@
 // agentctl: the build-workflow agent pipeline. See README.md.
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "./src/config";
-import { digest } from "./src/digest";
+import { runDigest } from "./src/digest";
 import { doctorExitCode, readCiBlockedStrict, realDoctorIO, renderChecks, runDoctor } from "./src/doctor";
 import { decide, isExcluded, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
@@ -28,7 +28,8 @@ Pipeline (run by the agent-pump systemd timer):
   tick [--dry-run]            decide and launch jobs now (dry run: show what it would launch)
   kick                        run a tick soon (used by workers when they finish)
   status                      current jobs, quota, last decision
-  digest [--hours N]          markdown summary for the owner
+  digest [--hours N]          markdown summary for the owner, since the last one (at least 24h, at most 7 days).
+                              With --hours it covers the last N and doesn't count as the daily one
   overview [--json] [--days N]   per-repo state of the pipeline and what needs you (read-only; used by the
                               quota dashboard). Recently resolved work covers the last N days (default 7)
   decisions                   open agent:decision questions, numbered like the digest
@@ -183,8 +184,10 @@ async function main() {
       console.log("  the issue is closed; this repo gets the next improvement turn");
       return;
     }
-    case "digest":
-      return console.log(await digest(cfg, Number(flag("--hours") ?? 24)));
+    case "digest": {
+      const hours = flag("--hours");
+      return runDigest(cfg, hours === undefined ? undefined : Number(hours));
+    }
     case "overview": {
       const days = Number(flag("--days") ?? 7);
       const o = collectOverview(cfg, Number.isFinite(days) && days > 0 ? days : 7);

@@ -1,4 +1,5 @@
-import { graphql, type GraphqlResult } from "./github";
+import { firstErrorLine, type UpkeepReport } from "./faults";
+import { dataOf, failedBlocks, graphql, type GraphqlResult } from "./github";
 import { run, runOk } from "./sh";
 
 /**
@@ -154,29 +155,6 @@ const realRoadmapIO: RoadmapIO = {
   editBody: (slug, number, body) => void runOk(["gh", "issue", "edit", String(number), "--repo", slug, "--body-file", "-"], { input: body }),
 };
 
-/** The data of a GraphQL read, or a throw naming its first error when there's none (a rate limit, a 5xx with a JSON body). */
-function dataOf(res: GraphqlResult, what: string): Record<string, any> {
-  if (res.data) return res.data;
-  throw new Error(`${what} returned no data: ${res.errors[0]?.message ?? "no data"}`);
-}
-
-/**
- * The repo blocks (`r<i>`) a read's errors make unreliable, each with its first error's message; `all` when an error
- * can't be placed in one block. An issue number that's really a PR comes back null with a NOT_FOUND error on its own
- * node (`["r0", "i74"]`): that's an answer ("not an issue"), not a failed read, so it doesn't count. A NOT_FOUND
- * anywhere else (the repo, or a field below an issue node, such as its labels) does.
- */
-export function failedBlocks(errors: GraphqlResult["errors"]): { all: string | null; repos: Map<number, string> } {
-  const repos = new Map<number, string>();
-  let all: string | null = null;
-  for (const e of errors) {
-    const m = String(e.path?.[0] ?? "").match(/^r(\d+)$/);
-    if (!m) all ??= e.message;
-    else if (!(e.type === "NOT_FOUND" && e.path!.length === 2 && /^i\d+$/.test(String(e.path![1]))) && !repos.has(Number(m[1]))) repos.set(Number(m[1]), e.message);
-  }
-  return { all, repos };
-}
-
 /**
  * Bring every repo's vision Roadmap up to date: two GraphQL calls for all repos, then one edit per vision
  * issue that changed. The body is re-read right before the edit, so a plan turn or `agentctl decide` that
@@ -189,8 +167,12 @@ export function failedBlocks(errors: GraphqlResult["errors"]): { all: string | n
  * A Roadmap that links no issues needs no status read, but it still gets annotated, so a marker left on an item
  * without a `Work:` list is removed. A fresh body that links issues the status read didn't ask about (a plan
  * turn added them meanwhile) is left for the next tick, which reads their statuses.
+ *
+ * `report` gets each repo's outcome: its error, or null when its check worked. When the issues read throws, the repos
+ * it asked about are reported as failed first; a repo whose Roadmap links nothing then gets no outcome, as it wasn't
+ * checked through. Neither does one left for the next tick. A vision read that throws reports nothing: it covered every repo.
  */
-export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO = realRoadmapIO): string[] {
+export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO = realRoadmapIO, report: UpkeepReport = () => {}): string[] {
   if (!slugs.length) return [];
   const out: string[] = [];
   const vRes = io.graphql(visionQuery(slugs));
@@ -198,12 +180,18 @@ export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO
   const vFailed = failedBlocks(vRes.errors);
   if (vFailed.all) throw new Error(`roadmap vision read failed: ${vFailed.all}`);
   const visions = slugs.flatMap((slug, i) => {
-    if (vFailed.repos.has(i)) {
-      out.push(`${slug}: roadmap left as is, its vision read failed: ${vFailed.repos.get(i)}`);
+    const nodes = v[`r${i}`]?.issues?.nodes;
+    if (vFailed.repos.has(i) || !Array.isArray(nodes)) {
+      const error = firstErrorLine(vFailed.repos.get(i) ?? "no data for the repo");
+      out.push(`${slug}: roadmap left as is, its vision read failed: ${error}`);
+      report(slug, error);
       return [];
     }
-    const node = [...(v[`r${i}`]?.issues?.nodes ?? [])].sort((a: any, b: any) => a.number - b.number)[0];
-    if (!node) return [];
+    const node = [...nodes].sort((a: any, b: any) => a.number - b.number)[0];
+    if (!node) {
+      report(slug, null);
+      return [];
+    }
     const numbers = roadmapRefs(node.body ?? "").filter((n) => n !== node.number);
     return [{ slug, number: node.number as number, body: (node.body ?? "") as string, numbers }];
   });
@@ -211,34 +199,52 @@ export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO
   let s: Record<string, any> = {};
   let sFailed: ReturnType<typeof failedBlocks> = { all: null, repos: new Map() };
   if (linked.length) {
-    const sRes = io.graphql(issuesQuery(linked));
-    s = dataOf(sRes, "roadmap issues read");
-    sFailed = failedBlocks(sRes.errors);
-    if (sFailed.all) throw new Error(`roadmap issues read failed: ${sFailed.all}`);
+    try {
+      const sRes = io.graphql(issuesQuery(linked));
+      s = dataOf(sRes, "roadmap issues read");
+      sFailed = failedBlocks(sRes.errors);
+      if (sFailed.all) throw new Error(`roadmap issues read failed: ${sFailed.all}`);
+    } catch (e) {
+      for (const vi of linked) report(vi.slug, (e as Error).message);
+      throw e;
+    }
   }
-  visions.forEach((vi) => {
+  /** One repo's Roadmap: null when it's in order (or was put in order), undefined when it's left for the next tick, else what failed. */
+  const update = (vi: (typeof visions)[number]): string | null | undefined => {
     let statuses = new Map<number, WorkStatus>();
     if (vi.numbers.length) {
       const i = linked.indexOf(vi);
       const node = s[`r${i}`];
       if (!node || sFailed.repos.has(i)) {
-        return void out.push(`${vi.slug}#${vi.number}: roadmap left as is, its issues read failed: ${sFailed.repos.get(i) ?? "no data for the repo"}`);
+        const error = firstErrorLine(sFailed.repos.get(i) ?? "no data for the repo");
+        out.push(`${vi.slug}#${vi.number}: roadmap left as is, its issues read failed: ${error}`);
+        return error;
       }
       statuses = parseStatuses(node);
     }
-    if (annotateRoadmap(vi.body, statuses) === vi.body) return;
+    if (annotateRoadmap(vi.body, statuses) === vi.body) return null;
     try {
-      if (dryRun) return void out.push(`${vi.slug}#${vi.number}: roadmap would be updated`);
+      if (dryRun) {
+        out.push(`${vi.slug}#${vi.number}: roadmap would be updated`);
+        return null;
+      }
       const fresh = io.readIssue(vi.slug, vi.number);
-      if (fresh.state !== "OPEN") return;
-      if (roadmapRefs(fresh.body ?? "").some((n) => n !== vi.number && !vi.numbers.includes(n))) return;
+      if (fresh.state !== "OPEN") return null;
+      if (roadmapRefs(fresh.body ?? "").some((n) => n !== vi.number && !vi.numbers.includes(n))) return undefined;
       const next = annotateRoadmap(fresh.body ?? "", statuses);
-      if (next === fresh.body) return;
+      if (next === fresh.body) return null;
       io.editBody(vi.slug, vi.number, next);
       out.push(`${vi.slug}#${vi.number}: roadmap statuses updated`);
+      return null;
     } catch (e) {
-      out.push(`${vi.slug}#${vi.number}: roadmap update failed: ${(e as Error).message.split("\n")[0]}`);
+      const error = firstErrorLine((e as Error).message);
+      out.push(`${vi.slug}#${vi.number}: roadmap update failed: ${error}`);
+      return error;
     }
-  });
+  };
+  for (const vi of visions) {
+    const outcome = update(vi);
+    if (outcome !== undefined) report(vi.slug, outcome);
+  }
   return out;
 }

@@ -2,8 +2,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { hostname, totalmem } from "node:os";
 import { join } from "node:path";
 import { PATHS, type Config } from "./config";
-import { describePending, reconcileVision, settleDecisions } from "./decisions";
-import { comment, editLabels, issueView } from "./github";
+import { describePending, reconcileVision, settleDecisions, viewIssue } from "./decisions";
+import { commentChecked, editLabels, issueView, prsForHead } from "./github";
+import { applyHandoff, needsHandoff, readHandoff, type HandoffIO } from "./handoff";
 import { log, run } from "./sh";
 import { ACTIVE, failedAttempts, listJobs, loadJob, repoState, updateJob, updateState, type Job, type JobStatus } from "./store";
 import { currentT3Worktree } from "./t3worktrees";
@@ -112,14 +113,26 @@ export function kick() {
 /** What finishing a job talks to outside its own state: GitHub, the decision log, its worktrees and the pump. Tests swap these out. */
 export type FinishIO = {
   editLabels: typeof editLabels;
-  comment: typeof comment;
+  comment: HandoffIO["comment"];
   removeWorkspace: typeof removeWorkspace;
   kick: typeof kick;
   settleDecisions: typeof settleDecisions;
   reconcileVision: typeof reconcileVision;
   issueView: typeof issueView;
+  viewIssue: HandoffIO["viewIssue"];
+  prsForHead: HandoffIO["prsForHead"];
 };
-const realFinishIO: FinishIO = { editLabels, comment, removeWorkspace, kick, settleDecisions, reconcileVision, issueView };
+const realFinishIO: FinishIO = {
+  editLabels, comment: (repo, n, body) => commentChecked(repo, n, body), removeWorkspace, kick, settleDecisions, reconcileVision, issueView, viewIssue, prsForHead,
+};
+
+/**
+ * A job the pump marked stalled can finish late, when a retry is already at work on its issue or has finished it: the
+ * labels are then the retry's, agent:working included (left on for the heal if the retry couldn't check its hand-off),
+ * and one the owner took off since stays off. A retry that failed or stalled handed nothing off, so it doesn't count.
+ */
+const takenOver = (job: Job) =>
+  listJobs().some((j) => j.repo === job.repo && j.issue === job.issue && j.createdAt > job.createdAt && [...ACTIVE, "done", "blocked"].includes(j.status));
 
 export function finish(id: string, status: JobStatus, summary: string, cfg: Config, filed: number[] = [], handled: number[] = [], io: FinishIO = realFinishIO): string {
   // Decide on the fresh record under the job's lock: a beat, the reaper or another finish may have written it meanwhile.
@@ -173,6 +186,16 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
         }
         const staleReady = !!labels && !labels.includes("agent:review");
         io.editLabels(job.repo, job.issue, [], staleReady ? ["agent:working", "agent:ready"] : ["agent:working"]);
+      } else if (needsHandoff(job)) {
+        // blocked, or an implement job's done: nothing but the worker's label keeps the issue from launching again, so
+        // check it's there. If GitHub can't be read or the edit fails, agent:working stays on and the pump's heal
+        // applies the same rule (src/pump.ts healWorking).
+        if (takenOver(job)) log(`finish ${id}: left the labels of ${job.repo}#${job.issue} to the job launched after it`);
+        else {
+          const h = readHandoff(job, listJobs(), cfg, io);
+          applyHandoff(job, h, ["agent:working"], io, (m) => log(`finish ${id}: ${m}`));
+          if (h.add.length) log(`finish ${id}: added the missing ${h.add.join(", ")} to ${job.repo}#${job.issue}`);
+        }
       } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
     } catch (e) {
       log(`finish ${id}: label cleanup failed: ${(e as Error).message}`);

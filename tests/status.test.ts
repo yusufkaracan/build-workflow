@@ -116,6 +116,25 @@ describe("agentctl status: faults and holds", () => {
     expect(localSignals({ ...inp, excluded: (r: string) => r === "octo/app" }).faults).toEqual([]);
   });
 
+  test("localSignals: launches whose worker never starts list workers-not-starting under faults (#139)", () => {
+    const jobs = [90, 60].map((m) => ({ id: `j${m}`, repo: "octo/app", mode: "implement", issue: 7, status: "stalled", createdAt: minsAgo(m), finishedAt: minsAgo(m - 15), summary: "its thread never started within 15 min" }));
+    const { faults } = localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {} } as any, jobs: () => jobs as any, ciBlocked: () => ({}), now: NOW });
+    expect(signalLines(sig({ faults }))).toEqual([
+      "faults:",
+      "  The last 2 launches never started a worker in T3 — Open the newest \"Agent job\" thread in T3 to see why it didn't start; if its model is gone or there is no such thread, recreate the webhook with `t3/recreate-agent-job.md`",
+    ]);
+  });
+
+  test("localSignals: upkeep that has failed for 3 hours lists upkeep-failing under faults, unless the repo is excluded", () => {
+    const failure = { since: minsAgo(180), lastAt: minsAgo(5), count: 18, error: "umbrella read returned no data: HTTP 401: Bad credentials" };
+    const inp = { status: () => ({ at: minsAgo(5) }), state: { repos: {}, upkeepFailures: { umbrella: { "octo/app": failure } } } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW };
+    expect(signalLines(sig({ faults: localSignals(inp).faults }))).toEqual([
+      "faults:",
+      "  The umbrella PR check for octo/app keeps failing — Run `gh auth status`, then `gh auth login` if its token is expired or revoked",
+    ]);
+    expect(localSignals({ ...inp, excluded: (r: string) => r === "octo/app" }).faults).toEqual([]);
+  });
+
   test("localSignals: failing ticks list tick-failing under faults, not pump-not-ticking", () => {
     const tickFailure = { since: minsAgo(50), lastAt: minsAgo(5), count: 5, error: "gh: HTTP 401: Bad credentials" };
     const { faults } = localSignals({ status: () => ({ at: minsAgo(50) }), state: { repos: {}, tickFailure } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW });
@@ -124,5 +143,13 @@ describe("agentctl status: faults and holds", () => {
       "faults:",
       "  The pump's ticks are failing — Run `gh auth status`, then `gh auth login` if its token is expired or revoked",
     ]);
+  });
+
+  test("localSignals: a digest that hasn't run for over 26h lists digest-overdue under faults (#145)", () => {
+    const faults = (h: number) => localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {}, digest: { lastAt: minsAgo(h * 60) } } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW }).faults;
+    expect(faults(26)).toEqual([]);
+    const lines = signalLines(sig({ faults: faults(48) }));
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toStartWith("  The daily digest hasn't run for 48h — Run the `Agent digest` schedule in T3 now");
   });
 });

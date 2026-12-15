@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { OLD_DIGEST_PROMPT, t3Fixture } from "./fixtures/t3-schedules-db";
 import { REPO_ROOT } from "../src/config";
 import { LABELS, LABELS_VERSION } from "../src/github";
 
@@ -88,4 +89,95 @@ describe("agentctl tick", () => {
     expect(s.tickFailure).toMatchObject({ count: 1, error: expect.stringContaining("no repos folder is set") });
     expect(readdirSync(join(home, "jobs"))).toEqual([]);
   });
+});
+
+describe("agentctl digest records that it ran (#145)", () => {
+  const HOUR = 3_600_000;
+  const ago = (h: number) => new Date(Date.now() - h * HOUR).toISOString();
+  /** A scratch state folder, a gh that always fails, and a quota feed that isn't there. */
+  function machine(state: string) {
+    const home = scratch("cli-digest");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ grindDir: scratch("cli-digest-repos"), owners: ["o"], quota: { url: "http://127.0.0.1:1/" } }));
+    writeFileSync(join(home, "state.json"), state);
+    writeFileSync(join(home, "status.json"), JSON.stringify({ at: ago(0) }));
+    mkdirSync(join(home, "jobs"));
+    const id = "20261201-0000-implement-a-9-abcd";
+    writeFileSync(join(home, "jobs", `${id}.json`), JSON.stringify({ id, mode: "implement", repo: "o/a", issue: 9, defaultBranch: "main", status: "blocked", attempt: 1, createdAt: ago(35), startedAt: ago(35), finishedAt: ago(34), summary: "needs the owner", notes: [] }));
+    const bin = scratch("cli-digest-bin");
+    writeFileSync(join(bin, "gh"), "#!/usr/bin/env bash\necho 'HTTP 502' >&2\nexit 1\n");
+    chmodSync(join(bin, "gh"), 0o755);
+    const agentctl = (...args: string[]) => {
+      const p = Bun.spawnSync([process.execPath, join(REPO_ROOT, "agentctl.ts"), ...args], { env: { ...process.env, AGENT_HOME: home, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe" });
+      expect(p.exitCode).toBe(0);
+      return p.stdout.toString();
+    };
+    return { home, agentctl, stateText: () => readFileSync(join(home, "state.json"), "utf8") };
+  }
+
+  test("overdue in status and overview --json; --hours changes nothing; a default digest covers the gap and clears it", () => {
+    const { agentctl, stateText } = machine(JSON.stringify({ repos: {}, plansByDay: { kept: 1 }, digest: { lastAt: ago(48) } }));
+    const kinds = () => (JSON.parse(agentctl("overview", "--json")).pipelineFaults ?? []).map((f: { kind: string }) => f.kind);
+    expect(agentctl("status")).toContain("The daily digest hasn't run for 48h");
+    expect(kinds()).toEqual(["digest-overdue"]);
+
+    const before = stateText();
+    expect(agentctl("digest", "--hours", "24")).toContain("## Last 24h (0 job(s) finished)");
+    expect(stateText()).toBe(before);
+
+    const started = Date.now();
+    const md = agentctl("digest");
+    expect(md).toContain("Covers the last 48h: there was no digest since ");
+    expect(md).toContain("## Last 48h (1 job(s) finished: 0 done, 1 didn't finish)");
+    expect(md).toContain("- ⛔ implement **o/a**#9: needs the owner");
+    const s = JSON.parse(stateText());
+    expect(s.plansByDay).toEqual({ kept: 1 });
+    expect(Date.parse(s.digest.lastAt)).toBeGreaterThanOrEqual(started);
+
+    expect(agentctl("status")).not.toContain("daily digest");
+    expect(kinds()).toEqual([]);
+  }, 30_000);
+
+  test("a state.json it can't read: the digest is printed, exit 0, the failure is logged and the file left alone", () => {
+    const { home, agentctl, stateText } = machine("{ damaged");
+    expect(agentctl("digest")).toContain("# 🤖 Agent digest");
+    expect(stateText()).toBe("{ damaged");
+    expect(readFileSync(join(home, "logs", "pump.log"), "utf8")).toContain("digest: couldn't record that it ran: ");
+  }, 30_000);
+});
+
+describe("agentctl tick compares T3's schedules with t3/ (#147)", () => {
+  test("an old digest prompt shows in status, doctor, overview --json and digest until T3 has the repo's; no token or secret anywhere", () => {
+    const t3 = t3Fixture();
+    const home = scratch("cli-schedules");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ grindDir: scratch("cli-schedules-repos"), owners: ["o"], t3Home: t3.home, t3WorktreePrune: false, quota: { url: "http://127.0.0.1:1/" } }));
+    writeFileSync(join(home, "PAUSED"), "now");
+    // Everything the pass and doctor would call outside: each fails, so the pass ends paused with a failed search.
+    const bin = scratch("cli-schedules-bin");
+    for (const b of ["gh", "git", "claude", "systemctl"]) {
+      writeFileSync(join(bin, b), "#!/usr/bin/env bash\necho 'stub' >&2\nexit 1\n");
+      chmodSync(join(bin, b), 0o755);
+    }
+    let seen = "";
+    const agentctl = (...args: string[]) => {
+      const p = Bun.spawnSync([process.execPath, join(REPO_ROOT, "agentctl.ts"), ...args], { env: { ...process.env, AGENT_HOME: home, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe" });
+      seen += p.stdout.toString() + p.stderr.toString();
+      return p.stdout.toString();
+    };
+    const surfaces = () => [agentctl("status"), agentctl("doctor"), agentctl("overview", "--json"), agentctl("digest", "--hours", "24")];
+
+    t3.set([t3.job(), t3.digest({ prompt: OLD_DIGEST_PROMPT })]);
+    agentctl("tick");
+    const before = surfaces();
+    for (const text of before) expect(text).toContain("T3's schedules don't match the repo: Agent digest (outdated prompt)");
+    const fault = JSON.parse(before[2]!).pipelineFaults.find((f: { kind: string }) => f.kind === "t3-schedule");
+    expect(Object.keys(fault).sort()).toEqual(["action", "detail", "kind", "severity", "since", "title"]);
+    seen += readFileSync(join(home, "state.json"), "utf8");
+
+    t3.set([t3.job(), t3.digest()]);
+    agentctl("tick");
+    for (const text of surfaces()) expect(text).not.toContain("T3's schedules");
+    seen += readFileSync(join(home, "logs", "pump.log"), "utf8");
+    expect(seen).not.toContain("MARKER");
+    expect(seen).not.toContain("When the owner replies in this thread");
+  }, 60_000);
 });
